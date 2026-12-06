@@ -75,6 +75,27 @@ jobs:
         run: >-
           rustup toolchain install 1.100.1 --profile minimal
           --component rustfmt --component clippy --component rust-src
+          --target x86_64-unknown-none
+      # build_selftest's plan_build(ci) assertion requires the CI plan's
+      # boot-check step to be GAP-FREE (qemu-system-x86_64, OVMF, Limine)
+      # even though this job no longer boots — without them the ghost-gap
+      # test sees extra gaps and fails.
+      - name: Install QEMU, OVMF, mtools, and gdisk (build_selftest environment)
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends
+          qemu-system-x86 ovmf mtools gdisk
+      - name: Provision SHA-256-verified Limine BOOTX64.EFI (v9.3.0)
+        run: >-
+          sudo python3 -I -c "import hashlib, pathlib, urllib.request;
+          url = 'https://raw.githubusercontent.com/limine-bootloader/limine/v9.3.0-binary/BOOTX64.EFI';
+          want = 'a3ce2d86b58c17058e1446e53240917f0868c278e941231345fc847e75faab10';
+          data = urllib.request.urlopen(url, timeout=30).read();
+          got = hashlib.sha256(data).hexdigest();
+          assert got == want, f'Limine SHA-256 mismatch: {got} != {want}';
+          dst = pathlib.Path('/usr/local/share/limine/BOOTX64.EFI');
+          dst.parent.mkdir(parents=True, exist_ok=True);
+          dst.write_bytes(data)"
       - name: Run T2 verification on merged tree
         run: python3 -I tools/scripts/verify.py --tier 2 --base HEAD~1
 
