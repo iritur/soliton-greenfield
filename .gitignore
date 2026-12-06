@@ -12,3 +12,7 @@ __pycache__/
 .zcode/workflow-drafts/
 .zcode/workflow-runs/
 .zcode/plans/
+
+# Harness-internal state (ZCode session hooks, stray worktrees)
+.mimosa/
+worktrees/
