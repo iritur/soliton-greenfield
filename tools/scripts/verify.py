@@ -396,7 +396,7 @@ def _run_t3_profile_boots(
                 "--expect",
                 "syscall bench (cycles): n=",
                 "--expect",
-                "escape 11 unmap: refused ok",
+                "escape 12 unmap: refused ok",
                 "--expect-not",
                 "gop: unavailable",
             ]

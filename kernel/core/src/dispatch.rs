@@ -22,15 +22,20 @@
 //!   dispatching it answers `INTERNAL_UNIMPLEMENTED` (never on the wire,
 //!   ADR-026) with the syscall id in `detail` — so what the kernel actually
 //!   exercises is always known, and a test pins the ledger to the surface.
+//!   The list is empty as of the scheduling integration: all 22 declared
+//!   rows dispatch (the two blocking halves, `port_wait`/`futex_wait`,
+//!   park the caller and the wake lists travel back through the answer
+//!   words to the scheduler glue).
 //!
 //! The `Caller` is explicit (the crate has no ambient current thread):
 //! `thread_exit` and `process_exit` act on the caller named in the call,
 //! exactly like every other arm.
 //!
-//! Status: M1 1.3 (`docs/plan/21-roadmap.md`). The IPC arms
-//! (`channel_*`, `port_*`, `event_*`, `futex_*`) join when the IPC object
-//! kinds are embedded as kernel objects — the cores already exist in
-//! [`crate::ipc`].
+//! Status: M1 1.3 + the scheduling integration slice
+//! (`docs/plan/21-roadmap.md`). All 22 declared rows dispatch; the
+//! blocking halves park the caller (`Ok` with the parked flag in the
+//! answer words) and the waker's answer words carry the woken thread
+//! ids for the scheduler glue.
 
 #![deny(unsafe_code)]
 
@@ -38,9 +43,9 @@ use crate::ipc::{Packet, USER_SIGNAL_ALL};
 use core::result::Result;
 use sol_abi::syscall::{
     RightsRequirement, SYSCALL_COUNT, channel_create, channel_recv, channel_send, event_clear,
-    event_create, event_signal, futex_create, futex_wake, handle_close, handle_duplicate,
-    job_create, port_bind, port_cancel, port_create, port_queue, process_create, process_exit,
-    syscall_at, thread_create, thread_exit, thread_start,
+    event_create, event_signal, futex_create, futex_wait, futex_wake, handle_close,
+    handle_duplicate, job_create, port_bind, port_cancel, port_create, port_queue, port_wait,
+    process_create, process_exit, syscall_at, thread_create, thread_exit, thread_start,
 };
 use sol_abi::{
     ARGUMENT_INVALID_FIELD, ARGUMENT_UNKNOWN_OPCODE, AUTHORITY_MISSING_RIGHT,
@@ -196,20 +201,7 @@ impl Default for SysArgs {
 /// "the unimplemented is instrumented"). A test pins this to the surface:
 /// the ledger and the implemented arms must exactly partition
 /// `1..=SYSCALL_COUNT`.
-pub const UNIMPLEMENTED: &[(u32, &str)] = &[
-    // The two genuinely-blocking halves: parking a thread is recorded (a
-    // port's wait queue, a futex's waiters), but RESUMING it belongs to
-    // the scheduler integration slice — dispatch cannot honestly answer
-    // "you are asleep now" until something can wake a thread.
-    (
-        9,
-        "port_wait parks the caller on an empty queue; waking parked threads arrives with the scheduling integration",
-    ),
-    (
-        11,
-        "futex_wait needs the checked user-copy of the futex word (user memory) plus the parking glue",
-    ),
-];
+pub const UNIMPLEMENTED: &[(u32, &str)] = &[];
 
 /// The boot-time self-check over the dispatcher's statics: the ledger ids
 /// live inside the surface, strictly increasing (no duplicates), and leave
@@ -494,6 +486,40 @@ impl Kernel {
                 args.words[1] = delivered as u64;
                 Ok(())
             }
+            port_wait::ID => {
+                // Row 9 — the blocking half. handle0 = the port (borrowed),
+                // word0 = the caller's key for the delivered packet. The
+                // waiter id is the calling THREAD (wait queues name
+                // threads; wake lists return the same currency). Outcome
+                // words: [0] = delivered key, [1] = delivered signals,
+                // [2] = 1 when the caller PARKED (queue empty) — the
+                // answer words are the scheduler glue's contract: the
+                // boundary does not resume a parked caller; the wake side
+                // (port_queue) reports the woken threads the same way.
+                let Some(port) = args.handle(0) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                };
+                let (ty, rights, port_obj) = self.resolve_handle(caller.process, port)?;
+                // The declaration's row: `On(PORT, PORT_WAIT)`.
+                require(info.requirements, ty, rights)?;
+                let Some(port_obj) = port_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                let waiter = caller.thread.packed();
+                match self.port_wait(port_obj, waiter)? {
+                    Some(packet) => {
+                        args.words[0] = packet.key;
+                        args.words[1] = u64::from(packet.signals);
+                        args.words[2] = 0;
+                    }
+                    None => {
+                        args.words[0] = 0;
+                        args.words[1] = 0;
+                        args.words[2] = 1;
+                    }
+                }
+                Ok(())
+            }
             event_signal::ID => {
                 let Some(event) = args.handle(0) else {
                     return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
@@ -558,7 +584,16 @@ impl Kernel {
                     return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
                 };
                 let packet = Packet::user(args.word(0), args.word(1) as u32);
-                self.port_queue_packet(port_obj, packet)
+                let mut woken = [0 as crate::ipc::Waiter; 3];
+                let count = self.port_queue_wake(port_obj, packet, &mut woken)?;
+                // The wake list travels in words[0..3], the count in
+                // words[3] — the scheduler glue marks those threads
+                // runnable.
+                for (slot, waiter) in woken.iter().take(count).enumerate() {
+                    args.words[slot] = *waiter;
+                }
+                args.words[3] = count as u64;
+                Ok(())
             }
             port_bind::ID => {
                 let Some(source) = args.handle(0) else {
@@ -610,6 +645,40 @@ impl Kernel {
                     return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
                 };
                 self.port_cancel(port_obj, args.word(0))?;
+                Ok(())
+            }
+            futex_wait::ID => {
+                // Row 11 — the futex sleep slow path. handle0 = the futex
+                // (borrowed), word0 = the expected value, word1 = the user
+                // address of the futex word. The BOUNDARY performs the
+                // checked user-copy and writes what it saw into word[2]
+                // (the guest-supplied word[2] is discarded there) — this core
+                // receives what the kernel saw, and the waiter parks only
+                // when the observed value still equals `expected` (the
+                // lost-wakeup guard). words[2] = 1 when parked.
+                let Some(futex) = args.handle(0) else {
+                    return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
+                };
+                let (ty, rights, futex_obj) = self.resolve_handle(caller.process, futex)?;
+                // The declaration's row: `On(FUTEX, FUTEX_WAIT)`.
+                require(info.requirements, ty, rights)?;
+                let Some(futex_obj) = futex_obj else {
+                    return Err(INTERNAL_UNIMPLEMENTED.with_detail(id));
+                };
+                let waiter = caller.thread.packed();
+                let parked = match self.futex_wait(
+                    futex_obj,
+                    waiter,
+                    args.word(0) as u32,
+                    args.word(2) as u32,
+                ) {
+                    Ok(()) => true,
+                    Err(err) if err.domain == sol_abi::DOMAIN_ARGUMENT => false,
+                    Err(err) => return Err(err),
+                };
+                args.words[0] = 0;
+                args.words[1] = 0;
+                args.words[2] = u64::from(parked);
                 Ok(())
             }
             futex_wake::ID => {
@@ -750,19 +819,22 @@ mod tests {
 
     #[test]
     fn the_ledger_and_the_arms_exactly_partition_the_surface() {
-        let implemented: [u32; 20] = [
+        let implemented: [u32; 22] = [
             handle_close::ID,
             handle_duplicate::ID,
             process_create::ID,
             thread_create::ID,
             thread_exit::ID,
-            job_create::ID,
-            process_exit::ID,
-            thread_start::ID,
             channel_create::ID,
             channel_send::ID,
             channel_recv::ID,
+            port_wait::ID,
             event_signal::ID,
+            futex_wait::ID,
+            futex_wake::ID,
+            job_create::ID,
+            process_exit::ID,
+            thread_start::ID,
             event_create::ID,
             event_clear::ID,
             port_create::ID,
@@ -770,7 +842,6 @@ mod tests {
             port_bind::ID,
             port_cancel::ID,
             futex_create::ID,
-            futex_wake::ID,
         ];
         // The ledger names only real ids…
         for (id, reason) in UNIMPLEMENTED {

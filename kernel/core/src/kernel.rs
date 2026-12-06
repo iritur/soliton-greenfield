@@ -946,13 +946,50 @@ impl Kernel {
         }
     }
 
-    /// Queue a user packet on a port (`port_queue`).
+    /// Queue a user packet on a port, propagating a full queue. Drain-side
+    /// deliveries use [`Self::queue_observer_packet`] (a full port there
+    /// is the port owner's own bound, not a kernel error); host tests use
+    /// this variant directly.
+    #[cfg(test)]
     pub(crate) fn port_queue_packet(&mut self, port: KoId, packet: Packet) -> Result<(), SolError> {
         let cell = self.ipc_cell(port, ObjType::PORT)?;
         let core = self.ports[cell]
             .as_mut()
             .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
         core.queue.push(packet)
+    }
+
+    /// Queue a user packet and hand back the parked waiters the queued
+    /// packets will satisfy — the scheduler glue marks them runnable, and
+    /// each resumed thread re-calls `port_wait` and pops in FIFO order.
+    /// The wake count is bounded by PACKETS, not by waiters: after the
+    /// push, one queued packet feeds at most one resumed re-call, so
+    /// waking more waiters than there are packets would send threads
+    /// back to sleep empty-handed (they would re-park, but a wake that
+    /// delivers nothing is a lie the scheduler should never hear).
+    pub(crate) fn port_queue_wake(
+        &mut self,
+        port: KoId,
+        packet: Packet,
+        woken: &mut [Waiter],
+    ) -> Result<usize, SolError> {
+        let cell = self.ipc_cell(port, ObjType::PORT)?;
+        let core = self.ports[cell]
+            .as_mut()
+            .ok_or(INTERNAL_CORRUPT_STATE.with_detail(cell as u32))?;
+        core.queue.push(packet)?;
+        let packets = core.queue.len();
+        let mut count = 0usize;
+        while count < woken.len() && count < packets {
+            match core.waiting.dequeue() {
+                Some(waiter) => {
+                    woken[count] = waiter;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        Ok(count)
     }
 
     /// Cancel the binding `(port, key)` — the `port_cancel` syscall. The
@@ -986,7 +1023,9 @@ impl Kernel {
     /// `Ok(None)` with the thread parked: the queue was empty, the thread's
     /// id now sits in the port's wait queue, and the scheduler glue will
     /// resume it when it chooses — the thread re-calls `port_wait` and
-    /// finds the packet.
+    /// finds the packet. The waiter id is the calling THREAD's packed
+    /// identity: wait queues name threads, and the scheduler's wake lists
+    /// come back in the same currency.
     pub fn port_wait(&mut self, port: KoId, waiter: Waiter) -> Result<Option<Packet>, SolError> {
         let cell = self.ipc_cell(port, ObjType::PORT)?;
         let core = self.ports[cell]
@@ -1019,7 +1058,7 @@ impl Kernel {
     }
 
     /// Wake up to `count` parked threads of a futex, oldest first.
-    pub(crate) fn futex_wake(
+    pub fn futex_wake(
         &mut self,
         futex: KoId,
         count: u32,
