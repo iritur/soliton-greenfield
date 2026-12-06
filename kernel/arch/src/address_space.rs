@@ -413,6 +413,123 @@ pub unsafe fn collect_table_frames(hhdm: u64, cr3: u64, out: &mut TableFrameList
     }
 }
 
+/// Walks the live hierarchy rooted at `cr3` and records the DATA frame
+/// every present leaf maps for the virtual range `va_start..va_end`
+/// (4 KiB granularity), descending only through entries that intersect
+/// the range.
+///
+/// The kernel image's physical frames are NOT a linear function of its
+/// link addresses: Limine maps each ELF segment at its own physical
+/// placement, so `file_base + (link - link_base)` names a different frame
+/// than the translation actually uses whenever segments straddle an
+/// alignment boundary (observed: the qemu-exit image's `.bss` maps about
+/// one MiB below the file base, and a pool that trusted the linear span
+/// handed kernel `.bss` frames to a guest as page tables). Excluding the
+/// *translation's own leaves* across the image range is the only
+/// layout-independent way to keep the pool's hands off kernel memory.
+///
+/// A huge leaf inside the range saturates the list (`truncated`): this
+/// walker excludes at 4 KiB granularity and refuses to guess what a 2 MiB
+/// or 1 GiB leaf covers, so the caller fails the boot loudly instead of
+/// under-excluding.
+///
+/// # Safety
+///
+/// Same contract as [`collect_table_frames`]: `cr3` must name a still
+/// mapped hierarchy, read through `hhdm` before anything mutates it.
+pub unsafe fn collect_range_leaf_frames(
+    hhdm: u64,
+    cr3: u64,
+    va_start: u64,
+    va_end: u64,
+    out: &mut TableFrameList,
+) {
+    // SAFETY: caller contract; the walk reads only table frames reached
+    // through the live hierarchy's HHDM aliases.
+    unsafe {
+        walk_range(
+            hhdm,
+            cr3 & 0x000f_ffff_ffff_f000,
+            0,
+            0,
+            va_start,
+            va_end,
+            out,
+        );
+    }
+
+    // SAFETY (shared with the outer contract): recursive walk bounded at
+    // four levels, reading only table frames the live hierarchy names.
+    unsafe fn walk_range(
+        hhdm: u64,
+        frame: u64,
+        level: usize,
+        table_va: u64,
+        va_start: u64,
+        va_end: u64,
+        out: &mut TableFrameList,
+    ) {
+        if level > 3 || out.truncated {
+            return;
+        }
+        let table = hhdm_ptr(hhdm, frame);
+        // One entry's VA span at this level: level 0 covers 512 GiB per
+        // entry, each level down divides by 512, the PT leaf covers 4 KiB.
+        let stride = 1u64 << (12 + 9 * (3 - level));
+        for i in 0..512usize {
+            // The root's upper half indexes live in the sign-extension
+            // region: entry i's canonical base is not `i * stride` (a low
+            // number) but that OR'd with the high canonical bits —
+            // without this the kernel half is invisible to the range test
+            // and the collector excludes nothing.
+            let entry_va0 = if level == 0 && i >= 256 {
+                ((i as u64) << 39) | 0xFFFF_0000_0000_0000
+            } else {
+                table_va.wrapping_add((i as u64) * stride)
+            };
+            // The kernel half lives at the top of the address space: the
+            // topmost entries' range END wraps past 2^64, so the end is
+            // computed with wrapping and a wrapped-to-zero end means the
+            // entry reaches the top of the space.
+            let entry_va1 = entry_va0.wrapping_add(stride);
+            let before_range = entry_va1 != 0 && entry_va1 <= va_start;
+            let after_range = va_end <= entry_va0;
+            if before_range || after_range {
+                continue;
+            }
+            // SAFETY: `table.add(i)` stays within the 512-entry table.
+            let slot = unsafe { table.add(i) };
+            // SAFETY: volatile read of a live table slot.
+            let entry = Pte::from_bits(unsafe { core::ptr::read_volatile(slot) });
+            if !entry.is_present() {
+                continue;
+            }
+            if level == 3 {
+                out.push(entry.frame_4k());
+                continue;
+            }
+            if entry.is_huge() {
+                // A 2 MiB or 1 GiB leaf inside the range: refusing beats
+                // guessing (see the doc comment above).
+                out.truncated = true;
+                return;
+            }
+            // SAFETY: bounded recursion over a live table frame.
+            unsafe {
+                walk_range(
+                    hhdm,
+                    entry.frame_4k(),
+                    level + 1,
+                    entry_va0,
+                    va_start,
+                    va_end,
+                    out,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,6 +775,104 @@ mod tests {
             "the root frame is recorded"
         );
         space.teardown(&mut h.pool).expect("teardown");
+    }
+
+    #[test]
+    fn range_leaf_collector_records_exactly_the_leaves_in_range() {
+        let mut h = Harness::new(64);
+        let kernel_cr3 = h.fake_kernel_pml4();
+        let mut space = AddressSpace::new(h.hhdm, kernel_cr3, &mut h.pool).expect("space");
+
+        // The collector is what keeps the pool's hands off the kernel's
+        // REAL mapped frames — only the translation knows where a link
+        // address physically landed (segments map non-linearly), so the
+        // test pins range intersection and leaf identity, not layout.
+        let frame_a = h.pool.alloc().expect("frame a");
+        let frame_b = h.pool.alloc().expect("frame b");
+        space
+            .map_user(&mut h.pool, 0x0040_0000, frame_a, MapPerms::UserRw)
+            .expect("map a");
+        space
+            .map_user(&mut h.pool, 0x0040_1000, frame_b, MapPerms::UserRw)
+            .expect("map b");
+
+        // The range covers exactly the two mapped pages.
+        let mut list = TableFrameList::new();
+        // SAFETY: the harness owns every frame on this path.
+        unsafe {
+            collect_range_leaf_frames(h.hhdm, space.cr3(), 0x0040_0000, 0x0040_2000, &mut list);
+        }
+        assert!(!list.truncated);
+        let got = &mut list.frames[..list.len];
+        got.sort_unstable();
+        assert_eq!(got, &[frame_a.min(frame_b), frame_a.max(frame_b)]);
+
+        // A range one page narrower records only the leaf it covers.
+        let mut list = TableFrameList::new();
+        // SAFETY: the harness owns every frame on this path.
+        unsafe {
+            collect_range_leaf_frames(h.hhdm, space.cr3(), 0x0040_0000, 0x0040_1000, &mut list);
+        }
+        assert_eq!(list.len, 1);
+        assert_eq!(list.frames[0], frame_a);
+
+        // A range touching nothing records nothing.
+        let mut list = TableFrameList::new();
+        // SAFETY: the harness owns every frame on this path.
+        unsafe {
+            collect_range_leaf_frames(h.hhdm, space.cr3(), 0x1000_0000, 0x2000_0000, &mut list);
+        }
+        assert!(!list.truncated);
+        assert_eq!(list.len, 0);
+        space.teardown(&mut h.pool).expect("teardown");
+    }
+
+    #[test]
+    fn range_leaf_collector_crosses_the_top_of_the_address_space() {
+        // A hierarchy hanging off PML4[511], whose entry's range END
+        // wraps past 2^64: the intersection test must not read that end
+        // as "before the range" or the whole kernel half is invisible —
+        // exactly the bug that left the pool excluding fifteen frames.
+        let mut h = Harness::new(64);
+        let root = h.pool.alloc().expect("root");
+        let pdpt = h.pool.alloc().expect("pdpt");
+        let pd = h.pool.alloc().expect("pd");
+        let pt = h.pool.alloc().expect("pt");
+        let data = h.pool.alloc().expect("data");
+        let link = |frame: u64| Pte::table(frame, Pte::WRITABLE).expect("aligned").bits();
+        // PML4[511] -> PDPT[511] -> PD[0] -> PT[0] -> one leaf at the
+        // window base 0xffffffffc0000000: both top entries' range ENDS
+        // wrap past 2^64 (PML4[511] at 2^39 stride, PDPT[511] at 2^30).
+        wr((h.hhdm + root + 511 * 8) as *mut u64, link(pdpt));
+        wr((h.hhdm + pdpt + 511 * 8) as *mut u64, link(pd));
+        wr((h.hhdm + pd) as *mut u64, link(pt));
+        wr(
+            (h.hhdm + pt) as *mut u64,
+            Pte::leaf_4k(data, MapPerms::UserRw.leaf_flags())
+                .expect("aligned")
+                .bits(),
+        );
+
+        let mut list = TableFrameList::new();
+        // The leaf's VA: PML4[511]'s canonical base (sign-extended), then
+        // PDPT[511]'s — the last 1 GiB window, whose range END wraps past
+        // 2^64 — then the first 2 MiB and first 4 KiB entries of that
+        // window. 0xFFFFFF8000000000 | 0x7FC0000000 = 0xFFFFFFFFC0000000.
+        let leaf_va = ((511u64 << 39) | 0xFFFF_0000_0000_0000).wrapping_add(511 << 30);
+        assert_eq!(leaf_va, 0xffff_ffff_c000_0000);
+        // SAFETY: the harness owns every frame on this path.
+        unsafe {
+            collect_range_leaf_frames(
+                h.hhdm,
+                root,
+                leaf_va,
+                leaf_va.wrapping_add(0x1000),
+                &mut list,
+            );
+        }
+        assert!(!list.truncated);
+        assert_eq!(list.len, 1, "the wrapped-end entries must be descended");
+        assert_eq!(list.frames[0], data);
     }
 
     #[test]
