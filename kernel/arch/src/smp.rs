@@ -281,6 +281,218 @@ pub fn count_tick() {}
 #[cfg(not(target_os = "none"))]
 pub fn count_ipi() {}
 
+/// Per-slot work mailbox: the task index + 1 a parked AP should run
+/// (0 = nothing). The BSP's wake path posts and IPIs; the AP's loop
+/// takes. Release on post, acquire on take — the task's saved frame and
+/// space are fully built before the mailbox flips.
+#[cfg(target_os = "none")]
+static AP_WORK: [AtomicU64; gdt::MAX_AP_BANKS] = [const { AtomicU64::new(0) }; gdt::MAX_AP_BANKS];
+
+/// How many APs came up, recorded by [`release_and_collect`]. Read by
+/// the wave's setup long after the evidence line — the driver static it
+/// would otherwise live in is armed only inside `guest_main`, which runs
+/// AFTER this release.
+#[cfg(target_os = "none")]
+static APS_UP: AtomicU64 = AtomicU64::new(0);
+
+/// The recorded AP count (0 on a 1-CPU boot).
+#[cfg(target_os = "none")]
+#[must_use]
+pub fn aps_up() -> usize {
+    APS_UP.load(Ordering::Acquire) as usize
+}
+
+/// The bin-owned AP idle loop. `arch` cannot call bin code directly, so
+/// the wave installs the hook before the APs go live; an uninstalled
+/// hook leaves the APs parked exactly as the SMP slice left them.
+#[cfg(target_os = "none")]
+static AP_IDLE_ENTRY: AtomicU64 = AtomicU64::new(0);
+
+/// Installs the AP idle loop (bin-owned). Called once at launch, before
+/// the APs are released.
+///
+/// # Safety
+///
+/// Must run before the GO release: an AP that passes the hold loop reads
+/// the hook once and jumps.
+#[cfg(target_os = "none")]
+pub unsafe fn install_ap_idle_entry(hook: extern "sysv64" fn(usize) -> !) {
+    // The store itself is atomic; the SAFETY contract is the EXCLUSIVE
+    // pre-GO timing (no AP may read a half-installed hook — release store
+    // paired with the reader's acquire).
+    AP_IDLE_ENTRY.store(hook as usize as u64, Ordering::Release);
+}
+
+/// Posts `task` (index) to `slot`'s mailbox: the parked AP runs it next.
+#[cfg(target_os = "none")]
+pub fn ap_post_work(slot: usize, task: usize) {
+    AP_WORK[slot].store(task as u64 + 1, Ordering::Release);
+}
+
+/// Takes this AP's posted work, if any (release/ acquire against the
+/// poster's fully-built resume state).
+#[cfg(target_os = "none")]
+pub fn ap_take_work(slot: usize) -> Option<usize> {
+    let v = AP_WORK[slot].swap(0, Ordering::Acquire);
+    usize::try_from(v).ok().and_then(|v| v.checked_sub(1))
+}
+
+/// This CPU's bank slot (gs:16, reserved[0]). KERNEL-MODE ONLY: the
+/// syscall entry stub has already swapped to the kernel GS base when this
+/// runs. Interrupt entry does NOT swap GS — an interrupt handler reading
+/// this names the user base once a guest runs (see the GS-free
+/// attribution in [`count_tick`]).
+#[must_use]
+pub fn this_cpu_slot() -> usize {
+    let v: u64;
+    // SAFETY: gs-relative read of this CPU's own per-CPU area, valid under
+    // the kernel-GS condition documented above. The slot byte is installed
+    // once at AP bring-up, so `readonly` (not `nomem`) is the honest
+    // contract: the asm reads memory it does not write.
+    unsafe {
+        core::arch::asm!(
+            "mov {v}, gs:16",
+            v = out(reg) v,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+    v as usize
+}
+
+/// The task this CPU's router answers for (gs:40 = reserved[3], the
+/// per-CPU current). KERNEL-MODE ONLY (see [`this_cpu_slot`]); 0 = none.
+/// The BSP's pick and the AP's resume both install it before entering
+/// ring 3, which makes the router's task lookup per-CPU — a single
+/// global `current` breaks the moment two CPUs answer different tasks.
+#[must_use]
+pub fn current_task() -> Option<usize> {
+    let v: u64;
+    // SAFETY: gs-relative read at byte 40 (16 + 3*8 = reserved[3]),
+    // installed before ring-3 entry, kernel GS active. The stored value
+    // is task+1, so 0 = none and task 0 reads back as Some(0).
+    unsafe {
+        core::arch::asm!(
+            "mov {v}, gs:40",
+            v = out(reg) v,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+    usize::try_from(v).ok().and_then(|v| v.checked_sub(1))
+}
+
+/// The program frame this CPU's router reads and writes the guest block
+/// through (gs:32 = reserved[4]). KERNEL-MODE ONLY (see
+/// [`this_cpu_slot`]). Per-CPU because two CPUs dispatching concurrently
+/// would otherwise write each other's program pages through the shared
+/// HHDM alias.
+#[must_use]
+pub fn prog_frame() -> u64 {
+    let v: u64;
+    // SAFETY: gs-relative read at byte 32 (16 + 4*8 = reserved[4]),
+    // installed before ring-3 entry, kernel GS active.
+    unsafe {
+        core::arch::asm!(
+            "mov {v}, gs:32",
+            v = out(reg) v,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+    v
+}
+
+/// Installs this CPU's program frame for the router's block I/O.
+#[cfg(target_os = "none")]
+pub fn set_prog_frame(frame: u64) {
+    // SAFETY: gs-relative write of this CPU's own per-CPU area, kernel
+    // GS active, no other writer on this CPU.
+    unsafe {
+        core::arch::asm!(
+            "mov gs:32, {v}",
+            v = in(reg) frame,
+            options(nostack)
+        );
+    }
+}
+
+/// The caller identity this CPU's router dispatches for (gs:48 =
+/// reserved[5], the packed process handle; 0 = none). KERNEL-MODE ONLY
+/// (see [`this_cpu_slot`]). Per-CPU for the same reason as the program
+/// frame: two CPUs dispatching concurrently must each answer their own
+/// task.
+#[must_use]
+pub fn caller_handle() -> u64 {
+    let v: u64;
+    // SAFETY: gs-relative read at byte 48 (16 + 5*8 = reserved[5]),
+    // installed before ring-3 entry, kernel GS active.
+    unsafe {
+        core::arch::asm!(
+            "mov {v}, gs:48",
+            v = out(reg) v,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+    v
+}
+
+/// Installs this CPU's packed caller handle (0 = none).
+#[cfg(target_os = "none")]
+pub fn set_caller_handle(packed: u64) {
+    // SAFETY: gs-relative write of this CPU's own per-CPU area, kernel
+    // GS active, no other writer on this CPU.
+    unsafe {
+        core::arch::asm!(
+            "mov gs:48, {v}",
+            v = in(reg) packed,
+            options(nostack)
+        );
+    }
+}
+
+/// Installs the per-CPU current-task index (0 = none) for THIS cpu.
+#[cfg(target_os = "none")]
+pub fn set_current_task(task: usize) {
+    let v = (task as u64).saturating_add(1);
+    // SAFETY: gs-relative write of this CPU's own per-CPU area, kernel
+    // GS active, no other writer on this CPU.
+    unsafe {
+        core::arch::asm!(
+            "mov gs:40, {v}",
+            v = in(reg) v,
+            options(nostack)
+        );
+    }
+}
+
+/// Clears this CPU's current-task slot (the escape scripts answer with
+/// no task: a stale slot would route an escape syscall into sched mode).
+#[cfg(target_os = "none")]
+pub fn clear_current_task() {
+    // SAFETY: gs-relative write of this CPU's own per-CPU area.
+    unsafe {
+        core::arch::asm!("mov qword ptr gs:40, 0", options(nostack));
+    }
+}
+
+/// Directs the counted IPI vector at `slot`'s LAPIC — the parked AP's
+/// `hlt` exits and its loop takes the posted work.
+///
+/// # Safety
+///
+/// `slot` must name a started, holding-or-live AP.
+#[cfg(target_os = "none")]
+pub unsafe fn wake_ap_slot(hhdm: u64, slot: usize) -> Result<(), &'static str> {
+    // SAFETY: caller contract; the window wraps this CPU's own LAPIC
+    // bank, whose ICR addresses the target's LAPIC id.
+    unsafe {
+        with_current_cpu_lapic(hhdm, |lapic| {
+            lapic.send_ipi(
+                SLOT_LAPIC_ID[slot].load(Ordering::Relaxed),
+                LAPIC_IPI_VECTOR,
+            )
+        })
+    }
+}
+
 /// The slot whose banked LAPIC answers at THIS cpu — read from the
 /// LAPIC's own ID register, never GS (see [`count_tick`]). The register
 /// file is banked per CPU, so the same window address names the
@@ -462,6 +674,7 @@ pub unsafe fn bsp_bring_up(hhdm: u64) -> Result<SmpReport, &'static str> {
     for (s, id) in ap_lapic_ids.iter_mut().enumerate() {
         *id = SLOT_LAPIC_ID[s].load(Ordering::Relaxed);
     }
+    APS_UP.store(u64::from(started), Ordering::Release);
     let report = SmpReport {
         cpu_count: cpu_count as u32,
         bsp_lapic_id,
@@ -619,9 +832,14 @@ unsafe fn with_current_cpu_lapic<R>(
     f(&mut lapic)
 }
 
-/// Top of bank `slot`'s idle stack.
+/// Top of bank `slot`'s idle stack. The AP park-return resets RSP here:
+/// a parked task's router frame is abandoned with the task (it resumes
+/// fresh from its saved frame), and without the reset every park would
+/// march the loop's stack deeper through the task's kernel stack until
+/// it overflows.
 #[cfg(target_os = "none")]
-fn ap_idle_stack_top(slot: usize) -> u64 {
+#[must_use]
+pub fn ap_idle_stack_top(slot: usize) -> u64 {
     (core::ptr::addr_of!(AP_IDLE_STACKS) as usize
         + slot * core::mem::size_of::<ApIdleStack>()
         + core::mem::size_of::<ApIdleStack>()) as u64
@@ -820,8 +1038,17 @@ extern "sysv64" fn ap_main(slot: usize, top: u64, info: &'static MpInfo) -> ! {
         core::arch::asm!("sti", options(nomem, nostack));
         record_stage(slot, stage::LIVE);
 
+        // The bin's idle loop takes over if installed (APs hosting
+        // guests): it posts work via the mailbox and resumes tasks on
+        // this CPU. Uninstalled, the AP parks as the SMP slice left it.
+        let addr = AP_IDLE_ENTRY.load(Ordering::Acquire);
+        if addr != 0 {
+            // SAFETY: the installer wrote a valid bin-owned fn address.
+            let hook: extern "sysv64" fn(usize) -> ! = unsafe { core::mem::transmute(addr) };
+            hook(slot);
+        }
         // Park: the timer and the directed IPI are serviced by the IDT on
-        // this stack; the kernel has no AP work for this slice yet.
+        // this stack; no AP work exists for this build.
         loop {
             core::arch::asm!("hlt", options(nomem, nostack));
         }

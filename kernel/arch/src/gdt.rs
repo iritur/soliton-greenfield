@@ -348,6 +348,27 @@ pub unsafe fn arm_ap_tables(slot: usize, rsp0: u64) {
     }
 }
 
+/// Sets bank `slot`'s TSS RSP0 to `top` — the task kernel stack the AP's
+/// next ring-3 -> ring-0 interrupt frame lands on.
+///
+/// # Safety
+///
+/// Ring 0; the AP bank is exclusively owned by its CPU between its
+/// bring-up and this write, and no interrupt may fire mid-rewrite (IF is
+/// clear in the kernel).
+pub unsafe fn set_ap_tss_rsp0(slot: usize, top: u64) {
+    // SAFETY: the AP's own TSS bank, written raw like `arm_ap_tables`.
+    let tss = AP_TASK_STATE_SEGMENT[slot].as_mut_ptr();
+    // SAFETY: RSP0 is the first qword of the wrapped TSS (rsp[0] at byte
+    // offset 4 of the struct — unaligned for a u64, hence write_unaligned).
+    // Deref of the AP's own TSS static (bank exclusivity above).
+    let field = unsafe { core::ptr::addr_of_mut!((*tss).0.rsp[0]) };
+    // SAFETY: byte offset within the 112-byte aligned placement wrapper.
+    unsafe {
+        core::ptr::write_unaligned(field, top);
+    }
+}
+
 /// Fills the BSP TSS and GDT statics through their raw slots.
 ///
 /// # Safety

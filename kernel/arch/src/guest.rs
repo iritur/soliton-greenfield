@@ -810,6 +810,9 @@ struct Driver {
     ipc_samples: [u64; SAMPLES_COUNT],
     /// The current run is the IPC ping-pong (its verdict differs).
     ipc_run: bool,
+    /// Per-task AP pin (the IPC run pins its echoer to slot 1 when an AP
+    /// is up). `None` = the task runs wherever the BSP pick puts it.
+    ap_pin: [Option<usize>; 2],
     /// The IPC run's SECOND port (the prober's wait side). `sched_port`
     /// carries the echoer's; both close at the verdict.
     ipc_port_b: Option<sol_core::handle::Handle>,
@@ -820,7 +823,7 @@ struct Driver {
     /// The driver's logical clock (invariant I6: time as a parameter —
     /// no ambient reads). One tick per driver event; `(seed, commit)`
     /// reproduces the whole run, burst ramps included.
-    sched_ticks: u64,
+    sched_ticks: core::sync::atomic::AtomicU64,
 }
 
 #[cfg(target_os = "none")]
@@ -959,6 +962,114 @@ extern "sysv64" fn seed_buddy_window() {
     }
 }
 
+/// The two-CPU dispatch lock: the router's `Kernel::dispatch` and the
+/// scheduler bookkeeping touch shared core state (port queues, the trace
+/// scratch, the run queue) that was built single-CPU. One coarse lock
+/// serializes kernel-side dispatch across CPUs; the tasks still overlap
+/// in ring 3. Reversal: per-object locks land with real guests (M1.5+).
+static DISPATCH_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "none")]
+fn dispatch_lock() {
+    while DISPATCH_LOCK.swap(true, core::sync::atomic::Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(target_os = "none")]
+fn dispatch_unlock() {
+    DISPATCH_LOCK.store(false, core::sync::atomic::Ordering::Release);
+}
+
+/// The AP idle loop (installed via `install_ap_idle_entry`): take posted
+/// work, resume that task on this CPU, and halt until the next wake IPI
+/// or timer tick. Park and exit come back through the router, which
+/// returns here on the idle stack — never through the BSP's trampoline
+/// (a single shared stack).
+#[cfg(target_os = "none")]
+extern "sysv64" fn ap_host_loop(slot: usize) -> ! {
+    loop {
+        if let Some(task) = sol_arch::smp::ap_take_work(slot) {
+            com1_print_hex("dbg: ap slot ", slot as u64, " took task ");
+            com1_print_hex("", task as u64, "");
+            resume_task_on_ap(task, slot);
+        }
+        // SAFETY: the sti/hlt pair sleeps with interrupts enabled — the
+        // wake IPI or the LAPIC timer exits it — and cli restores the
+        // kernel's IF=0 convention. IF matters here: a park-return jumps
+        // in from the router with IF=0 (SFMASK cleared it at syscall
+        // entry), and without the sti every later wake IPI would pend
+        // forever.
+        unsafe {
+            core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+        }
+    }
+}
+
+/// Resumes task `task` on AP `slot`: the AP-side mirror of the BSP pick
+/// body — its own per-CPU stack switch, its own TSS RSP0, its own CR3,
+/// its own current-task slot. Never returns (ring 3 takes over; the
+/// task's park/exit re-enter the router, which returns to the loop).
+#[cfg(target_os = "none")]
+fn resume_task_on_ap(task: usize, slot: usize) -> ! {
+    let (prog_frame, saved, kstack_top) = {
+        let driver = unsafe { driver_ref() };
+        let t = driver.tasks[task].as_ref().expect("posted task exists");
+        (t.prog_frame, t.saved, t.kstack_top)
+    };
+    // The AP's own per-CPU stack switch: the syscall stub lands here.
+    // SAFETY: the bank is this AP's exclusively-owned per-CPU area.
+    unsafe {
+        (*sol_arch::smp::AP_PER_CPU[slot].as_mut_ptr()).kernel_stack_top = kstack_top;
+    }
+    // SAFETY: the AP's own TSS bank; IF is clear in the kernel.
+    unsafe {
+        sol_arch::gdt::set_ap_tss_rsp0(slot, kstack_top);
+    }
+    // The block I/O reads/writes the ACTIVE space's program frame through
+    // HHDM — per-CPU, or two CPUs dispatching concurrently would write
+    // each other's program pages.
+    sol_arch::smp::set_prog_frame(prog_frame);
+    sol_arch::smp::set_current_task(task);
+    com1_print_hex("dbg: resumed task ", task as u64, " on slot ");
+    com1_print_hex("", slot as u64, "");
+    let space = unsafe { driver_ref() }.tasks[task]
+        .as_ref()
+        .expect("posted task exists")
+        .space
+        .as_ref()
+        .expect("task space");
+    // SAFETY: the task's tables were built at setup; the previous CR3 is
+    // the kernel root (restored at park-return).
+    unsafe {
+        space.activate();
+        enter_user(&saved);
+    }
+}
+
+/// The AP park/exit return: abandon the router's frame (the parked task
+/// resumes fresh from its saved frame; an exited task never resumes) and
+/// restart the AP loop on its own idle stack. A plain jump without the
+/// RSP reset would march the loop's frame deeper down the task's kernel
+/// stack every park until it overflowed.
+#[cfg(target_os = "none")]
+fn park_return_on_ap(slot: usize) -> ! {
+    let idle_top = sol_arch::smp::ap_idle_stack_top(slot);
+    // SAFETY: the switch starts the loop at its entry on a fresh stack;
+    // nothing on the abandoned frame is referenced again.
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {top}",
+            "mov rdi, {slot}",
+            "jmp {loop_fn}",
+            top = in(reg) idle_top,
+            slot = in(reg) slot,
+            loop_fn = in(reg) ap_host_loop as usize,
+            options(noreturn)
+        );
+    }
+}
+
 /// Answers one syscall on the trampoline stack and returns.
 ///
 /// The 16 KiB guest kernel stacks cannot host `Kernel::dispatch`'s debug
@@ -976,7 +1087,23 @@ unsafe fn dispatch_on_trampoline(
     frame: *mut TrapFrame,
     answer: extern "sysv64" fn(*mut TrapFrame),
 ) {
-    let top = unsafe { *TRAMPOLINE_TOP.as_ptr() };
+    // PER-SLOT dispatch stacks: the trampoline section is 1 MiB, and two
+    // CPUs sharing ONE dispatch stack would overwrite each other's frames
+    // mid-dispatch — every guest syscall comes through here, on whichever
+    // CPU ran the task. AP slot N (1..7) dispatches from a 96 KiB slice
+    // carved from the BOTTOM (top = base + N * 96 KiB); the BSP keeps
+    // everything from base + 672 KiB up to the 1 MiB top — over 350 KiB
+    // of descent room, because ITS Kernel::dispatch debug frame is the
+    // deepest stack user this kernel has (it once smashed a 16 KiB guest
+    // stack and the statics below it).
+    let slot = sol_arch::smp::this_cpu_slot();
+    let top = if slot == 0 {
+        unsafe { *TRAMPOLINE_TOP.as_ptr() }
+    } else {
+        let base = core::ptr::addr_of!(TRAMPOLINE_STACK) as u64;
+        let slice = 96 * 1024u64;
+        base + (slot as u64) * slice
+    };
     // The arm at launch is the only writer; a zero here means it never
     // landed, and the switch below would push at RSP - 8 = -8. Refuse
     // loudly instead of triple-faulting.
@@ -1136,7 +1263,16 @@ unsafe fn pool_ref() -> PoolMut {
 #[cfg(target_os = "none")]
 unsafe fn driver_ref() -> DriverMut {
     // SAFETY: initialized in `guest_main`.
-    unsafe { (*DRIVER.as_mut_ptr()).as_mut().expect("driver armed") }
+    unsafe {
+        match (*DRIVER.as_mut_ptr()).as_mut() {
+            Some(d) => d,
+            None => {
+                let slot: u64;
+                core::arch::asm!("mov {v}, gs:16", v = out(reg) slot, options(readonly, nostack, preserves_flags));
+                panic!("driver armed (cpu slot {})", slot);
+            }
+        }
+    }
 }
 
 // The guest payload's entry symbol and end (see the global assembly at
@@ -1508,9 +1644,22 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
         ((block_va - (0x0050_0000 + (HEADER_QWORDS * 8) as u64)) / (BLOCK_SIZE as u64)) as usize
     };
 
-    let (caller, prog_frame) = {
-        let driver = unsafe { driver_ref() };
-        (driver.child.expect("a guest is running"), driver.prog_frame)
+    // The CALLER and the program frame are PER-CPU: two CPUs dispatching
+    // concurrently must each read their own task's identity and their own
+    // program frame through the HHDM alias (a shared scratch would make
+    // one CPU write the other's program page). The sched path derives
+    // both from the per-CPU task index; the escape path keeps the driver
+    // scratch (it never leaves the BSP).
+    let (caller, prog_frame) = match sol_arch::smp::current_task() {
+        Some(task) => {
+            let driver = unsafe { driver_ref() };
+            let t = driver.tasks[task].as_ref().expect("current task exists");
+            (t.caller, t.prog_frame)
+        }
+        None => {
+            let driver = unsafe { driver_ref() };
+            (driver.child.expect("a guest is running"), driver.prog_frame)
+        }
     };
     let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
     let page = hhdm + prog_frame;
@@ -1558,6 +1707,7 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
         return;
     }
 
+    dispatch_lock();
     let result = {
         let kernel = unsafe { kernel_ref() };
         kernel.dispatch(caller, id, &mut args)
@@ -1586,9 +1736,21 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
     // trampoline; the three outcomes are park (blocking arm refused to
     // complete), exit (process_exit), and wake (a wake list named parked
     // threads). The escape/bench path below is unchanged.
-    let sched_mode = unsafe { driver_ref() }.current != usize::MAX;
-    if sched_mode {
-        let task = unsafe { driver_ref() }.current;
+    // The sched run answers on whichever CPU runs the task: the current
+    // task index is PER-CPU (installed at every pick/resume). Kernel-mode
+    // GS reads are safe here — the syscall entry stub swapped GS.
+    let sched_task = sol_arch::smp::current_task();
+    if let Some(task) = sched_task {
+        let on_ap = sol_arch::smp::this_cpu_slot() != 0;
+        if on_ap {
+            com1_print_hex(
+                "dbg: router slot ",
+                sol_arch::smp::this_cpu_slot() as u64,
+                " task ",
+            );
+            com1_print_hex("", task as u64, " id ");
+            com1_print_hex("", u64::from(id), "");
+        }
         // The answer words are the KERNEL's only after a successful
         // dispatch: a refusal leaves `args` holding the guest's own block
         // words, so every scheduler decision below (wake, delivered, park,
@@ -1600,27 +1762,51 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
         if answered
             && (id == sol_abi::syscall::port_queue::ID || id == sol_abi::syscall::futex_wake::ID)
         {
+            let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
             let count = args.word(3) as usize;
+            let driver = unsafe { driver_ref() };
             for slot in 0..count.min(3) {
                 let woken_id = args.word(slot);
-                for opt in driver_tasks_mut() {
+                for (task_idx, opt) in driver_tasks_mut().iter_mut().enumerate() {
                     if let Some(t) = opt {
                         if t.caller.thread.packed() == woken_id && t.state == TaskState::Parked {
                             t.state = TaskState::Ready;
+                            // A PINNED task never queues: its owning AP
+                            // runs it — post the work and direct the IPI
+                            // at that slot (the parked AP's hlt exits).
+                            if let Some(pin) = driver.ap_pin[task_idx] {
+                                sol_arch::smp::ap_post_work(pin, task_idx);
+                                // SAFETY: the pin names a live, started AP.
+                                unsafe {
+                                    let _ = sol_arch::smp::wake_ap_slot(hhdm, pin);
+                                }
+                                continue;
+                            }
                             // The woken task rejoins the run queue; its
                             // accrued vruntime rides the record.
                             if let Some(record) = t.sched.take() {
                                 let driver = unsafe { driver_ref() };
-                                driver.sched_ticks += 1;
                                 // BORE wake: ramp + position, then the
                                 // plain refusal rules.
-                                if driver
-                                    .queue
-                                    .insert_wake(record, driver.sched_ticks)
-                                    .is_err()
-                                {
+                                let now = driver
+                                    .sched_ticks
+                                    .fetch_add(1, core::sync::atomic::Ordering::Acquire)
+                                    + 1;
+                                if driver.queue.insert_wake(record, now).is_err() {
                                     t.state = TaskState::Exited;
                                     driver.failed = true;
+                                }
+                                // The WAKER runs on this CPU: when that is
+                                // an AP and the wakee is a BSP task, the
+                                // BSP is parked in the pick loop's hlt —
+                                // the kernel's LAPIC timer never fires
+                                // under IF=0, so only this directed IPI
+                                // can wake its wait.
+                                if on_ap {
+                                    // SAFETY: slot 0 is the live BSP.
+                                    unsafe {
+                                        let _ = sol_arch::smp::wake_ap_slot(hhdm, 0);
+                                    }
                                 }
                             }
                         }
@@ -1628,6 +1814,7 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
                 }
             }
             // Return normally: the waker sysretqs back and keeps running.
+            dispatch_unlock();
             return;
         }
         // Delivered evidence: a completed port_wait records the key it
@@ -1676,12 +1863,25 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
                     // moved it off the queue); a parked task is not queued.
                     // Stamp the block tick: the wake measures the sleep
                     // length against it for the BORE burst ramp.
-                    driver.sched_ticks += 1;
+                    let now = driver
+                        .sched_ticks
+                        .fetch_add(1, core::sync::atomic::Ordering::Acquire)
+                        + 1;
                     if let Some(record) = t.sched.take() {
-                        t.sched = Some(record.mark_blocked_at(driver.sched_ticks));
+                        t.sched = Some(record.mark_blocked_at(now));
                     }
                 }
             }
+            if on_ap {
+                com1_print_hex("dbg: park task ", task as u64, " on slot ");
+                com1_print_hex("", sol_arch::smp::this_cpu_slot() as u64, "");
+                // The AP has no pick loop: back to its idle stack; the
+                // posted wake IPI drives it. NEVER the BSP's trampoline —
+                // one shared stack, two CPUs.
+                dispatch_unlock();
+                park_return_on_ap(sol_arch::smp::this_cpu_slot());
+            }
+            dispatch_unlock();
             // SAFETY: trampoline top armed at launch; the park chain
             // abandons this stack exactly like the exit path.
             unsafe {
@@ -1701,15 +1901,26 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
                     // runs again (it drops with the task record).
                 }
             }
+            if on_ap {
+                // The AP cannot run the finish path (the trampoline and
+                // the serial verdict are the BSP's): back to the idle
+                // loop. The BSP's pick loop tears AP-exited tasks down
+                // before the verdict.
+                dispatch_unlock();
+                park_return_on_ap(sol_arch::smp::this_cpu_slot());
+            }
+            dispatch_unlock();
             // SAFETY: trampoline top armed at launch.
             unsafe {
                 run_on_trampoline(sched_finish_task_trampoline);
             }
         }
         // Otherwise: return normally — the stub sysretqs back.
+        dispatch_unlock();
         return;
     }
 
+    dispatch_unlock();
     if id == sol_abi::syscall::process_exit::ID {
         // The guest ended its life. Everything from the verdict through
         // the next entry runs on the trampoline; the guest kernel stack
@@ -2336,12 +2547,21 @@ fn ipc_setup(
         };
 
         let driver = unsafe { driver_ref() };
-        let sched_task = sol_sched::SchedTask::default_class(
-            sol_sched::TaskId(i as u64),
-            1, // one logical tick per run — the driver's quantum
-        );
-        if driver.queue.insert(sched_task).is_err() {
-            return Err("the ipc run queue refused a task");
+        // THE PIN: the echoer (task 1) runs on AP slot 1 when one came up;
+        // a 1-CPU boot degrades to the BSP-only path (both tasks queued).
+        // The pinned task never queues — its owning AP runs it, and its
+        // EEVDF record just rides the task record.
+        let pinned = i == 1 && sol_arch::smp::aps_up() >= 1;
+        if pinned {
+            driver.ap_pin[i] = Some(1);
+        } else {
+            let sched_task = sol_sched::SchedTask::default_class(
+                sol_sched::TaskId(i as u64),
+                1, // one logical tick per run — the driver's quantum
+            );
+            if driver.queue.insert(sched_task).is_err() {
+                return Err("the ipc run queue refused a task");
+            }
         }
         driver.tasks[i] = Some(GuestTask {
             caller,
@@ -2376,110 +2596,163 @@ extern "sysv64" fn sched_pick_trampoline() -> ! {
     unsafe {
         AddressSpace::activate_cr3(driver_ref().kernel_cr3);
     }
+    // Bounded waits: each pass hlts once (the LAPIC timer or a wake IPI
+    // exits it) — thousands of exits cover the wave's round trips; a
+    // wedged AP surfaces as this bound, not as a silent hang.
+    let mut waits: u64 = 0;
+    loop {
+        // The real scheduler picks (M1.4): the least-urgent queued task LEAVES
+        // the queue and runs — the queue holds exactly the runnable tasks, so
+        // a running or parked task is never re-picked. EEVDF orders by accrued
+        // vruntime; equal weights and equal vruntimes break ties by task id,
+        // so the first pick is bank 0.
+        let picked: Option<usize> = {
+            let driver = unsafe { driver_ref() };
+            driver
+                .sched_ticks
+                .fetch_add(1, core::sync::atomic::Ordering::Acquire);
+            driver.queue.pop_least_urgent().map(|record| {
+                let slot = record.id().0 as usize;
+                if let Some(Some(t)) = driver.tasks.get_mut(slot) {
+                    // The record rides on the task while it runs or parks; a
+                    // wake re-queues it, an exit drops it.
+                    t.sched = Some(record);
+                }
+                slot
+            })
+        };
 
-    // The real scheduler picks (M1.4): the least-urgent queued task LEAVES
-    // the queue and runs — the queue holds exactly the runnable tasks, so
-    // a running or parked task is never re-picked. EEVDF orders by accrued
-    // vruntime; equal weights and equal vruntimes break ties by task id,
-    // so the first pick is bank 0.
-    let picked: Option<usize> = {
-        let driver = unsafe { driver_ref() };
-        driver.sched_ticks += 1;
-        driver.queue.pop_least_urgent().map(|record| {
-            let slot = record.id().0 as usize;
-            if let Some(Some(t)) = driver.tasks.get_mut(slot) {
-                // The record rides on the task while it runs or parks; a
-                // wake re-queues it, an exit drops it.
-                t.sched = Some(record);
+        if let Some(i) = picked {
+            let (caller, prog_frame, saved) = {
+                let driver = unsafe { driver_ref() };
+                let t = driver.tasks[i].as_ref().expect("picked exists");
+                (t.caller, t.prog_frame, t.saved)
+            };
+            let (space_ref, kstack_top) = {
+                let driver = unsafe { driver_ref() };
+                let t = driver.tasks[i].as_ref().expect("picked exists");
+                (t.space.as_ref().expect("task space"), t.kstack_top)
+            };
+            // SAFETY: exclusive boot write between tasks.
+            unsafe {
+                (*PER_CPU.as_mut_ptr()).kernel_stack_top = kstack_top;
+                set_tss_rsp0(kstack_top);
             }
-            slot
-        })
-    };
-
-    if let Some(i) = picked {
-        let (caller, prog_frame, saved) = {
-            let driver = unsafe { driver_ref() };
-            let t = driver.tasks[i].as_ref().expect("picked exists");
-            (t.caller, t.prog_frame, t.saved)
-        };
-        let (space_ref, kstack_top) = {
-            let driver = unsafe { driver_ref() };
-            let t = driver.tasks[i].as_ref().expect("picked exists");
-            (t.space.as_ref().expect("task space"), t.kstack_top)
-        };
-        // SAFETY: exclusive boot write between tasks.
-        unsafe {
-            (*PER_CPU.as_mut_ptr()).kernel_stack_top = kstack_top;
-            set_tss_rsp0(kstack_top);
+            // The router answers with the PER-CPU identity (caller, program
+            // frame, current task) — a single shared scratch breaks the moment
+            // an AP dispatches concurrently.
+            sol_arch::smp::set_prog_frame(prog_frame);
+            sol_arch::smp::set_current_task(i);
+            {
+                let driver = unsafe { driver_ref() };
+                driver.child = Some(caller);
+                driver.prog_frame = prog_frame;
+                driver.current = i;
+                driver.trace = driver.tasks[i].as_ref().expect("picked").trace;
+                driver.samples_frame = 0;
+            }
+            // SAFETY: the task's tables were built at setup; no references
+            // into another space's user pages are held across this switch.
+            unsafe {
+                space_ref.activate();
+                enter_user(&saved);
+            }
         }
+
+        // Nothing queued for the BSP: drive the pinned tasks (post + IPI),
+        // tear down AP-exited tasks, and wait — bounded — for wakes. The old
+        // immediate-deadlock FAIL held only while every task ran on the BSP;
+        // with an AP hosting a task, a parked BSP task's wake comes FROM the
+        // AP, and the timer tick re-loops this wait until it arrives.
+        let mut any_parked = false;
+        let mut all_exited = true;
+        let mut any_postable = false;
         {
             let driver = unsafe { driver_ref() };
-            driver.child = Some(caller);
-            driver.prog_frame = prog_frame;
-            driver.current = i;
-            driver.trace = driver.tasks[i].as_ref().expect("picked").trace;
-            driver.samples_frame = 0;
-        }
-        // SAFETY: the task's tables were built at setup; no references
-        // into another space's user pages are held across this switch.
-        unsafe {
-            space_ref.activate();
-            enter_user(&saved);
-        }
-    }
-
-    // Nobody Ready: all exited → the sched verdict; some parked with
-    // nothing to run → their wakes can only come from a running task, so
-    // this is a deadlock the boot must refuse.
-    let mut any_parked = false;
-    let mut all_exited = true;
-    {
-        let driver = unsafe { driver_ref() };
-        for opt in driver.tasks.iter() {
-            match opt {
-                Some(t) if t.state != TaskState::Exited => all_exited = false,
-                _ => {}
+            // AP-exited tasks are torn down HERE (the AP cannot run the
+            // finish path — the trampoline and the verdict are the BSP's).
+            for i in 0..driver.tasks.len() {
+                let needs_finish = driver.tasks[i]
+                    .as_ref()
+                    .map(|t| t.state == TaskState::Exited && t.space.is_some())
+                    .unwrap_or(false);
+                if needs_finish {
+                    finish_exited_task(i);
+                }
             }
-            if let Some(t) = opt {
-                if t.state == TaskState::Parked {
-                    any_parked = true;
+            let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
+            for (i, opt) in driver.tasks.iter().enumerate() {
+                if let Some(t) = opt {
+                    if t.state != TaskState::Exited {
+                        all_exited = false;
+                    }
+                    if t.state == TaskState::Parked {
+                        any_parked = true;
+                    }
+                    if t.state == TaskState::Ready {
+                        if let Some(pin) = driver.ap_pin[i] {
+                            sol_arch::smp::ap_post_work(pin, i);
+                            com1_print_hex("dbg: post task ", i as u64, " -> slot ");
+                            com1_print_hex("", pin as u64, "");
+                            // SAFETY: the pin names a live, started AP.
+                            unsafe {
+                                let _ = sol_arch::smp::wake_ap_slot(hhdm, pin);
+                            }
+                            any_postable = true;
+                        }
+                    }
                 }
             }
         }
-    }
-    if all_exited {
-        // The verdict differs by the run: the IPC ping-pong reads the
-        // prober's round-trip samples; the port-wake run checks the FIFO.
-        if unsafe { driver_ref() }.ipc_run {
-            ipc_finish_script();
-        }
-        sched_finish_script();
-    }
-    // A parked task's wake can only come from a running task, and none is
-    // Ready: the run can never progress again.
-    if any_parked {
-        com1_print("guest FAIL: scheduler deadlock (parked tasks, nothing running)");
-        // Diagnosis: which task sits where, and what the prober actually
-        // got back (a refused wait spins without parking).
-        for (i, opt) in unsafe { driver_ref() }.tasks.iter().enumerate() {
-            if let Some(t) = opt {
-                com1_print_hex("  task ", i as u64, " state ");
-                com1_print_hex("", t.state as u64, " delivered ");
-                com1_print_hex("", t.delivered_len as u64, "");
+        if all_exited {
+            // The verdict differs by the run: the IPC ping-pong reads the
+            // prober's round-trip samples; the port-wake run checks the FIFO.
+            if unsafe { driver_ref() }.ipc_run {
+                ipc_finish_script();
             }
+            sched_finish_script();
         }
-    } else {
-        com1_print("guest FAIL: scheduler stuck (no ready task, none parked)");
-    }
-    crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+        if !any_parked && !any_postable {
+            // Nothing parked, nothing postable, nothing queued: the run can
+            // never progress again.
+            com1_print("guest FAIL: scheduler stuck (no ready task, none parked)");
+            crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+        }
+        waits += 1;
+        if waits > 50_000 {
+            com1_print(
+                "guest FAIL: scheduler wait bound exhausted (parked/pinned work never progressed)",
+            );
+            for (i, opt) in unsafe { driver_ref() }.tasks.iter().enumerate() {
+                if let Some(t) = opt {
+                    com1_print_hex("  task ", i as u64, " state ");
+                    com1_print_hex("", t.state as u64, " delivered ");
+                    com1_print_hex("", t.delivered_len as u64, "");
+                }
+            }
+            crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+        }
+        // SAFETY: the sti/hlt pair sleeps with interrupts enabled — the
+        // pending LAPIC timer or a wake IPI exits the hlt — and cli
+        // restores the kernel's IF=0 convention before anything else
+        // runs. sti's one-instruction shadow makes the pair race-free (an
+        // interrupt arriving between them is taken once the hlt begins).
+        unsafe {
+            core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+        }
+    } // the bounded-wait loop
 }
 
 /// Finishes the task that just exited (current): kernel translation back,
 /// its space torn down, its parent-side handles closed. Then the verdict
 /// once every task has exited, else the next pick. Never returns.
 #[cfg(target_os = "none")]
-extern "sysv64" fn sched_finish_task_trampoline() -> ! {
-    let task = unsafe { driver_ref() }.current;
+/// Finishes one exited task: kernel translation back, its samples page
+/// copied out, its space torn down, its parent-side handles closed.
+/// Called from the BSP's trampoline (a BSP exit) and from the pick loop
+/// (an AP exit — the AP cannot run the finish path).
+#[cfg(target_os = "none")]
+fn finish_exited_task(task: usize) {
     // SAFETY: back to the kernel's own translation before freeing the
     // exiting task's space (never tear down the active root).
     unsafe {
@@ -2543,6 +2816,15 @@ extern "sysv64" fn sched_finish_task_trampoline() -> ! {
     sched_pick_trampoline();
 }
 
+#[cfg(target_os = "none")]
+extern "sysv64" fn sched_finish_task_trampoline() -> ! {
+    let task = unsafe { driver_ref() }.current;
+    finish_exited_task(task);
+    // SAFETY (the contract on sched_pick_trampoline): the chain continues
+    // on the trampoline.
+    sched_pick_trampoline();
+}
+
 /// The sched verdict: every task's trace clean, and the waiter's
 /// delivered-key sequence matching the waker's queue order — the FIFO
 /// evidence recorded at dispatch. Then the next script. Never returns.
@@ -2592,6 +2874,7 @@ extern "sysv64" fn sched_finish_script() -> ! {
     // plain escape path, and a stale `current` would route their exit
     // through the sched teardown (closing already-closed handles).
     driver.current = usize::MAX;
+    sol_arch::smp::clear_current_task();
     // The run's port: closed in the parent's table — the seeding handed
     // the tasks derived copies, so nothing references the original.
     if let Some(port) = driver.sched_port.take() {
@@ -2663,6 +2946,7 @@ extern "sysv64" fn ipc_finish_script() -> ! {
     let driver = unsafe { driver_ref() };
     driver.ipc_run = false;
     driver.current = usize::MAX;
+    sol_arch::smp::clear_current_task();
     // The run's port: closed in the parent's table (the seeding handed
     // the tasks derived copies).
     for port in [driver.sched_port.take(), driver.ipc_port_b.take()]
@@ -3350,6 +3634,13 @@ pub unsafe fn launch() -> ! {
         }
     }
 
+    // The AP idle loop must be installed BEFORE the APs are released: an
+    // AP that passes the hold loop reads the hook once and jumps.
+    //
+    // SAFETY: exclusive boot write before any AP is live.
+    unsafe {
+        sol_arch::smp::install_ap_idle_entry(ap_host_loop);
+    }
     // SAFETY: exclusive boot write before any guest exists.
     unsafe {
         *HHDM_OFFSET.as_mut_ptr() = hhdm;
@@ -3394,6 +3685,7 @@ pub unsafe fn launch() -> ! {
             crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
         }
     };
+
     // ONE line: the T3 gate's marker matches inside it, and the APs print
     // nothing, so the line is the whole wave's evidence.
     let mut n1 = [0u8; 20];
@@ -3473,8 +3765,9 @@ extern "sysv64" fn guest_main() -> ! {
             ipc_samples: [0; SAMPLES_COUNT],
             ipc_run: false,
             ipc_port_b: None,
+            ap_pin: [None; 2],
             queue: sol_sched::RunQueue::new(),
-            sched_ticks: 0,
+            sched_ticks: core::sync::atomic::AtomicU64::new(0),
         });
     }
     com1_print("guest: eleven negative boots begin");
@@ -3694,6 +3987,11 @@ unsafe fn run_next() -> ! {
         (*PER_CPU.as_mut_ptr()).kernel_stack_top = kstack_top;
         set_tss_rsp0(kstack_top);
     }
+    // The escape path answers through the SAME per-CPU identity slots the
+    // sched path uses (the router cannot tell them apart); a stale task
+    // slot here would route an escape syscall into sched mode.
+    sol_arch::smp::set_prog_frame(prog_frame);
+    sol_arch::smp::clear_current_task();
 
     // Enter: activate the space, then build the entry frame. RDI carries
     // the program-page address (the payload's entry contract).
