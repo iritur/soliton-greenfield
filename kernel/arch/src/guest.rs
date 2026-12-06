@@ -46,6 +46,20 @@ const _: () = assert!(
 /// Program-page magic (`SGPR`, little-endian).
 pub const PROGRAM_MAGIC: u64 = 0x5347_5052;
 
+/// The ping-pong program's send block: STEP 0 of the standard grid (the
+/// router validates block pointers on the 208-byte grid from
+/// `base = page + HEADER_QWORDS * 8`, so the blocks sit on it).
+pub const PP_SEND_OFFSET: usize = HEADER_QWORDS * 8;
+/// The ping-pong program's wait block: step 1 of the grid. The header
+/// packs `count | (role << 32)` into its second qword — the grid owns
+/// everything past it.
+pub const PP_WAIT_OFFSET: usize = PP_SEND_OFFSET + BLOCK_SIZE;
+
+const _: () = assert!(
+    PP_WAIT_OFFSET + BLOCK_SIZE <= EXIT_BLOCK_OFFSET,
+    "the ping-pong blocks must clear the exit slot"
+);
+
 /// The in-section of a block the kernel copies for a syscall.
 pub const BLOCK_IN_BYTES: usize = 152;
 /// The `produced` field's offset in a block.
@@ -275,6 +289,11 @@ pub enum ScriptKind {
     /// the driver schedules them — park/wake through the blocking arms,
     /// round-robin over runnable tasks.
     Sched,
+    /// Two tasks ping-ponging over one port through the native payload:
+    /// the prober rdtsc-brackets each round trip into its samples page —
+    /// the IPC round-trip and context-switch currency (the roadmap's 2x
+    /// gate).
+    Ipc,
 }
 
 /// A prepared guest run: script, expectations.
@@ -328,6 +347,13 @@ impl GuestScript {
         Self::from_parts(name, ScriptKind::Sched, &[], &[], 0)
     }
 
+    /// Builds the IPC run: two tasks over one port, both in the native
+    /// ping-pong payload; the verdict is the prober's round-trip
+    /// distribution, not a trace.
+    fn new_ipc(name: &'static str) -> Self {
+        Self::from_parts(name, ScriptKind::Ipc, &[], &[], 0)
+    }
+
     fn from_parts(
         name: &'static str,
         kind: ScriptKind,
@@ -369,7 +395,7 @@ pub const SAMPLES_COUNT: usize = 512;
 ///
 /// Uses the generated row ids — never literals.
 #[must_use]
-pub fn script_table() -> [GuestScript; 13] {
+pub fn script_table() -> [GuestScript; 14] {
     use sol_abi::syscall as sc;
     use sol_abi::{
         ARGUMENT_INVALID_FIELD, AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, ObjType,
@@ -389,7 +415,7 @@ pub fn script_table() -> [GuestScript; 13] {
     let event_no_transfer = event_vocab & !Rights::TRANSFER.bits();
     let job_create_right = Rights::JOB_CREATE_JOB.bits();
 
-    let mut scripts = core::array::from_fn(|_| GuestScript {
+    let mut scripts: [GuestScript; 14] = core::array::from_fn(|_| GuestScript {
         name: "",
         kind: ScriptKind::Escape,
         steps: core::array::from_fn(|_| SyscallBlock::new(0)),
@@ -558,12 +584,25 @@ pub fn script_table() -> [GuestScript; 13] {
         SAMPLES_COUNT,
     );
 
-    // 12. unmap (the flagship, F A20) stays LAST: its setup consumes the
+    // 11. sched port wake: TWO children scheduled by the driver — a
+    //     waiter that parks on an empty port (twice) and a waker that
+    //     queues the packets (its answer words name the woken threads).
+    //     The end-to-end evidence is kernel-side: the waiter's delivered
+    //     keys, recorded at dispatch, must match the waker's queue order.
+    scripts[11] = GuestScript::new_sched("sched port wake");
+
+    // 12. sched ipc pingpong: TWO tasks over ONE port, both in the native
+    //     payload — the prober brackets each round trip (send + park +
+    //     wake + resume) and the echoer answers. Runs before unmap (it
+    //     spawns; unmap's setup consumes the root-job handle).
+    scripts[12] = GuestScript::new_ipc("sched ipc pingpong");
+
+    // 13. unmap (the flagship, F A20) stays LAST: its setup consumes the
     //     root-job handle (the revoke kills it), so nothing may spawn
     //     after it. A derived chain, revoked at the root, refuses at
     //     every depth — the guest proves the deaths through the surface
     //     after the setup's revoke.
-    scripts[12] = GuestScript::new(
+    scripts[13] = GuestScript::new(
         "unmap",
         &[
             SyscallBlock::new(sc::handle_duplicate::ID as u64)
@@ -574,13 +613,6 @@ pub fn script_table() -> [GuestScript; 13] {
         ],
         &[wire(AUTHORITY_REVOKED), wire(AUTHORITY_REVOKED), Expect::Ok],
     );
-
-    // 13. sched port wake: TWO children scheduled by the driver — a
-    //     waiter that parks on an empty port (twice) and a waker that
-    //     queues the packets (its answer words name the woken threads).
-    //     The end-to-end evidence is kernel-side: the waiter's delivered
-    //     keys, recorded at dispatch, must match the waker's queue order.
-    scripts[11] = GuestScript::new_sched("sched port wake");
 
     scripts
 }
@@ -726,7 +758,7 @@ static GUEST_KERNEL: SyncCell<Option<sol_core::kernel::Kernel>> = SyncCell::new(
 /// current script's core-side handles, and whether any verdict failed.
 #[cfg(target_os = "none")]
 struct Driver {
-    scripts: [GuestScript; 13],
+    scripts: [GuestScript; 14],
     next: usize,
     failed: bool,
     /// The initial process's caller — the parent of every guest.
@@ -772,6 +804,15 @@ struct Driver {
     /// parent's table must stay bounded, one leaked handle per boot
     /// is still a leak.
     sched_port: Option<sol_core::handle::Handle>,
+    /// The IPC run's round-trip samples, copied out of the prober's
+    /// samples page at its exit — the frame is freed with the space, and
+    /// a later allocation would reuse it before the verdict reads it.
+    ipc_samples: [u64; SAMPLES_COUNT],
+    /// The current run is the IPC ping-pong (its verdict differs).
+    ipc_run: bool,
+    /// The IPC run's SECOND port (the prober's wait side). `sched_port`
+    /// carries the echoer's; both close at the verdict.
+    ipc_port_b: Option<sol_core::handle::Handle>,
     /// The real scheduler's ordering authority for the sched run (M1.4):
     /// wake = insert, park/exit = dequeue, pick = EEVDF's least-urgent
     /// task under the driver's logical clock. Capacity covers every bank.
@@ -808,6 +849,9 @@ struct GuestTask {
     /// non-Clone, one live owner, so the queue and the task record can never
     /// both hold a scheduling claim on the same task.
     sched: Option<sol_sched::SchedTask>,
+    /// The IPC prober's samples page frame (zero = none). The exit path
+    /// copies the page out before the teardown frees it.
+    samples_frame: u64,
 }
 
 /// Lifecycle of one schedulable guest.
@@ -1103,6 +1147,8 @@ unsafe extern "C" {
     static sol_guest_payload_end: u8;
     static sol_guest_bench_payload: u8;
     static sol_guest_bench_payload_end: u8;
+    static sol_guest_pingpong_payload: u8;
+    static sol_guest_pingpong_payload_end: u8;
     // Linker script span symbols (see linker-x86_64.ld): the virtual
     // bounds of the loaded image, used with Limine's load base to keep
     // the frame pool off the kernel's own physical frames.
@@ -1243,6 +1289,9 @@ fn setup_script(idx: usize) -> Result<&'static str, &'static str> {
     // spec) — the generic single-child spawn below does not apply.
     if kind == ScriptKind::Sched {
         return sched_setup(kernel, idx);
+    }
+    if kind == ScriptKind::Ipc {
+        return ipc_setup(kernel, idx);
     }
 
     let (child_caller, child_proc, child_vmar, child_thread) = spawn_guest(kernel)?;
@@ -2091,8 +2140,225 @@ fn sched_setup_inner(
             state: TaskState::Ready,
             parent_handles: [Some(proc_h), Some(vmar_h), Some(thread_h)],
             sched: None, // queued: the run queue owns the record
+            samples_frame: 0,
         });
     }
+    Ok(unsafe { driver_ref() }.scripts[idx].name)
+}
+
+/// Builds the IPC ping-pong run: two tasks over one port, both in the
+/// native ping-pong payload. Task 0 is the prober (rdtsc-bracketed round
+/// trips into its samples page); task 1 is the echoer. The port is
+/// minted by the parent and seeded to each task as its slot-0 handle;
+/// the program's blocks carry that handle (`raw_handle(0, 1)`).
+#[cfg(target_os = "none")]
+fn ipc_setup(
+    kernel: &mut sol_core::kernel::Kernel,
+    idx: usize,
+) -> Result<&'static str, &'static str> {
+    use sol_abi::ObjType;
+    use sol_abi::syscall as sc;
+
+    let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
+    let cr3 = AddressSpace::current_cr3();
+
+    // TWO ports, created by the parent: port_a is the echoer's wait
+    // side (the prober sends to it), port_b the prober's. ONE port
+    // cannot work — its queue would hand the prober its OWN key back
+    // (the wait never parks, the prober self-pings and exits, and the
+    // echoer parks forever). Both close at the verdict.
+    let mut mint = |driver_port: u64| -> Result<sol_core::handle::Handle, &'static str> {
+        let mut args = sol_core::dispatch::SysArgs::new();
+        kernel
+            .dispatch(
+                unsafe { driver_ref() }.parent,
+                sc::port_create::ID,
+                &mut args,
+            )
+            .map_err(|_| "the parent's port refused")?;
+        let port = args
+            .produced()
+            .first()
+            .copied()
+            .flatten()
+            .ok_or("no port handle")?;
+        let mut driver = unsafe { driver_ref() };
+        if driver_port == 0 {
+            driver.sched_port = Some(port);
+        } else {
+            driver.ipc_port_b = Some(port);
+        }
+        Ok(port)
+    };
+    let port_a = mint(0)?;
+    let port_b = mint(1)?;
+
+    for i in 0..2usize {
+        let (caller, proc_h, vmar_h, thread_h) =
+            spawn_guest(kernel).map_err(|_| "the ipc spawn refused")?;
+
+        // Seed BOTH ports into the child (the sched run's seeding
+        // discipline, twice): the copies land as the child's slots 0 and
+        // 1 — slot 0 = port_a (the echoer's wait side), slot 1 = port_b
+        // (the prober's).
+        for port in [port_a, port_b] {
+            let mut args = sol_core::dispatch::SysArgs::new()
+                .with_handle(0, port)
+                .with_rights_request(ObjType::PORT.vocabulary().bits());
+            kernel
+                .dispatch(
+                    unsafe { driver_ref() }.parent,
+                    sc::handle_duplicate::ID,
+                    &mut args,
+                )
+                .map_err(|_| "the port copy refused")?;
+            let copy = args
+                .produced()
+                .first()
+                .copied()
+                .flatten()
+                .ok_or("no port copy")?;
+            let flying = kernel
+                .transfer_out(unsafe { driver_ref() }.parent.process, copy)
+                .map_err(|_| "the port copy would not transfer")?;
+            kernel
+                .transfer_in(caller.process, flying)
+                .map_err(|_| "the child could not receive")?;
+        }
+
+        // Address space: payload code page, program page, stack — and,
+        // for the prober, the samples page.
+        // SAFETY: pool statics initialized in launch.
+        let pool = unsafe { pool_ref() };
+        let mut space = AddressSpace::new(hhdm, cr3, pool).map_err(|e| space_err_text(e))?;
+        let frame_count = if i == 0 { 4 } else { 3 };
+        let mut frames = [0u64; 4];
+        for frame in frames[..frame_count].iter_mut() {
+            // SAFETY: pool initialized in launch.
+            *frame = unsafe { pool_ref() }
+                .alloc()
+                .map_err(|_| "an ipc task frame refused")?;
+        }
+        let [code_frame, prog_frame, stack_frame, samples_frame] = frames;
+
+        // The code page carries the native ping-pong payload.
+        // SAFETY: payload bytes in kernel text; the code frame is a fresh
+        // pool frame through HHDM; both slices exclusive.
+        unsafe {
+            let start = core::ptr::addr_of!(sol_guest_pingpong_payload) as usize;
+            let end = core::ptr::addr_of!(sol_guest_pingpong_payload_end) as usize;
+            let bytes = core::slice::from_raw_parts(start as *const u8, end - start);
+            let dst = space.frame_slice_mut(code_frame);
+            assert!(bytes.len() <= dst.len(), "payload overflows its page");
+            dst[..bytes.len()].copy_from_slice(bytes);
+        }
+
+        // Program page: header (magic, count, role) + the send/wait
+        // blocks, both carrying the seeded port as the child's slot-0
+        // handle; the exit slot at EXIT_BLOCK_OFFSET stays zeroed — the
+        // payload writes the exit id into it when it finishes.
+        // SAFETY: the program frame is a fresh pool frame through HHDM.
+        unsafe {
+            let page = space.frame_slice_mut(prog_frame);
+            page.fill(0);
+            page[0..8].copy_from_slice(&PROGRAM_MAGIC.to_ne_bytes());
+            page[8..16].copy_from_slice(&(SAMPLES_COUNT as u64 | ((i as u64) << 32)).to_ne_bytes());
+            // Crossed pairs: the prober sends on port_a (the echoer
+            // waits there) and waits on port_b; the echoer mirrors it.
+            // One shared port would let a task pop its own key back.
+            let (send_target, wait_on) = if i == 0 {
+                (raw_handle(0, 1), raw_handle(1, 1))
+            } else {
+                (raw_handle(1, 1), raw_handle(0, 1))
+            };
+            let send = SyscallBlock::new(sc::port_queue::ID as u64).with_handle(0, send_target);
+            let wait = SyscallBlock::new(sc::port_wait::ID as u64).with_handle(0, wait_on);
+            for (at, block) in [(PP_SEND_OFFSET, &send), (PP_WAIT_OFFSET, &wait)] {
+                let bytes = core::slice::from_raw_parts(
+                    core::ptr::addr_of!(*block) as *const u8,
+                    BLOCK_SIZE,
+                );
+                page[at..at + BLOCK_SIZE].copy_from_slice(bytes);
+            }
+        }
+
+        // Map: code RX; program + stack (+ samples) RW/NX.
+        let maps = [
+            (0x0040_0000u64, code_frame, MapPerms::UserExec),
+            (0x0050_0000, prog_frame, MapPerms::UserRw),
+            (0x007f_f000, stack_frame, MapPerms::UserRw),
+        ];
+        for (vaddr, frame, perms) in maps {
+            space
+                // SAFETY: pool initialized in launch.
+                .map_user(unsafe { pool_ref() }, vaddr, frame, perms)
+                .map_err(|e| space_err_text(e))?;
+        }
+        let mut samples_va = 0u64;
+        if i == 0 {
+            space
+                // SAFETY: pool initialized in launch.
+                .map_user(
+                    unsafe { pool_ref() },
+                    0x0060_0000,
+                    samples_frame,
+                    MapPerms::UserRw,
+                )
+                .map_err(|e| space_err_text(e))?;
+            samples_va = 0x0060_0000;
+        }
+
+        // Kernel stack: rotating pool slots (the same discipline as the
+        // sched run's two tasks).
+        let kstack_top = (core::ptr::addr_of!(KERNEL_STACKS) as usize
+            + ((idx * 2 + i) % MAX_TASKS) * KERNEL_STACK_SIZE
+            + KERNEL_STACK_SIZE) as u64;
+
+        let saved = TrapFrame {
+            rax: 0,
+            rdi: 0x0050_0000,
+            rsi: samples_va,
+            rdx: 0,
+            r10: 0,
+            r8: 0,
+            r9: 0,
+            rbx: 0,
+            rbp: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            user_rip: 0x0040_0000,
+            user_cs: u64::from(USER_CS),
+            user_rflags: USER_RFLAGS,
+            user_rsp: 0x0080_0000 - 8,
+            user_ss: u64::from(USER_SS),
+        };
+
+        let driver = unsafe { driver_ref() };
+        let sched_task = sol_sched::SchedTask::default_class(
+            sol_sched::TaskId(i as u64),
+            1, // one logical tick per run — the driver's quantum
+        );
+        if driver.queue.insert(sched_task).is_err() {
+            return Err("the ipc run queue refused a task");
+        }
+        driver.tasks[i] = Some(GuestTask {
+            caller,
+            space: Some(space),
+            prog_frame,
+            kstack_top,
+            saved,
+            trace: [0; MAX_STEPS],
+            delivered: [0; 8],
+            delivered_len: 0,
+            state: TaskState::Ready,
+            parent_handles: [Some(proc_h), Some(vmar_h), Some(thread_h)],
+            sched: None, // queued: the run queue owns the record
+            samples_frame: if i == 0 { samples_frame } else { 0 },
+        });
+    }
+    unsafe { driver_ref() }.ipc_run = true;
     Ok(unsafe { driver_ref() }.scripts[idx].name)
 }
 
@@ -2182,12 +2448,26 @@ extern "sysv64" fn sched_pick_trampoline() -> ! {
         }
     }
     if all_exited {
+        // The verdict differs by the run: the IPC ping-pong reads the
+        // prober's round-trip samples; the port-wake run checks the FIFO.
+        if unsafe { driver_ref() }.ipc_run {
+            ipc_finish_script();
+        }
         sched_finish_script();
     }
     // A parked task's wake can only come from a running task, and none is
     // Ready: the run can never progress again.
     if any_parked {
         com1_print("guest FAIL: scheduler deadlock (parked tasks, nothing running)");
+        // Diagnosis: which task sits where, and what the prober actually
+        // got back (a refused wait spins without parking).
+        for (i, opt) in unsafe { driver_ref() }.tasks.iter().enumerate() {
+            if let Some(t) = opt {
+                com1_print_hex("  task ", i as u64, " state ");
+                com1_print_hex("", t.state as u64, " delivered ");
+                com1_print_hex("", t.delivered_len as u64, "");
+            }
+        }
     } else {
         com1_print("guest FAIL: scheduler stuck (no ready task, none parked)");
     }
@@ -2204,6 +2484,25 @@ extern "sysv64" fn sched_finish_task_trampoline() -> ! {
     // exiting task's space (never tear down the active root).
     unsafe {
         AddressSpace::activate_cr3(driver_ref().kernel_cr3);
+    }
+    // The IPC prober's samples page: copied out BEFORE the teardown frees
+    // the frame — a later allocation would reuse and overwrite it before
+    // the verdict reads it.
+    {
+        let driver = unsafe { driver_ref() };
+        let frame = driver.tasks[task].as_ref().map(|t| t.samples_frame);
+        if let Some(frame) = frame
+            && frame != 0
+        {
+            let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
+            for (i, slot) in driver.ipc_samples.iter_mut().enumerate() {
+                // SAFETY: the samples array sits within the frame the
+                // prober mapped RW for exactly this purpose.
+                *slot = unsafe {
+                    core::ptr::read_unaligned((hhdm + frame + (i * 8) as u64) as *const u64)
+                };
+            }
+        }
     }
     {
         let space = unsafe { driver_ref() }.tasks[task]
@@ -2302,6 +2601,80 @@ extern "sysv64" fn sched_finish_script() -> ! {
             .is_err()
         {
             com1_print("guest FAIL: the sched run's port would not close");
+            driver.failed = true;
+        }
+    }
+    driver.next += 1;
+    // SAFETY: the wave continues into the next script.
+    unsafe { run_next() }
+}
+
+/// The IPC run's verdict: the prober's every wait delivered (each sample
+/// is a real park/wake round trip, not a refused call spinning), then
+/// the round-trip distribution for the boot harness. Never returns.
+#[cfg(target_os = "none")]
+extern "sysv64" fn ipc_finish_script() -> ! {
+    let mut ok = true;
+    {
+        let driver = unsafe { driver_ref() };
+        // The delivered arrays cap at 8 slots; every recorded key must be
+        // the reply sequence (0, 1, 2, ...) — a refused call would spin
+        // without delivering, and a crossed port would deliver a task's
+        // own keys back.
+        for (i, task) in driver.tasks.iter().enumerate() {
+            let t = task.as_ref().expect("the ipc task");
+            if t.delivered_len != 8 {
+                com1_print("guest FAIL: an ipc task's waits did not deliver");
+                com1_print_num("  task ", i as u64, " delivered ");
+                com1_print_hex("", t.delivered_len as u64, "");
+                ok = false;
+            }
+            for (j, &key) in t.delivered[..t.delivered_len].iter().enumerate() {
+                if key != j as u64 {
+                    com1_print_num("guest FAIL: reply key wrong (task ", i as u64, ")");
+                    com1_print_num("  at ", j as u64, "");
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    if ok {
+        let stats = {
+            let driver = unsafe { driver_ref() };
+            sample_stats(&driver.ipc_samples)
+        };
+        com1_print_num("sched ipc round trip (cycles): n=", u64::from(stats.n), "");
+        com1_print_num("  min=", stats.min, "");
+        com1_print_num("  p50=", stats.p50, "");
+        com1_print_num("  p90=", stats.p90, "");
+        com1_print_num("  p99=", stats.p99, "");
+        com1_print_num("  max=", stats.max, "");
+        com1_print_num("  mean=", stats.mean, "");
+        // One round trip = the prober's send, its park, the echoer's
+        // wait+reply, and the prober's resume: two park/wake switches.
+        com1_print("sched ipc pingpong: ok (a round trip is two park/wake switches)");
+    } else {
+        com1_print("sched ipc pingpong: FAIL");
+        let driver = unsafe { driver_ref() };
+        driver.failed = true;
+    }
+
+    let driver = unsafe { driver_ref() };
+    driver.ipc_run = false;
+    driver.current = usize::MAX;
+    // The run's port: closed in the parent's table (the seeding handed
+    // the tasks derived copies).
+    for port in [driver.sched_port.take(), driver.ipc_port_b.take()]
+        .into_iter()
+        .flatten()
+    {
+        let mut args = sol_core::dispatch::SysArgs::new().with_handle(0, port);
+        if unsafe { kernel_ref() }
+            .dispatch(driver.parent, sol_abi::syscall::handle_close::ID, &mut args)
+            .is_err()
+        {
+            com1_print("guest FAIL: the ipc run's port would not close");
             driver.failed = true;
         }
     }
@@ -2447,6 +2820,91 @@ core::arch::global_asm!(
     bexit_id = const sol_abi::syscall::process_exit::ID as u64,
 );
 
+/// The ping-pong payload: the prober (role 0) loops
+/// `rdtsc; port_queue(key); port_wait` — the wait parks it in the
+/// scheduler and the echoer's reply wakes it — and writes the cycle
+/// delta per round trip to the samples page. The echoer (role 1) loops
+/// `port_wait; port_queue` and exits after its last reply. Both exit
+/// through the built-in block. One round trip crosses the park/wake
+/// machinery twice: two context switches.
+///
+/// Entry contract: RDI = program-page address, RSI = samples-page
+/// address (zero for the echoer). Program layout: header [magic,
+/// `count | (role << 32)`] at +0, the send block at step 0 of the
+/// router's grid (+16) and the wait block at step 1 (+224) — both
+/// pre-built by the kernel with the seeded port — and the exit slot at
+/// [`EXIT_BLOCK_OFFSET`].
+#[cfg(target_os = "none")]
+core::arch::global_asm!(
+    ".section .guest.pingpong_payload,\"ax\"",
+    ".globl sol_guest_pingpong_payload",
+    "sol_guest_pingpong_payload:",
+    "mov rbp, rdi",
+    "mov rax, [rbp + 8]", // header: count in the low half, role in the high
+    "mov rbx, rax",
+    "and ebx, eax",    // the iteration count (the write zeroes rbx's top)
+    "shr rax, 32",     // role: 0 = prober, 1 = echoer
+    "mov r12, rsi",        // samples base (0 for the echoer)
+    "mov r15, 0",          // the key counter
+    "lea r13, [rbp + {pp_send_off}]", // the port_queue block
+    "lea r14, [rbp + {pp_wait_off}]", // the port_wait block
+    "test rax, rax",
+    "jnz 2f",
+    // Prober: bracket the full round trip (send + park + wake + resume).
+    "1:",
+    "lfence",
+    "rdtsc",
+    "mov r10, rdx",
+    "shl r10, 32",
+    "or r10, rax", // start
+    "mov qword ptr [r13 + {pp_key_off}], r15", // the key travels in words[0]
+    "mov rdi, r13",
+    "mov rax, [rdi]",
+    "syscall", // queue the key; the echoer's wait consumes it
+    "mov rdi, r14",
+    "mov rax, [rdi]",
+    "syscall", // wait — parks here, resumes with the echoer's reply
+    "lfence",
+    "rdtsc",
+    "mov r11, rdx",
+    "shl r11, 32",
+    "or r11, rax", // end
+    "sub r11, r10",
+    "mov [r12], r11",
+    "add r12, 8",
+    "inc r15",
+    "dec rbx",
+    "jnz 1b",
+    "jmp 3f",
+    // Echoer: wait for the prober's key, answer, repeat; after the last
+    // answer it exits without waiting again (nothing would wake it).
+    "2:",
+    "mov rdi, r14",
+    "mov rax, [rdi]",
+    "syscall", // wait — parks on the first iteration
+    "mov qword ptr [r13 + {pp_key_off}], r15", // the reply key
+    "mov rdi, r13",
+    "mov rax, [rdi]",
+    "syscall", // the reply wakes the prober
+    "inc r15",
+    "dec rbx",
+    "jnz 2b",
+    "3:",
+    // Done: exit through the built-in block.
+    "lea rdi, [rbp + {pp_exit_off}]",
+    "mov rax, {pp_exit_id}",
+    "mov [rdi], rax",
+    "syscall",
+    ".globl sol_guest_pingpong_payload_end",
+    "sol_guest_pingpong_payload_end:",
+    ".text",
+    pp_send_off = const PP_SEND_OFFSET,
+    pp_wait_off = const PP_WAIT_OFFSET,
+    pp_key_off = const 40, // words[0] in the block (id, handles[4], words[4])
+    pp_exit_off = const EXIT_BLOCK_OFFSET,
+    pp_exit_id = const sol_abi::syscall::process_exit::ID as u64,
+);
+
 // ---------------------------------------------------------------------------
 // Host tests of the pure shapes.
 // ---------------------------------------------------------------------------
@@ -2584,6 +3042,7 @@ mod tests {
                 "control",
                 "syscall bench",
                 "sched port wake",
+                "sched ipc pingpong",
                 "unmap",
             ]
         );
@@ -3011,6 +3470,9 @@ extern "sysv64" fn guest_main() -> ! {
             tasks: [None, None],
             current: usize::MAX,
             sched_port: None,
+            ipc_samples: [0; SAMPLES_COUNT],
+            ipc_run: false,
+            ipc_port_b: None,
             queue: sol_sched::RunQueue::new(),
             sched_ticks: 0,
         });
@@ -3058,10 +3520,11 @@ unsafe fn run_next() -> ! {
         }
     }
 
-    // The sched script built its tasks and spaces: the scheduler takes
-    // over from here (it never returns through this frame). The safety
-    // contract is on sched_pick_trampoline itself.
-    if unsafe { driver_ref() }.scripts[idx].kind == ScriptKind::Sched {
+    // The sched and IPC runs built their tasks and spaces: the scheduler
+    // takes over from here (it never returns through this frame). The
+    // safety contract is on sched_pick_trampoline itself.
+    let kind = unsafe { driver_ref() }.scripts[idx].kind;
+    if kind == ScriptKind::Sched || kind == ScriptKind::Ipc {
         sched_pick_trampoline();
     }
 
