@@ -29,6 +29,14 @@ pub const REG_ID: u16 = 0x020;
 pub const REG_EOI: u16 = 0x0B0;
 /// LAPIC spurious-interrupt vector register (offset 0x0F0).
 pub const REG_SPURIOUS: u16 = 0x0F0;
+/// LAPIC in-service register base (offset 0x200, 8 registers of 32 bits).
+pub const REG_ISR_BASE: u16 = 0x200;
+/// LAPIC trigger-mode register base (offset 0x180, 8 registers of 32 bits).
+pub const REG_TMR_BASE: u16 = 0x180;
+/// LAPIC interrupt-request register base (offset 0x200, 8 registers of
+/// 32 bits — the SDM's map: TMR at 0x180, IRR at 0x200, ISR at 0x100,
+/// and 0x300 is the ICR).
+pub const REG_IRR_BASE: u16 = 0x200;
 /// LAPIC Interrupt Command Register low half (offset 0x300).
 pub const REG_ICR_LOW: u16 = 0x300;
 /// LAPIC Interrupt Command Register high half (destination id, bits 24..31).
@@ -215,6 +223,14 @@ impl<M: LapicMmio> Lapic<M> {
     /// Reads the raw spurious register.
     pub fn spurious(&mut self) -> u32 {
         self.mmio.read32(REG_SPURIOUS)
+    }
+
+    /// Whether `vector` is currently latched in this LAPIC's IRR — the
+    /// interrupt has been accepted by the APIC and waits for delivery.
+    pub fn irr_has(&mut self, vector: u8) -> bool {
+        let reg = REG_IRR_BASE + (u16::from(vector) / 32) * LAPIC_REG_STRIDE;
+        let bit = 1u32 << (u16::from(vector) % 32);
+        self.mmio.read32(reg) & bit != 0
     }
 
     /// Arms this CPU's LAPIC timer in periodic mode at `vector` (unmasked).
