@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "mimosa-hook-status/v1",
+  "recordedAt": "2026-12-02T17:33:26.865Z",
+  "sessionId": "sess_d29fe0a2-6228-4b4b-8081-685918f18350",
+  "event": "PostToolUse",
+  "toolName": "Edit",
+  "file": "/home/dimmus/soliton-wt/setup-profiles/.zcode/memories/records/003-toolchain-scripting-and-config-traps.md",
+  "outcome": "clear",
+  "coverage": "complete",
+  "findingCount": 0,
+  "durationMs": 4,
+  "hostState": "hook_complete",
+  "reportHint": ".mimosa/reports/"
+}

@@ -304,6 +304,17 @@ def _decode_stream(data: str | bytes | None) -> str:
     return data
 
 
+
+
+def _serial_tail(serial: str, lines: int = 25) -> str:
+    """The last `lines` lines of the guest's serial output (failure
+    evidence: CI logs only this module's stderr, and a boot failure
+    without the guest's own last words is undiagnosable)."""
+    stripped = serial.strip()
+    if not stripped:
+        return "(serial empty)"
+    tail = stripped.splitlines()[-lines:]
+    return "\n".join(tail)
 def run_selftest() -> int:
     assert EXIT_DEBUG_SUCCESS == 33
     assert EXIT_DEBUG_FAILURE == 35
@@ -577,6 +588,7 @@ def main() -> int:
                 else f"unexpected QEMU exit code {res.returncode}"
             )
             print(f"vm.py: {reason} ({elapsed:.2f}s, kvm={use_kvm})", file=sys.stderr)
+            print(f"vm.py: serial tail:\n{_serial_tail(res.stdout)}", file=sys.stderr)
             if res.stderr:
                 print(res.stderr.strip(), file=sys.stderr)
             return res.returncode or 1
@@ -587,6 +599,7 @@ def main() -> int:
                     f"vm.py: expected marker {marker!r} not found ({elapsed:.2f}s, kvm={use_kvm})",
                     file=sys.stderr,
                 )
+                print(f"vm.py: serial tail:\n{_serial_tail(res.stdout)}", file=sys.stderr)
                 return 1
         for forbidden in args.expect_not:
             if forbidden and forbidden in res.stdout:
