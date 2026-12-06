@@ -640,6 +640,12 @@ def run_tier(
         if not record("clippy xtask", _run_cargo(wt, ["clippy", "-p", "soliton-xtask", "--all-targets", "--", "-D", "warnings"], timeout_s=1200), t0):
             return False, results, []
 
+        # The kernel crates carry the unsafe surface; xtask-only clippy once
+        # let an 11-diagnostic host-target dead-code block land green.
+        t0 = time.monotonic()
+        if not record("clippy kernel", _run_cargo(wt, ["clippy", "-p", "sol-arch", "-p", "sol-core", "-p", "sol-abi", "--all-targets", "--", "-D", "warnings"], timeout_s=1200), t0):
+            return False, results, []
+
         t0 = time.monotonic()
         if not record("xtask selftest", _run_cargo(wt, ["xtask", "selftest"], timeout_s=600), t0):
             return False, results, []

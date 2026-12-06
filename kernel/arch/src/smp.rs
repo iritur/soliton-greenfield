@@ -31,21 +31,35 @@
 //! tables/GS banks, per-AP LAPIC timer ticks, and a directed-IPI round
 //! trip as the eight-core exit evidence.
 
+#[cfg(target_os = "none")]
 use crate::apic::MmioWindow;
+#[cfg(target_os = "none")]
 use crate::apic::{
     self, LAPIC_IPI_VECTOR, LAPIC_MMIO_BYTES, LAPIC_MMIO_PHYS_BASE, LAPIC_TIMER_VECTOR, Lapic,
     TIMER_PERIOD_COUNT, VolatileLapicMmio,
 };
 use crate::gdt;
+#[cfg(target_os = "none")]
 use crate::idt;
 #[cfg(target_os = "none")]
 use crate::limine::LIMINE_MP_REQUEST;
-use crate::limine::{LIMINE_MP_RESPONSE_X86_64_X2APIC, MpInfo, SyncCell};
+#[cfg(target_os = "none")]
+use crate::limine::LIMINE_MP_RESPONSE_X86_64_X2APIC;
+#[cfg(any(target_os = "none", test))]
+use crate::limine::MpInfo;
+#[cfg(target_os = "none")]
+use crate::limine::SyncCell;
+#[cfg(target_os = "none")]
 use crate::percpu;
+#[cfg(target_os = "none")]
 use crate::percpu::{GsBaseOps as _, NativeGsBase};
+#[cfg(any(target_os = "none", test))]
 use crate::syscall_entry::KernelPerCpu;
+#[cfg(target_os = "none")]
 use core::ptr;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(target_os = "none")]
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The per-AP idle stack (16 KiB, 16-byte aligned). Interrupts on an AP
 /// arrive on its current RSP, and the AP switches here first thing, so the
@@ -56,6 +70,7 @@ pub struct ApIdleStack {
 }
 
 /// Per-AP idle stacks, indexed by bank slot.
+#[cfg(target_os = "none")]
 pub static AP_IDLE_STACKS: [SyncCell<ApIdleStack>; gdt::MAX_AP_BANKS] = [const {
     SyncCell::new(ApIdleStack {
         bytes: [0; 16 * 1024],
@@ -66,12 +81,14 @@ pub static AP_IDLE_STACKS: [SyncCell<ApIdleStack>; gdt::MAX_AP_BANKS] = [const {
 /// GS-pinned by the stub). `reserved[0]` names this bank's slot — the
 /// interrupt dispatcher reads it GS-relative to attribute ticks and IPIs;
 /// the offsets are pinned by a host test.
+#[cfg(target_os = "none")]
 pub static AP_PER_CPU: [SyncCell<KernelPerCpu>; gdt::MAX_AP_BANKS] =
     [const { SyncCell::new(KernelPerCpu::empty()) }; gdt::MAX_AP_BANKS];
 
 /// Bank-slot readiness: 0 = not started, else `lapic_id + 1` (a LAPIC id is
 /// never all-ones, so the zero value cannot be a live id). Stored with
 /// release semantics by the AP, polled acq_rel by the BSP.
+#[cfg(target_os = "none")]
 static READY: [AtomicU32; gdt::MAX_AP_BANKS] = [const { AtomicU32::new(0) }; gdt::MAX_AP_BANKS];
 
 /// Bank-slot timer-tick counts, bumped by the LAPIC-timer interrupt on the
@@ -84,16 +101,20 @@ static IPI_COUNT: [AtomicU64; gdt::MAX_AP_BANKS] = [const { AtomicU64::new(0) };
 
 /// The LAPIC id each bank slot serves: 0 = unassigned, else the id. Written
 /// by the BSP before publishing the AP's entry, read by both sides.
+#[cfg(target_os = "none")]
 static SLOT_LAPIC_ID: [AtomicU32; gdt::MAX_AP_BANKS] =
     [const { AtomicU32::new(0) }; gdt::MAX_AP_BANKS];
 
 /// The HHDM offset, published by the BSP before the first AP wakes. The AP
 /// reads this instead of the Limine request: one kernel-owned handoff
 /// point, acquire/release-ordered with the entry publication.
+#[cfg(target_os = "none")]
 static SMP_HHDM: AtomicU64 = AtomicU64::new(0);
 
 /// Bounded-wait budget in spin iterations. Generous on any plausible host:
-/// an AP that misses it is a real failure, not a slow boot.
+/// an AP that misses it is a real failure, not a slow boot. The bound is a
+/// spin count, not a time claim (seconds under KVM, longer under TCG).
+#[cfg(target_os = "none")]
 const SPIN_BUDGET: u64 = 1 << 30;
 
 /// What the SMP bring-up proved, in bank-slot order.
@@ -160,6 +181,7 @@ pub fn count_ipi() {
 ///
 /// `field` must point into a Limine-populated structure that stays alive
 /// for the kernel's lifetime, and be aligned for `T`.
+#[cfg(target_os = "none")]
 unsafe fn read_limine<T: Copy>(field: *const T) -> T {
     // SAFETY: caller contract; aligned volatile read of bootloader memory.
     unsafe { ptr::read_volatile(field) }
@@ -269,8 +291,9 @@ pub unsafe fn bsp_bring_up(hhdm: u64) -> Result<SmpReport, &'static str> {
                 lapic.send_ipi(SLOT_LAPIC_ID[s].load(Ordering::Relaxed), LAPIC_IPI_VECTOR)
             })?;
         }
-        // Timer evidence FIRST (the AP's own LAPIC timer needs nothing from
-        // the BSP), then the directed IPI.
+        // Per AP: send the directed IPI, then wait — the AP's own timer
+        // ticks first (it needs nothing from the BSP), then the served-IPI
+        // count moves. Both waits are bounded.
         let mut tspins: u64 = 0;
         while TICKS[s].load(Ordering::Acquire) == 0 {
             tspins += 1;
@@ -367,6 +390,11 @@ extern "sysv64" fn ap_entry(_info: &'static MpInfo) -> ! {
     core::arch::naked_asm!(
         "mov r12, rdi",                    // the protocol's MpInfo
         "mov r14, qword ptr [r12 + 24]",   // slot = extra_argument
+        // Refuse a protocol violation (a slot beyond the banks) instead of
+        // computing a stack outside the array: halt with IF clear, like
+        // ap_fail, but before any bank is touched.
+        "cmp r14, {banks}",
+        "jae 2f",
         "mov r15, r14",
         "shl r15, 14",                     // slot * 16 KiB
         "lea rbx, [rip + {stacks}]",
@@ -378,6 +406,12 @@ extern "sysv64" fn ap_entry(_info: &'static MpInfo) -> ! {
         "mov rdx, r12",                    // arg 3: MpInfo
         "call {ap_main}",
         "ud2",
+        "2:",
+        "cli",
+        "3:",
+        "hlt",
+        "jmp 3b",
+        banks = const gdt::MAX_AP_BANKS,
         stacks = sym AP_IDLE_STACKS,
         ap_main = sym ap_main,
     );
@@ -504,29 +538,5 @@ mod tests {
         assert_eq!(core::mem::size_of::<ApIdleStack>(), 1 << 14);
         assert_eq!(core::mem::align_of::<ApIdleStack>(), 16);
         assert_eq!(gdt::MAX_AP_BANKS, 8);
-    }
-
-    /// Readiness encodes `lapic_id + 1`, so the zero value can never name a
-    /// live id (xAPIC ids are bytes).
-    #[test]
-    fn readiness_zero_is_never_a_live_id() {
-        assert_eq!(0u32.wrapping_add(1), 1);
-        assert_ne!(u32::MAX, 0u32.wrapping_add(1));
-    }
-
-    /// The evidence report starts at zero evidence.
-    #[test]
-    fn report_defaults_carry_no_claims() {
-        let report = SmpReport {
-            cpu_count: 1,
-            bsp_lapic_id: 0,
-            aps_started: 0,
-            ap_lapic_ids: [0; gdt::MAX_AP_BANKS],
-            min_ticks: 0,
-            min_ipis: 0,
-        };
-        assert_eq!(report.aps_started, 0);
-        assert_eq!(report.min_ticks, 0);
-        assert_eq!(report.min_ipis, 0);
     }
 }

@@ -523,7 +523,12 @@ pub unsafe fn collect_range_leaf_frames(
                 // kernel-owned memory the pool must never hand out.
                 let base = entry.bits() & 0x000f_ffff_ffff_f000 & !(stride - 1);
                 let mut page = entry_va0.max(va_start) & !0xfff;
-                let range_end = va_end.min(entry_va1);
+                // The topmost entries' range end wraps past 2^64 (a wrapped
+                // end means the leaf reaches the top of the space): treat a
+                // wrapped end as `va_end`, never as zero — a zero here would
+                // silently skip the expansion and under-exclude.
+                let leaf_end = if entry_va1 == 0 { u64::MAX } else { entry_va1 };
+                let range_end = va_end.min(leaf_end);
                 while page < range_end {
                     out.push(base + (page - entry_va0));
                     page += 0x1000;
@@ -841,6 +846,46 @@ mod tests {
         assert!(!list.truncated);
         assert_eq!(list.len, 0);
         space.teardown(&mut h.pool).expect("teardown");
+    }
+
+    #[test]
+    fn range_leaf_collector_expands_a_huge_leaf_over_the_intersection() {
+        // Limine maps the kernel with huge leaves once the image crosses an
+        // alignment boundary; the collector must exclude every 4 KiB page
+        // the leaf covers INSIDE the range (and only those) — the pool's
+        // never-hand-out list depends on it. The walk only extracts frame
+        // bits, so the "physical" leaf base is a fake 2 MiB-aligned value.
+        // Hierarchy: root[511] -> pdpt[511] -> pd[0] = one 2 MiB leaf whose
+        // window starts at 0xffff_ffff_c000_0000 (both top entries' range
+        // ends wrap past 2^64).
+        let mut h = Harness::new(16);
+        let root = h.pool.alloc().expect("root");
+        let pdpt = h.pool.alloc().expect("pdpt");
+        let pd = h.pool.alloc().expect("pd");
+        let leaf_base: u64 = 0x0040_0000; // fake 2 MiB-aligned phys
+        wr(
+            (h.hhdm + root + 511 * 8) as *mut u64,
+            Pte::table(pdpt, Pte::WRITABLE).expect("aligned").bits(),
+        );
+        wr(
+            (h.hhdm + pdpt + 511 * 8) as *mut u64,
+            Pte::table(pd, Pte::WRITABLE).expect("aligned").bits(),
+        );
+        wr(
+            (h.hhdm + pd) as *mut u64,
+            leaf_base | Pte::PRESENT | Pte::WRITABLE | Pte::HUGE,
+        );
+        let leaf_va: u64 = 0xffff_ffff_c000_0000;
+
+        let mut list = TableFrameList::new();
+        // SAFETY: the harness owns every frame on this path.
+        unsafe {
+            collect_range_leaf_frames(h.hhdm, root, leaf_va + 0x1000, leaf_va + 0x3000, &mut list);
+        }
+        assert!(!list.truncated);
+        assert_eq!(list.len, 2, "two intersecting pages of the huge leaf");
+        assert_eq!(list.frames[0], leaf_base + 0x1000);
+        assert_eq!(list.frames[1], leaf_base + 0x2000);
     }
 
     #[test]
