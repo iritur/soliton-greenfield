@@ -271,6 +271,10 @@ pub fn resolve_markers(step: &mut SyscallBlock, produced: &[u64; 4]) {
 pub enum ScriptKind {
     Escape,
     Bench,
+    /// Multi-task: the script's setup spawns one child PER TASK SPEC, and
+    /// the driver schedules them — park/wake through the blocking arms,
+    /// round-robin over runnable tasks.
+    Sched,
 }
 
 /// A prepared guest run: script, expectations.
@@ -309,18 +313,39 @@ impl GuestScript {
     /// bench payload loops on (`count` carries the iteration count the
     /// payload reads from the header); there is no verdict to verify.
     fn new_bench(name: &'static str, null_syscall: SyscallBlock, iterations: usize) -> Self {
-        assert!(
-            iterations <= SAMPLES_COUNT,
-            "bench iterations exceed the samples page"
-        );
+        Self::from_parts(
+            name,
+            ScriptKind::Bench,
+            std::slice::from_ref(&null_syscall),
+            &[Expect::Ok],
+            iterations,
+        )
+    }
+
+    /// Builds a sched run: the driver spawns one child per task spec and
+    /// schedules them (park/wake through the blocking arms).
+    fn new_sched(name: &'static str) -> Self {
+        Self::from_parts(name, ScriptKind::Sched, &[], &[], 0)
+    }
+
+    fn from_parts(
+        name: &'static str,
+        kind: ScriptKind,
+        steps: &[SyscallBlock],
+        expects: &[Expect],
+        count: usize,
+    ) -> Self {
+        assert!(steps.len() <= MAX_STEPS, "a script overflows the page");
         let mut padded_steps = [SyscallBlock::new(0); MAX_STEPS];
-        padded_steps[0] = null_syscall;
+        padded_steps[..steps.len()].copy_from_slice(steps);
+        let mut padded_expects = [Expect::Ok; MAX_STEPS];
+        padded_expects[..expects.len()].copy_from_slice(expects);
         Self {
             name,
-            kind: ScriptKind::Bench,
+            kind,
             steps: padded_steps,
-            expects: [Expect::Ok; MAX_STEPS],
-            count: iterations,
+            expects: padded_expects,
+            count,
         }
     }
 }
@@ -550,7 +575,90 @@ pub fn script_table() -> [GuestScript; 12] {
         &[wire(AUTHORITY_REVOKED), wire(AUTHORITY_REVOKED), Expect::Ok],
     );
 
+    // 13. sched port wake: TWO children scheduled by the driver — a
+    //     waiter that parks on an empty port (twice) and a waker that
+    //     queues the packets (its answer words name the woken threads).
+    //     The end-to-end evidence is kernel-side: the waiter's delivered
+    //     keys, recorded at dispatch, must match the waker's queue order.
+    scripts[11] = GuestScript::new_sched("sched port wake");
+
     scripts
+}
+
+/// One schedulable task of a [`ScriptKind::Sched`] run: its own program
+/// (steps for the generic interpreter) and its own expectations.
+pub struct TaskSpec {
+    pub name: &'static str,
+    pub steps: [SyscallBlock; MAX_STEPS],
+    pub expects: [Expect; MAX_STEPS],
+    pub count: usize,
+}
+
+impl TaskSpec {
+    fn new(name: &'static str, steps: &[SyscallBlock], expects: &[Expect]) -> Self {
+        assert!(steps.len() == expects.len(), "steps/expects must pair");
+        assert!(steps.len() <= MAX_STEPS, "task overflows the page");
+        let count = steps.len();
+        let mut steps_p = [SyscallBlock::new(0); MAX_STEPS];
+        steps_p[..count].copy_from_slice(steps);
+        let mut expects_p = [Expect::Ok; MAX_STEPS];
+        expects_p[..count].copy_from_slice(expects);
+        Self {
+            name,
+            steps: steps_p,
+            expects: expects_p,
+            count,
+        }
+    }
+}
+
+/// The sched run's task programs. The driver spawns one child per task
+/// (in array order), seeds each with a full-right PORT handle (its own
+/// slot 0, generation 1), and schedules them round-robin; the wake lists
+/// in the blocking arms' answer words drive the transitions.
+///
+/// Uses the generated row ids — never literals.
+#[must_use]
+pub fn sched_tasks() -> [TaskSpec; 2] {
+    use sol_abi::syscall as sc;
+
+    // The waiter: parks on the port twice (the port starts empty — both
+    // waits park until the waker queues), then exits. Each resumed task
+    // re-calls port_wait and pops its packet in FIFO order.
+    let wait = SyscallBlock::new(sc::port_wait::ID as u64)
+        .with_handle(0, raw_handle(0, 1))
+        .with_word(0, 0);
+    let waiter = TaskSpec::new(
+        "waiter",
+        &[
+            wait,
+            SyscallBlock::new(sc::port_wait::ID as u64)
+                .with_handle(0, raw_handle(0, 1))
+                .with_word(0, 1),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[Expect::Ok, Expect::Ok, Expect::Ok],
+    );
+
+    // The waker: queues two packets (the answer words name the woken
+    // threads for the scheduler glue), then exits.
+    let waker = TaskSpec::new(
+        "waker",
+        &[
+            SyscallBlock::new(sc::port_queue::ID as u64)
+                .with_handle(0, raw_handle(0, 1))
+                .with_word(0, 100)
+                .with_word(1, 1),
+            SyscallBlock::new(sc::port_queue::ID as u64)
+                .with_handle(0, raw_handle(0, 1))
+                .with_word(0, 101)
+                .with_word(1, 2),
+            SyscallBlock::new(sc::process_exit::ID as u64),
+        ],
+        &[Expect::Ok, Expect::Ok, Expect::Ok],
+    );
+
+    [waiter, waker]
 }
 
 // ---------------------------------------------------------------------------
@@ -657,10 +765,48 @@ struct Driver {
     trace: [u64; MAX_STEPS],
     /// The address space torn down after the verdict.
     space: Option<AddressSpace>,
+    /// The sched script's tasks (None while an escape script runs).
+    tasks: [Option<GuestTask>; 2],
+    /// The task the router is currently answering for (usize::MAX = none:
+    /// an escape script's single-task path).
+    current: usize,
 }
 
 #[cfg(target_os = "none")]
 static DRIVER: SyncCell<Option<Driver>> = SyncCell::new(None);
+
+/// One schedulable guest: a sol-core process (with its one thread), a
+/// private address space, a kernel stack, and the saved trap frame its
+/// resume uses.
+#[cfg(target_os = "none")]
+struct GuestTask {
+    name: &'static str,
+    caller: sol_core::kernel::Caller,
+    space: Option<AddressSpace>,
+    prog_frame: u64,
+    kstack_top: u64,
+    saved: TrapFrame,
+    /// The authoritative per-step returns of this task's own program.
+    trace: [u64; MAX_STEPS],
+    /// The keys `port_wait` DELIVERED to this task, in order — the
+    /// end-to-end FIFO evidence the verdict consumes.
+    delivered: [u64; 8],
+    delivered_len: usize,
+    state: TaskState,
+    parent_handles: [Option<sol_core::handle::Handle>; 3],
+}
+
+/// Lifecycle of one schedulable guest.
+#[cfg(target_os = "none")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskState {
+    /// Never entered, or woken after a park: `enter_user` may run it.
+    Ready,
+    /// Parked in a blocking arm: not scheduled until a wake list names it.
+    Parked,
+    /// `process_exit` completed: tombstoned in the core, handles closed.
+    Exited,
+}
 
 /// Top of the trampoline stack, set at launch. Every task boundary
 /// (process_exit) switches back here: the router, the verdict, the next
