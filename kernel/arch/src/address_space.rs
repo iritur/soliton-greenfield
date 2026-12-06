@@ -157,7 +157,6 @@ impl AddressSpace {
         if !phys.is_multiple_of(PAGE_SIZE_4K) {
             return Err(SpaceError::MisalignedFrame);
         }
-        self.own_frame(phys)?;
 
         let indexes = [
             ((vaddr >> 39) & 0x1ff) as usize,
@@ -186,6 +185,13 @@ impl AddressSpace {
                 unsafe {
                     core::ptr::write_volatile(slot, leaf.bits());
                 }
+                // Ownership records only after the map landed: an early
+                // record would phantom-own the frame on every refusal
+                // path below this point, and teardown's double free is
+                // the recycled-frame poison (the pool's free stack hands
+                // such a frame to two owners; the second's zero-fill
+                // destroys the first's page tables — the silent wedge).
+                self.own_frame(phys)?;
                 return Ok(());
             }
             if entry.is_present() {

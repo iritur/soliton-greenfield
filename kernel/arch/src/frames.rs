@@ -50,6 +50,14 @@ pub enum FramePoolError {
     FreeListFull,
     /// The value is not a frame this pool can represent.
     Misaligned,
+    /// The frame is on the never-hand-out list: the caller is freeing a
+    /// kernel-owned frame (a live translation's table or the kernel
+    /// image's own data). Handing it back would let a guest zero it.
+    KernelOwned,
+    /// The frame is already on the free stack — freed twice. The LIFO
+    /// would hand it to two owners, and the second owner's zero-fill
+    /// destroys the first's page tables.
+    DoubleFree,
 }
 
 /// Capacity of the never-hand-out list (the live hierarchy's table frames
@@ -193,11 +201,24 @@ impl FramePool {
     /// # Errors
     ///
     /// [`FramePoolError::Misaligned`] when `frame` is not 4 KiB aligned;
+    /// [`FramePoolError::KernelOwned`] when `frame` is on the never-hand-
+    /// out list — freeing it would let a later allocation zero-fill a live
+    /// kernel translation (the silent post-SMP wedge class: this check is
+    /// the trap that turns that bug into a loud boot failure);
+    /// [`FramePoolError::DoubleFree`] when the free stack already holds
+    /// `frame` (a linear scan — the stack is bounded and the boot wave
+    /// frees only dozens of frames, so the scan is trivially cheap);
     /// [`FramePoolError::FreeListFull`] when the bounded free stack cannot
     /// take it (the caller treats that as a teardown bug).
     pub fn free(&mut self, frame: u64) -> Result<(), FramePoolError> {
         if !frame.is_multiple_of(FRAME_SIZE) {
             return Err(FramePoolError::Misaligned);
+        }
+        if self.is_excluded(frame) {
+            return Err(FramePoolError::KernelOwned);
+        }
+        if self.free[..self.free_len].contains(&frame) {
+            return Err(FramePoolError::DoubleFree);
         }
         if self.free_len >= MAX_FREE_STACK {
             return Err(FramePoolError::FreeListFull);
@@ -304,6 +325,27 @@ mod tests {
             pool.free(frame).expect("freeing into an empty stack");
         }
         assert_eq!(pool.free(0x9000), Err(FramePoolError::FreeListFull));
+    }
+
+    #[test]
+    fn free_refuses_kernel_owned_frames_and_double_frees() {
+        // One excluded frame inside the region: the kernel-translation
+        // stand-in whose stray free would poison a live guest.
+        let mut pool =
+            FramePool::from_snapshot_excluding(&snapshot(&[(0x1000, 0x9000)]), &[0x8000]);
+        // Freeing the excluded frame refuses outright...
+        assert_eq!(pool.free(0x8000), Err(FramePoolError::KernelOwned));
+        // ...and allocation still walks past it (0x8000 skipped, top-down
+        // from the region end 0xA000).
+        let a = pool.alloc().expect("frame a");
+        assert_eq!(a, 0x9000);
+        // A second free of the same frame refuses: the LIFO handing one
+        // frame to two owners is the double-allocation poison.
+        pool.free(a).expect("first free");
+        assert_eq!(pool.free(a), Err(FramePoolError::DoubleFree));
+        // The refusal left the stack sane: the frame comes back exactly
+        // once.
+        assert_eq!(pool.alloc(), Ok(a));
     }
 
     #[test]

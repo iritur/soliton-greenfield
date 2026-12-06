@@ -57,7 +57,6 @@ use crate::percpu::{GsBaseOps as _, NativeGsBase};
 use crate::syscall_entry::KernelPerCpu;
 #[cfg(target_os = "none")]
 use core::ptr;
-#[cfg(target_os = "none")]
 use core::sync::atomic::AtomicU8;
 #[cfg(target_os = "none")]
 use core::sync::atomic::AtomicU32;
@@ -144,7 +143,8 @@ const SPIN_BUDGET: u64 = 1 << 30;
 /// kernel page tables directly, so F's trampoline stages 1–8 (real mode
 /// through the on-ramp) do not exist here and stage numbering starts at
 /// the arrival point.
-#[cfg(target_os = "none")]
+/// The stage vocabulary is not target-gated: the IPI handler (shared with
+/// the host test build through the dispatcher) records SERVED against it.
 mod stage {
     /// The slot is armed; kernel code on this AP is running.
     pub const ARRIVED: u8 = 1;
@@ -165,8 +165,26 @@ mod stage {
     /// BSP cannot see the counter".
     pub const SERVED: u8 = 8;
 
-    /// What each stage is called, for the BSP's failure line.
+    // The numbering is the report's grammar — monotone, one step apart,
+    // ending at SERVED — pinned where the values are declared. (The pin
+    // also keeps every stage live on the host build, where only the IPI
+    // counter's SERVED record runs.)
+    const _: () = {
+        assert!(ARRIVED == 1);
+        assert!(TABLES == ARRIVED + 1);
+        assert!(GS_BANK == TABLES + 1);
+        assert!(LAPIC == GS_BANK + 1);
+        assert!(IDT == LAPIC + 1);
+        assert!(HOLDING == IDT + 1);
+        assert!(LIVE == HOLDING + 1);
+        assert!(SERVED == LIVE + 1);
+    };
+
+    /// What each stage is called, for the BSP's failure line. Only the
+    /// kernel target's timeouts call it in production; the host build
+    /// keeps it for the vocabulary test that pins the wording.
     #[must_use]
+    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
     pub const fn name(stage: u8) -> &'static str {
         match stage {
             ARRIVED => "in kernel code, slot taken",
@@ -187,8 +205,9 @@ mod stage {
 
 /// Per-AP stage bytes, one writer per slot (the AP itself), read by the
 /// BSP's waits. A plain byte store is atomic here; ordering against it is
-/// not needed — a stage read late is a stage reported late.
-#[cfg(target_os = "none")]
+/// not needed — a stage read late is a stage reported late. Not
+/// target-gated: the IPI counter's SERVED record must compile on the host
+/// test build too (the dispatcher is shared).
 static STAGE: [AtomicU8; gdt::MAX_AP_BANKS] = [const { AtomicU8::new(0) }; gdt::MAX_AP_BANKS];
 
 /// The AP records its stage. Called from the AP on its own slot.
@@ -780,5 +799,28 @@ mod tests {
         assert_eq!(core::mem::size_of::<ApIdleStack>(), 1 << 14);
         assert_eq!(core::mem::align_of::<ApIdleStack>(), 16);
         assert_eq!(gdt::MAX_AP_BANKS, 8);
+    }
+
+    /// The stage vocabulary is total and worded exactly as the BSP's
+    /// timeout lines print it — the T3 boot gate matches on these lines,
+    /// so a wording change must be deliberate. (This test also keeps the
+    /// host build's dead-code lint quiet: the vocabulary is shared with
+    /// the IPI counter, but only the kernel target calls `name`.)
+    #[test]
+    fn stage_vocabulary_is_total_and_worded_for_the_gate() {
+        use super::stage;
+        assert_eq!(stage::name(0), "nothing; it never executed");
+        assert_eq!(stage::name(stage::ARRIVED), "in kernel code, slot taken");
+        assert_eq!(stage::name(stage::TABLES), "its own descriptor tables");
+        assert_eq!(stage::name(stage::GS_BANK), "its GS bank installed");
+        assert_eq!(stage::name(stage::LAPIC), "local apic adopted, timer armed");
+        assert_eq!(stage::name(stage::IDT), "idtr armed");
+        assert_eq!(
+            stage::name(stage::HOLDING),
+            "readiness published, holding for go"
+        );
+        assert_eq!(stage::name(stage::LIVE), "released and ticking");
+        assert_eq!(stage::name(stage::SERVED), "served its directed IPI");
+        assert_eq!(stage::name(9), "not a stage this build names");
     }
 }

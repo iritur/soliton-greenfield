@@ -2707,6 +2707,127 @@ pub unsafe fn launch() -> ! {
     }
     excluded[..excluded_len].sort_unstable();
 
+    // The wedge-class self-check: every frame a kernel static lives on
+    // must be on the exclusion list the pool is about to be built from.
+    // A miss means the leaf collector under-covered the image span, and
+    // the pool would hand that frame to a guest mid-wave — whose
+    // zero-fill kills a live translation silently (the exact post-SMP
+    // wedge these loud checks convert into a deterministic boot FAIL).
+    let guarded: [(&str, u64, usize); 14] = [
+        (
+            "frame pool",
+            core::ptr::addr_of!(FRAME_POOL) as u64,
+            core::mem::size_of_val(&FRAME_POOL),
+        ),
+        (
+            "trampoline stack",
+            core::ptr::addr_of!(TRAMPOLINE_STACK) as u64,
+            core::mem::size_of_val(&TRAMPOLINE_STACK),
+        ),
+        (
+            "kernel stacks",
+            core::ptr::addr_of!(KERNEL_STACKS) as u64,
+            core::mem::size_of_val(&KERNEL_STACKS),
+        ),
+        (
+            "guest kernel",
+            core::ptr::addr_of!(GUEST_KERNEL) as u64,
+            core::mem::size_of_val(&GUEST_KERNEL),
+        ),
+        (
+            "driver",
+            core::ptr::addr_of!(DRIVER) as u64,
+            core::mem::size_of_val(&DRIVER),
+        ),
+        (
+            "hhdm offset",
+            core::ptr::addr_of!(HHDM_OFFSET) as u64,
+            core::mem::size_of_val(&HHDM_OFFSET),
+        ),
+        (
+            "trampoline top",
+            core::ptr::addr_of!(TRAMPOLINE_TOP) as u64,
+            core::mem::size_of_val(&TRAMPOLINE_TOP),
+        ),
+        (
+            "idt",
+            core::ptr::addr_of!(sol_arch::idt::INTERRUPT_DESCRIPTOR_TABLE) as u64,
+            core::mem::size_of_val(&sol_arch::idt::INTERRUPT_DESCRIPTOR_TABLE),
+        ),
+        (
+            "gdt",
+            core::ptr::addr_of!(sol_arch::gdt::GLOBAL_DESCRIPTOR_TABLE) as u64,
+            core::mem::size_of_val(&sol_arch::gdt::GLOBAL_DESCRIPTOR_TABLE),
+        ),
+        (
+            "tss",
+            core::ptr::addr_of!(sol_arch::gdt::TASK_STATE_SEGMENT) as u64,
+            core::mem::size_of_val(&sol_arch::gdt::TASK_STATE_SEGMENT),
+        ),
+        (
+            "df stack",
+            core::ptr::addr_of!(sol_arch::gdt::DOUBLE_FAULT_STACK) as u64,
+            core::mem::size_of_val(&sol_arch::gdt::DOUBLE_FAULT_STACK),
+        ),
+        (
+            "bsp per-cpu",
+            core::ptr::addr_of!(sol_arch::syscall_entry::PER_CPU) as u64,
+            core::mem::size_of_val(&sol_arch::syscall_entry::PER_CPU),
+        ),
+        (
+            "ap idle stacks",
+            core::ptr::addr_of!(sol_arch::smp::AP_IDLE_STACKS) as u64,
+            core::mem::size_of_val(&sol_arch::smp::AP_IDLE_STACKS),
+        ),
+        (
+            "ap per-cpu banks",
+            core::ptr::addr_of!(sol_arch::smp::AP_PER_CPU) as u64,
+            core::mem::size_of_val(&sol_arch::smp::AP_PER_CPU),
+        ),
+    ];
+    for (name, base, size) in guarded {
+        let end = base + size as u64;
+        // The guard walks the TRANSLATION, not the VA: the exclusion list
+        // holds physical frames, and the image's physical placement is not
+        // a linear function of its link addresses. Each static's span must
+        // yield exactly one leaf frame per page it touches — a short count
+        // means the walk missed a page (an unmapped page or a huge-leaf
+        // edge), and the pool could hand that page's frame out.
+        let mut leaves = sol_arch::address_space::TableFrameList::new();
+        // SAFETY: boot context; the kernel root is live and read-only here.
+        unsafe {
+            sol_arch::address_space::collect_range_leaf_frames(
+                hhdm,
+                kernel_cr3_now,
+                base,
+                end,
+                &mut leaves,
+            );
+        }
+        let expected = ((end - 1) >> 12) - (base >> 12) + 1;
+        if leaves.truncated || (leaves.len as u64) != expected {
+            com1_print_hex(
+                "guest FAIL: kernel static guard walk missed pages: ",
+                leaves.len as u64,
+                " of ",
+            );
+            com1_print_hex("", expected, " for ");
+            com1_print(name);
+            crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+        }
+        for &frame in &leaves.frames[..leaves.len] {
+            if excluded[..excluded_len].binary_search(&frame).is_err() {
+                com1_print_hex(
+                    "guest FAIL: kernel static frame not excluded: ",
+                    frame,
+                    " (",
+                );
+                com1_print(name);
+                crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+            }
+        }
+    }
+
     // SAFETY: exclusive boot write before any guest exists.
     unsafe {
         *HHDM_OFFSET.as_mut_ptr() = hhdm;
@@ -2896,6 +3017,12 @@ unsafe fn run_next() -> ! {
                     sol_arch::frames::FramePoolError::Exhausted => "pool exhausted",
                     sol_arch::frames::FramePoolError::FreeListFull => "free list full",
                     sol_arch::frames::FramePoolError::Misaligned => "misaligned",
+                    // Free-side refusals: unreachable at alloc, matched
+                    // only to keep the enum's diagnostics total.
+                    sol_arch::frames::FramePoolError::KernelOwned => {
+                        "free refused a kernel-owned frame"
+                    }
+                    sol_arch::frames::FramePoolError::DoubleFree => "free refused a double free",
                 });
                 let driver = unsafe { driver_ref() };
                 driver.failed = true;
@@ -2918,6 +3045,12 @@ unsafe fn run_next() -> ! {
                     sol_arch::frames::FramePoolError::Exhausted => "pool exhausted",
                     sol_arch::frames::FramePoolError::FreeListFull => "free list full",
                     sol_arch::frames::FramePoolError::Misaligned => "misaligned",
+                    // Free-side refusals: unreachable at alloc, matched
+                    // only to keep the enum's diagnostics total.
+                    sol_arch::frames::FramePoolError::KernelOwned => {
+                        "free refused a kernel-owned frame"
+                    }
+                    sol_arch::frames::FramePoolError::DoubleFree => "free refused a double free",
                 });
                 let driver = unsafe { driver_ref() };
                 driver.failed = true;
