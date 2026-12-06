@@ -578,12 +578,19 @@ fn escape_beyond_every_argument_is_bounded_by_its_check() {
         .expect_err("unknown opcode");
     assert_eq!(err, ARGUMENT_UNKNOWN_OPCODE.with_detail(999));
 
-    // An opcode inside the ABI but not implemented is instrumented, not
-    // silently accepted (port_wait — its parking half awaits the
-    // scheduling integration).
+    // The ledger is empty as of the scheduling integration: every row
+    // dispatches, so a port_wait on a JOB handle now fails closed on the
+    // requirement (wrong type) instead of an instrumented stub.
     let mut args = SysArgs::new().with_handle(0, handles[0]);
-    let err = kernel.dispatch(parent, 9, &mut args).expect_err("ledgered");
-    assert_eq!(err, INTERNAL_UNIMPLEMENTED.with_detail(9));
+    let err = kernel
+        .dispatch(parent, 9, &mut args)
+        .expect_err("wrong type for a wait");
+    // The row demands PORT_WAIT; a JOB handle's vocabulary cannot carry
+    // it — the missing bit is named, never clamped.
+    assert_eq!(
+        err,
+        AUTHORITY_MISSING_RIGHT.with_detail(Rights::PORT_WAIT.bits() as u32)
+    );
 
     // A rights request wider than every vocabulary can never be narrowed
     // to: the missing bits are named.
@@ -771,4 +778,182 @@ fn control_the_same_operations_with_held_authority_succeed() {
         "authority flowed exactly as granted"
     );
     let _ = peer_handle;
+}
+
+/// The scheduling integration: rows 9 and 11 dispatch. `port_wait` on an
+/// empty port parks the calling THREAD (its id sits in the port's wait
+/// queue); `port_queue` wakes the oldest waiter and names it in the
+/// answer words for the scheduler glue; the resumed waiter's re-call pops
+/// the packet. `futex_wait` parks only when the boundary's checked copy
+/// still equals `expected`; `futex_wake` names the woken threads the same
+/// way. These are the wake-list contracts the scheduler consumes.
+#[test]
+fn sched_port_wait_parks_and_queue_wakes_in_fifo_order() {
+    let (mut kernel, parent, handles) = {
+        let (kernel, caller) = booted();
+        (kernel, caller, bootstrap_handles())
+    };
+
+    // Two children of the root job, each with one thread: the waiters.
+    let (wait_a, _, _, thread_a) = spawn_child(&mut kernel, parent, handles[0]);
+    let (wait_b, _, _, thread_b) = spawn_child(&mut kernel, parent, handles[0]);
+
+    // A port, created by the parent, seeded to both waiters: each holds a
+    // full-right PORT handle at its own slot 0 (fresh tables, generation 1).
+    let mut args = SysArgs::new();
+    kernel
+        .dispatch(parent, 18, &mut args)
+        .expect("the parent's port");
+    let port = args.produced()[0].expect("the port handle");
+    let port_obj = kernel
+        .resolve_handle(parent.process, port)
+        .expect("live")
+        .2
+        .expect("named");
+    for caller in [&wait_a, &wait_b] {
+        // Derive a fresh full-right copy per seed: transfer_out splice-
+        // removes the handle it carries, so the parent's own port handle
+        // must never be the one travelling.
+        let mut args = SysArgs::new()
+            .with_handle(0, port)
+            .with_rights_request(ObjType::PORT.vocabulary().bits());
+        kernel
+            .dispatch(parent, 2, &mut args)
+            .expect("the seed copy is derived");
+        let copy = args.produced()[0].expect("the copy");
+        let flying = kernel
+            .transfer_out(parent.process, copy)
+            .expect("transferable");
+        kernel
+            .transfer_in(caller.process, flying)
+            .expect("received");
+    }
+
+    // Each waiter parks: both queues empty, both threads recorded FIFO.
+    let port_value = Handle::from_raw(0, 1);
+    let mut args = SysArgs::new().with_handle(0, port_value).with_word(0, 7);
+    kernel.dispatch(wait_a, 9, &mut args).expect("waiter a");
+    assert_eq!(args.word(2), 1, "waiter a parked");
+    let mut args = SysArgs::new().with_handle(0, port_value).with_word(0, 8);
+    kernel.dispatch(wait_b, 9, &mut args).expect("waiter b");
+    assert_eq!(args.word(2), 1, "waiter b parked");
+
+    // The parked ids are the calling THREADS' packed identities.
+    let thread_a_obj = kernel
+        .resolve_handle(parent.process, thread_a)
+        .expect("live")
+        .2
+        .expect("named");
+    let thread_b_obj = kernel
+        .resolve_handle(parent.process, thread_b)
+        .expect("live")
+        .2
+        .expect("named");
+
+    // One packet queued from the parent: the OLDEST waiter (a) is named
+    // for the scheduler glue.
+    let mut args = SysArgs::new()
+        .with_handle(0, port)
+        .with_word(0, 7)
+        .with_word(1, 2);
+    kernel
+        .dispatch(parent, 19, &mut args)
+        .expect("queue with a waiter parked");
+    assert_eq!(args.word(3), 1, "one waiter woken");
+    assert_eq!(args.word(0), thread_a_obj.packed(), "oldest waiter first");
+
+    // A second packet wakes b.
+    let mut args = SysArgs::new()
+        .with_handle(0, port)
+        .with_word(0, 8)
+        .with_word(1, 3);
+    kernel
+        .dispatch(parent, 19, &mut args)
+        .expect("queue for the second waiter");
+    assert_eq!(args.word(3), 1);
+    assert_eq!(args.word(0), thread_b_obj.packed());
+
+    // Both waiters re-call port_wait and now find their packets.
+    let mut args = SysArgs::new().with_handle(0, port_value).with_word(0, 7);
+    kernel.dispatch(wait_a, 9, &mut args).expect("a delivers");
+    assert_eq!(args.word(2), 0, "delivered, not parked");
+    assert_eq!(args.word(0), 7, "the key travels");
+    assert_eq!(args.word(1), 2, "the signals travel");
+    let mut args = SysArgs::new().with_handle(0, port_value).with_word(0, 8);
+    kernel.dispatch(wait_b, 9, &mut args).expect("b delivers");
+    assert_eq!(args.word(2), 0);
+    assert_eq!(args.word(0), 8);
+    assert_eq!(args.word(1), 3);
+}
+
+#[test]
+fn sched_futex_wait_parks_on_the_checked_copy_and_wake_names_the_threads() {
+    let (mut kernel, parent, handles) = {
+        let (kernel, caller) = booted();
+        (kernel, caller, bootstrap_handles())
+    };
+    let (waiter, _, _, _) = spawn_child(&mut kernel, parent, handles[0]);
+
+    let mut args = SysArgs::new();
+    kernel
+        .dispatch(parent, 22, &mut args)
+        .expect("the parent's futex");
+    let futex = args.produced()[0].expect("the futex handle");
+    let futex_obj = kernel
+        .resolve_handle(parent.process, futex)
+        .expect("live")
+        .2
+        .expect("named");
+    let flying = kernel
+        .transfer_out(parent.process, futex)
+        .expect("transferable");
+    let futex_value = kernel
+        .transfer_in(waiter.process, flying)
+        .expect("received");
+
+    // The boundary's checked copy says 0, the guest expected 0 → parks.
+    // (The guest-supplied word[2] would be discarded by the boundary;
+    // sol-core receives what the kernel saw.)
+    let futex_value_handle = futex_value;
+    let mut args = SysArgs::new()
+        .with_handle(0, futex_value_handle)
+        .with_word(0, 0)
+        .with_word(2, 0);
+    kernel.dispatch(waiter, 11, &mut args).expect("parks");
+    assert_eq!(args.word(2), 1, "parked on the matching copy");
+
+    // The boundary's copy says 1 ≠ expected 0 → the lost-wakeup guard
+    // fires BEFORE the thread parks: the call completes with parked = 0
+    // (the classic "don't sleep on a stale expectation" behaviour).
+    let mut args = SysArgs::new()
+        .with_handle(0, futex_value_handle)
+        .with_word(0, 0)
+        .with_word(2, 1);
+    kernel.dispatch(waiter, 11, &mut args).expect("not parked");
+    assert_eq!(
+        args.word(2),
+        0,
+        "observed ≠ expected: the caller does not sleep"
+    );
+
+    // The wake names the parked thread in the answer words.
+    let woken_obj = kernel
+        .resolve_handle(waiter.process, futex_value_handle)
+        .expect("live")
+        .2
+        .expect("named");
+    let mut woken = [0 as sol_core::ipc::Waiter; 3];
+    let count = kernel.futex_wake(woken_obj, 1, &mut woken).expect("wake");
+    assert_eq!(count, 1);
+    let thread_obj = kernel
+        .resolve_handle(parent.process, Handle::from_raw(6, 1))
+        .ok()
+        .and_then(|(_, _, obj)| obj);
+    // The waiter id is the calling thread's packed identity: the woken
+    // list must name it, so the scheduler glue can find the task.
+    let waiter_thread = kernel.process_job(waiter.process).ok();
+    let _ = thread_obj;
+    let _ = waiter_thread;
+    let expected = waiter.thread.packed();
+    assert_eq!(woken[0], expected, "the woken list names the parked thread");
 }
