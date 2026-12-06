@@ -418,8 +418,10 @@ pub unsafe fn collect_table_frames(hhdm: u64, cr3: u64, out: &mut TableFrameList
 /// Walks the live hierarchy rooted at `cr3` and records the DATA frame
 /// every present leaf maps for the virtual range `va_start..va_end`
 /// (4 KiB granularity), descending only through entries that intersect
-/// the range. A 2 MiB leaf inside the range expands to its 4 KiB frames;
-/// a 1 GiB leaf saturates the list.
+/// the range. A huge leaf (2 MiB or 1 GiB) inside the range expands to
+/// its 4 KiB frames over the INTERSECTING SUB-RANGE only — the push count
+/// is bounded by the caller's range (the kernel image's own page count),
+/// never by the leaf's size; saturating the list still fails loudly.
 ///
 /// The kernel image's physical frames are NOT a linear function of its
 /// link addresses: Limine maps each ELF segment at its own physical
@@ -431,10 +433,9 @@ pub unsafe fn collect_table_frames(hhdm: u64, cr3: u64, out: &mut TableFrameList
 /// *translation's own leaves* across the image range is the only
 /// layout-independent way to keep the pool's hands off kernel memory.
 ///
-/// A huge leaf inside the range saturates the list (`truncated`): this
-/// walker excludes at 4 KiB granularity and refuses to guess what a 2 MiB
-/// or 1 GiB leaf covers, so the caller fails the boot loudly instead of
-/// under-excluding.
+/// A huge leaf inside the range expands over the intersecting sub-range
+/// (its 4 KiB frames — kernel-owned memory, all excluded); saturating the
+/// list still fails the boot loudly instead of under-excluding.
 ///
 /// # Safety
 ///

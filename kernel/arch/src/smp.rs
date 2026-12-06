@@ -17,11 +17,15 @@
 //!   per-CPU areas). The slot also rides in the AP's GS bank
 //!   (`KernelPerCpu::reserved[0]`), which is how the interrupt
 //!   dispatcher attributes ticks and IPIs to the right counters.
-//! - APs print nothing. Every serial line comes from the BSP after the
-//!   evidence is in, so the boot log order is `(seed, commit)` stable.
+//! - APs print nothing on the success path. Every serial line comes from
+//!   the BSP after the evidence is in, so the boot log order is
+//!   `(seed, commit)` stable — the sole exception is `ap_fail`, an AP that
+//!   cannot even arm (the BSP is still spinning then, so no concurrent
+//!   serial traffic exists).
 //! - Every wait is bounded: an AP that never reports, a timer that never
 //!   ticks, or an IPI that never lands fails the boot loudly instead of
-//!   hanging it.
+//!   hanging it. The bounds are spin-iteration counts (seconds under KVM,
+//!   longer under TCG), not time claims.
 //!
 //! Status: M1.2 first slice (`docs/plan/21-roadmap.md`) — AP start, per-AP
 //! tables/GS banks, per-AP LAPIC timer ticks, and a directed-IPI round
@@ -110,15 +114,26 @@ pub struct SmpReport {
 }
 
 /// This CPU's bank slot, from its GS-relative per-CPU area. The BSP's area
-/// reads slot 0; the IRQ context calling this is ring 0 with IF clear, so
-/// GS.base names the kernel bank — no `swapgs` is in flight.
+/// reads slot 0.
+///
+/// VALID ONLY WHILE COUNTED VECTORS (timer/IPI) CANNOT FIRE FROM RING 3:
+/// interrupt entry does not `swapgs`, so a tick arriving while a guest
+/// runs would read the guest's GS base — with the parked user base of 0
+/// that faults (linear 16 unmapped), with a crafted base it misattributes
+/// at most a bounded counter (the `slot < MAX_AP_BANKS` checks below).
+/// Before APs host guests, the counted-vector attribution must move
+/// GS-free (per-vector stubs carrying the slot, or a conditional-swapgs
+/// entry) — see the house rule in `apic.rs`.
 fn this_cpu_slot() -> usize {
     let v: u64;
-    // SAFETY: gs-relative read of this CPU's own per-CPU area; ring 0, IF
-    // clear (the kernel never runs interruptible), so GS.base is the
-    // kernel bank and the read cannot alias user state.
+    // SAFETY: gs-relative read of this CPU's own per-CPU area, valid under
+    // the condition documented above (ring-0-only counted vectors; IF is
+    // set in ring 3 and interrupt entry does not swapgs). The slot byte is
+    // installed once, before interrupts are enabled, so `readonly` (not
+    // `nomem`) is the honest contract: the asm reads memory it does not
+    // write.
     unsafe {
-        core::arch::asm!("mov {v}, gs:16", v = out(reg) v, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {v}, gs:16", v = out(reg) v, options(readonly, nostack, preserves_flags));
     }
     v as usize
 }
@@ -476,6 +491,19 @@ mod tests {
     fn slot_lives_at_reserved_zero() {
         assert_eq!(core::mem::offset_of!(KernelPerCpu, reserved), 16);
         assert_eq!(core::mem::size_of::<KernelPerCpu>(), 64);
+    }
+
+    /// The naked entry's baked-in constants: MpInfo::extra_argument at byte
+    /// 24 (`mov r14, qword ptr [r12 + 24]`) and the 16 KiB stride/top
+    /// arithmetic (`shl r15, 14`, `+ 16384`). A field insertion or a stack
+    /// size change must not silently miscompute the AP's identity.
+    #[test]
+    fn naked_entry_constants_match_layouts() {
+        assert_eq!(core::mem::offset_of!(MpInfo, extra_argument), 24);
+        assert_eq!(core::mem::offset_of!(MpInfo, goto_address), 16);
+        assert_eq!(core::mem::size_of::<ApIdleStack>(), 1 << 14);
+        assert_eq!(core::mem::align_of::<ApIdleStack>(), 16);
+        assert_eq!(gdt::MAX_AP_BANKS, 8);
     }
 
     /// Readiness encodes `lapic_id + 1`, so the zero value can never name a

@@ -255,9 +255,16 @@ extern "sysv64" fn isr_dispatcher(frame: *mut IsrFrame) {
     let vector = frame.vector as u8;
     if vector >= 0x20 {
         // The two counted vectors attribute to THIS CPU: the dispatcher
-        // reads the bank slot from the GS-relative per-CPU area (ring 0 runs
-        // with IF clear — no swapgs in flight — so GS.base is the kernel
-        // bank) and bumps that slot's atomic counter.
+        // reads the bank slot from the GS-relative per-CPU area. VALID ONLY
+        // WHILE COUNTED VECTORS CANNOT FIRE FROM RING 3 — interrupt entry
+        // does not `swapgs`, so a tick arriving under a guest would read
+        // the guest's GS base (with the parked user base of 0, that
+        // faults). Before APs host guests, the attribution must move
+        // GS-free (per-vector stubs carrying the slot, or a
+        // conditional-swapgs entry) — the house rule in `apic.rs` says the
+        // same. Today the timer ships masked on the BSP, nothing IPIs the
+        // BSP, and APs never leave ring 0, so every reachable entry is ring
+        // 0 with the kernel GS.
         if vector == crate::apic::LAPIC_TIMER_VECTOR {
             crate::smp::count_tick();
         } else if vector == crate::apic::LAPIC_IPI_VECTOR {
