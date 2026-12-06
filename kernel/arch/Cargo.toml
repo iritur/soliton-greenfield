@@ -16,6 +16,7 @@ sol-core = { path = "../core" }
 # The EEVDF run queue: the sched run's picks are the real scheduler's
 # ordering authority (M1.4 wiring), driven by the driver's logical clock.
 sol-sched = { path = "../sched" }
+sol-mem = { path = "../mem" }
 
 [[bin]]
 name = "soliton-kernel"
