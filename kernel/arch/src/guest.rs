@@ -776,6 +776,10 @@ struct Driver {
     /// wake = insert, park/exit = dequeue, pick = EEVDF's least-urgent
     /// task under the driver's logical clock. Capacity covers every bank.
     queue: sol_sched::RunQueue<{ MAX_TASKS }>,
+    /// The driver's logical clock (invariant I6: time as a parameter —
+    /// no ambient reads). One tick per driver event; `(seed, commit)`
+    /// reproduces the whole run, burst ramps included.
+    sched_ticks: u64,
 }
 
 #[cfg(target_os = "none")]
@@ -1495,7 +1499,14 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
                             // accrued vruntime rides the record.
                             if let Some(record) = t.sched.take() {
                                 let driver = unsafe { driver_ref() };
-                                if driver.queue.insert(record).is_err() {
+                                driver.sched_ticks += 1;
+                                // BORE wake: ramp + position, then the
+                                // plain refusal rules.
+                                if driver
+                                    .queue
+                                    .insert_wake(record, driver.sched_ticks)
+                                    .is_err()
+                                {
                                     t.state = TaskState::Exited;
                                     driver.failed = true;
                                 }
@@ -1551,6 +1562,12 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
                     t.state = TaskState::Parked;
                     // The task's EEVDF record already rides on it (the pick
                     // moved it off the queue); a parked task is not queued.
+                    // Stamp the block tick: the wake measures the sleep
+                    // length against it for the BORE burst ramp.
+                    driver.sched_ticks += 1;
+                    if let Some(record) = t.sched.take() {
+                        t.sched = Some(record.mark_blocked_at(driver.sched_ticks));
+                    }
                 }
             }
             // SAFETY: trampoline top armed at launch; the park chain
@@ -2038,6 +2055,7 @@ extern "sysv64" fn sched_pick_trampoline() -> ! {
     // so the first pick is bank 0.
     let picked: Option<usize> = {
         let driver = unsafe { driver_ref() };
+        driver.sched_ticks += 1;
         driver.queue.pop_least_urgent().map(|record| {
             let slot = record.id().0 as usize;
             if let Some(Some(t)) = driver.tasks.get_mut(slot) {
@@ -2796,6 +2814,7 @@ extern "sysv64" fn guest_main() -> ! {
             current: usize::MAX,
             sched_port: None,
             queue: sol_sched::RunQueue::new(),
+            sched_ticks: 0,
         });
     }
     com1_print("guest: eleven negative boots begin");

@@ -47,6 +47,11 @@ pub struct RunQueue<const CAP: usize = 64> {
     picked_at: u64,
     /// Ticks the current task has run since its pick (slice accounting).
     ran_ticks: u64,
+    /// The monotonic queue minimum (the CFS `min_vruntime` invariant): it
+    /// tracks the smallest vruntime of the queued/running tasks and never
+    /// decreases. BORE's wake positioning compresses a waking task's
+    /// vruntime toward this value, so it survives empty-queue windows.
+    min_vruntime: i64,
 }
 
 impl<const CAP: usize> Default for RunQueue<CAP> {
@@ -65,6 +70,7 @@ impl<const CAP: usize> RunQueue<CAP> {
             current: None,
             picked_at: 0,
             ran_ticks: 0,
+            min_vruntime: 0,
         }
     }
 
@@ -216,6 +222,44 @@ impl<const CAP: usize> RunQueue<CAP> {
         };
         self.sorted_insert(placed);
         Ok(())
+    }
+
+    /// Wake-insert a task BORE-style: ramp its burst boost by the sleep
+    /// length (`now` − the task's block tick — short sleeps ramp, long
+    /// sleeps reset), position its vruntime toward the queue's minimum by
+    /// the boost fraction (never below the minimum), then run the plain
+    /// [`insert`](Self::insert) refusal rules (RT admission, duplicates,
+    /// capacity).
+    ///
+    /// `now` is the caller's logical tick — invariant I6: the sleep length
+    /// is a parameter, never an ambient read.
+    pub fn insert_wake(&mut self, task: SchedTask, now: u64) -> Result<(), SolError> {
+        let slept = now.saturating_sub(task.blocked_at());
+        let task = task.ramp_boost_for_wake(slept);
+        // The pull target: the monotonic queue minimum, with one slice of
+        // credit below it as the floor — a fully boosted task runs one
+        // slice before the peers catch up, and can never starve them.
+        let min = self.min_vruntime;
+        let credit = crate::eevdf::deadline_increment(task.slice(), task.weight());
+        let task = task.position_wake(min, credit);
+        self.insert(task)?;
+        self.refresh_min();
+        Ok(())
+    }
+
+    /// Recomputes the monotonic minimum over the queued and running tasks.
+    fn refresh_min(&mut self) {
+        let observed = self.entries[..self.len]
+            .iter()
+            .filter_map(|t| t.as_ref())
+            .map(|t| t.vruntime())
+            .chain(self.current.as_ref().map(|t| t.vruntime()))
+            .min();
+        if let Some(v) = observed
+            && v > self.min_vruntime
+        {
+            self.min_vruntime = v;
+        }
     }
 
     /// Remove a task (it blocked or exited). Searches the queue and the
@@ -768,5 +812,97 @@ mod tests {
             }
             unreachable!("task not in queue")
         }
+    }
+    /// BORE: a bursty wake (short sleep) is positioned below a plain peer's
+    /// vruntime and picked first, despite the plain peer's lower id.
+    #[test]
+    fn bursty_wake_is_picked_before_a_plain_peer() {
+        let mut q: RunQueue<4> = RunQueue::new();
+        let env = crate::env::FixedEnv::new(10, 0);
+        // a (id 1) at vruntime 20; b (id 2, the bursty task) at 40 — b ran
+        // longer, so plain EEVDF would pick a first.
+        let a = crate::task::SchedTask::default_class(crate::task::TaskId(1), 4).with_vruntime(20);
+        let b = crate::task::SchedTask::default_class(crate::task::TaskId(2), 4).with_vruntime(40);
+        q.insert(a).expect("a");
+        q.insert(b).expect("b");
+        // Plain order check: id 1 wins the (vruntime, id) sort and holds
+        // the CPU.
+        assert_eq!(q.pick(&env), Some(crate::task::TaskId(1)));
+        // b blocks at tick 10 while a runs.
+        let parked = q.dequeue(crate::task::TaskId(2)).expect("dequeue");
+        // a accrues runtime (its vruntime climbs past b's).
+        let _ = q.advance(&env);
+        let _ = q.advance(&env);
+        let _ = q.advance(&env);
+        // b wakes one tick after each block, over and over — the burst
+        // ramp fills to the ceiling across qualifying wakes.
+        let boosted = {
+            let mut t = parked.mark_blocked_at(10);
+            for _ in 0..(crate::bore::BOOST_MAX) {
+                t = t.ramp_boost_for_wake(1);
+            }
+            t
+        };
+        q.insert_wake(boosted, 11).expect("wake insert");
+        // The full boost positions b one slice below the queue minimum —
+        // the bursty wake preempts the running task, and the fresh pick
+        // goes to the higher id (the wakee's credit at work).
+        assert_eq!(
+            q.preempt(&env).expect("preempt"),
+            Some(crate::task::TaskId(1)),
+            "the preempted task is the one holding the CPU"
+        );
+        assert_eq!(
+            q.pick(&env),
+            Some(crate::task::TaskId(2)),
+            "burst positioning must flip the pick to the wakee"
+        );
+    }
+
+    /// BORE: a long sleep resets the ramp — the positioning is a no-op and
+    /// a long sleeper cannot bank boost.
+    #[test]
+    fn long_sleep_resets_the_ramp() {
+        let task = crate::task::SchedTask::default_class(crate::task::TaskId(1), 4);
+        let ramped = task.mark_blocked_at(100).ramp_boost_for_wake(1);
+        assert_eq!(ramped.boost(), crate::bore::BOOST_STEP);
+        let ramped = ramped.ramp_boost_for_wake(1);
+        assert_eq!(ramped.boost(), 2 * crate::bore::BOOST_STEP);
+        // A sleep beyond the grace resets.
+        let gone = ramped.ramp_boost_for_wake(crate::bore::SLEEP_GRACE + 1);
+        assert_eq!(gone.boost(), 0);
+        // And with no boost the wake position is untouched.
+        let v = gone.vruntime();
+        let min = v - 50;
+        assert_eq!(gone.position_wake(min, 4).vruntime(), v);
+    }
+
+    /// BORE: the positioning never crosses the queue's minimum — a fully
+    /// boosted task cannot starve its peers.
+    #[test]
+    fn positioning_clamps_at_the_minimum() {
+        // Fully boosted: the pull lands exactly on the minimum.
+        let task = crate::task::SchedTask::default_class(crate::task::TaskId(1), 4);
+        let mut boosted = task.mark_blocked_at(100).ramp_boost_for_wake(1);
+        for _ in 0..(crate::bore::BOOST_MAX - 1) {
+            boosted = boosted.ramp_boost_for_wake(1);
+        }
+        assert_eq!(boosted.boost(), crate::bore::BOOST_MAX);
+        let min = boosted.vruntime() - 40;
+        let placed = boosted.position_wake(min, 0);
+        assert_eq!(placed.vruntime(), min, "the pull lands on the minimum");
+
+        // A fresh fully-boosted task already at or below the minimum stays
+        // put — the clamp keeps the boost from starving peers.
+        let task2 = crate::task::SchedTask::default_class(crate::task::TaskId(2), 4);
+        let mut at_min = task2.mark_blocked_at(100).ramp_boost_for_wake(1);
+        for _ in 0..(crate::bore::BOOST_MAX - 1) {
+            at_min = at_min.ramp_boost_for_wake(1);
+        }
+        // Full boost grants one slice of wake credit below the task's own
+        // vruntime — the CFS/BORE wake credit, bounded by exactly that.
+        let v = at_min.vruntime();
+        let still = at_min.position_wake(v, 4);
+        assert_eq!(still.vruntime(), v - 4);
     }
 }

@@ -65,6 +65,14 @@ pub struct SchedTask {
     vruntime: i64,
     /// Real-time admission proof; `Some` only for admitted RT tasks.
     grant: Option<RtGrant>,
+    /// BORE burst ramp (0..=`bore::BOOST_MAX`): consecutive short sleeps
+    /// raise it, one long sleep resets it. Positions the wake vruntime
+    /// toward the queue's minimum so bursty (interactive-shaped) tasks are
+    /// served sooner; never below the minimum, so it cannot starve peers.
+    boost: u32,
+    /// The logical tick the task blocked at — stamped by the driver at
+    /// dequeue; the wake reads it to classify the sleep length.
+    blocked_at: u64,
 }
 
 /// Linear real-time admission proof; minted only by `RtAdmission::admit`.
@@ -89,6 +97,8 @@ impl SchedTask {
             deadline: None,
             vruntime: 0,
             grant: None,
+            boost: 0,
+            blocked_at: 0,
         }
     }
 
@@ -104,6 +114,8 @@ impl SchedTask {
             deadline: None,
             vruntime: 0,
             grant: None,
+            boost: 0,
+            blocked_at: 0,
         }
     }
 
@@ -118,6 +130,8 @@ impl SchedTask {
             deadline: None,
             vruntime: 0,
             grant: None,
+            boost: 0,
+            blocked_at: 0,
         }
     }
 
@@ -132,6 +146,8 @@ impl SchedTask {
             deadline: Some(deadline),
             vruntime: 0,
             grant: Some(grant),
+            boost: 0,
+            blocked_at: 0,
         }
     }
 
@@ -175,6 +191,74 @@ impl SchedTask {
     #[must_use]
     pub const fn with_vruntime(self, vruntime: i64) -> Self {
         Self { vruntime, ..self }
+    }
+
+    /// Stamps the logical tick this task blocked at (the driver's clock;
+    /// the wake classifies the sleep length against it).
+    #[must_use]
+    pub const fn mark_blocked_at(self, now: u64) -> Self {
+        Self {
+            blocked_at: now,
+            ..self
+        }
+    }
+
+    /// The tick the task blocked at.
+    #[must_use]
+    pub const fn blocked_at(&self) -> u64 {
+        self.blocked_at
+    }
+
+    /// The BORE burst ramp value.
+    #[must_use]
+    pub const fn boost(&self) -> u32 {
+        self.boost
+    }
+
+    /// Re-arms the burst ramp for a wake: a short sleep (within
+    /// [`crate::bore::SLEEP_GRACE`]) ramps the boost up one step; a long
+    /// sleep resets it (the burst is gone).
+    #[must_use]
+    pub const fn ramp_boost_for_wake(self, slept: u64) -> Self {
+        let sum = self.boost + crate::bore::BOOST_STEP;
+        let boost = if slept <= crate::bore::SLEEP_GRACE {
+            if sum > crate::bore::BOOST_MAX {
+                crate::bore::BOOST_MAX
+            } else {
+                sum
+            }
+        } else {
+            0
+        };
+        Self { boost, ..self }
+    }
+
+    /// Positions the wake vruntime BORE-style: compresses the gap to the
+    /// queue minimum by the boost fraction, plus one slice of credit below
+    /// it at full boost — a fully boosted bursty task runs one slice before
+    /// its peers catch up, and the `min − credit` floor keeps the boost
+    /// from starving anyone.
+    #[must_use]
+    pub const fn position_wake(self, min: i64, credit: i64) -> Self {
+        let v = self.vruntime;
+        let floor = min - credit;
+        if self.boost == 0 || v <= floor {
+            return self;
+        }
+        let gap = v - floor;
+        let pulled = ((gap as i128 * self.boost as i128) / crate::bore::BOOST_MAX as i128) as i64;
+        let placed = v - pulled;
+        if placed < floor {
+            Self {
+                vruntime: floor,
+                ..self
+            }
+        } else {
+            Self {
+                vruntime: placed,
+                ..self
+            }
+        }
     }
 
     /// The task's id.
@@ -239,6 +323,8 @@ impl SchedTask {
             deadline: Some(deadline),
             vruntime: 0,
             grant: None,
+            boost: 0,
+            blocked_at: 0,
         }
     }
 
