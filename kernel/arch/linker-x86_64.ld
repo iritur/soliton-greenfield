@@ -35,9 +35,12 @@ SECTIONS
 
     .text : {
         *(.text .text.*)
-        /* The guest-wave payload lives in its own section so the copy
-         * into the user code page is bound to exactly these bytes. */
+        /* The guest-wave payloads live in their own sections so the copy
+         * into the user code page is bound to exactly these bytes (the
+         * interpreter for the escapes, the measurement loop for the
+         * bench). */
         KEEP(*(.guest.payload))
+        KEEP(*(.guest.bench_payload))
     } :text
 
     . = ALIGN(0x1000);

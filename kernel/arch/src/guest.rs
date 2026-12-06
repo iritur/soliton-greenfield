@@ -203,6 +203,50 @@ pub fn verify_trace(results: &[u64], expects: &[Expect]) -> Result<(), (usize, &
     Ok(())
 }
 
+/// The distribution of one bench run's cycle samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CycleStats {
+    pub n: u32,
+    pub min: u64,
+    pub p50: u64,
+    pub p90: u64,
+    pub p99: u64,
+    pub max: u64,
+    /// Arithmetic mean — the only statistic `perf stat` yields for the
+    /// Linux side, so the comparison table runs mean against mean.
+    pub mean: u64,
+}
+
+/// Computes the cycle distribution over raw per-call samples.
+///
+/// Pure and host-tested: the kernel reads the payload's samples through
+/// the HHDM alias of the samples frame and this function does the rest.
+/// Percentile `p` is the sample at sorted index `ceil(p·n/100) − 1`
+/// (nearest-rank), clamped into range.
+#[must_use]
+pub fn sample_stats(samples: &[u64]) -> CycleStats {
+    let n = samples.len();
+    assert!(n > 0, "an empty sample set has no distribution");
+    let mut sorted = [0u64; SAMPLES_COUNT];
+    sorted[..n].copy_from_slice(samples);
+    sorted[..n].sort_unstable();
+    let at = |p: u64| -> u64 {
+        let idx = ((p * n as u64) + 99) / 100; // ceil(p·n/100)
+        let idx = idx.max(1).min(n as u64) as usize;
+        sorted[idx - 1]
+    };
+    let total: u64 = sorted[..n].iter().sum();
+    CycleStats {
+        n: n as u32,
+        min: sorted[0],
+        p50: at(50),
+        p90: at(90),
+        p99: at(99),
+        max: sorted[n - 1],
+        mean: total / n as u64,
+    }
+}
+
 /// Resolves produced-slot markers in a step, the way the payload's
 /// interpreter does in assembly (this function is the tested mirror of
 /// that loop — the assembly transcription is exercised by every boot, so
@@ -220,9 +264,19 @@ pub fn resolve_markers(step: &mut SyscallBlock, produced: &[u64; 4]) {
 // Scripts — the eleven negative boots.
 // ---------------------------------------------------------------------------
 
+/// What a script drives: an ADR-028 escape (steps + expectations,
+/// verdict-verified) or the measurement run (the bench payload loops a
+/// null syscall and records per-call TSC cycles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptKind {
+    Escape,
+    Bench,
+}
+
 /// A prepared guest run: script, expectations.
 pub struct GuestScript {
     pub name: &'static str,
+    pub kind: ScriptKind,
     pub steps: [SyscallBlock; MAX_STEPS],
     pub expects: [Expect; MAX_STEPS],
     pub count: usize,
@@ -244,25 +298,53 @@ impl GuestScript {
         padded_expects[..count].copy_from_slice(expects);
         Self {
             name,
+            kind: ScriptKind::Escape,
             steps: padded_steps,
             expects: padded_expects,
             count,
         }
     }
+
+    /// Builds the measurement run: `steps[0]` is the null syscall the
+    /// bench payload loops on (`count` carries the iteration count the
+    /// payload reads from the header); there is no verdict to verify.
+    fn new_bench(name: &'static str, null_syscall: SyscallBlock, iterations: usize) -> Self {
+        assert!(
+            iterations <= SAMPLES_COUNT,
+            "bench iterations exceed the samples page"
+        );
+        let mut padded_steps = [SyscallBlock::new(0); MAX_STEPS];
+        padded_steps[0] = null_syscall;
+        Self {
+            name,
+            kind: ScriptKind::Bench,
+            steps: padded_steps,
+            expects: [Expect::Ok; MAX_STEPS],
+            count: iterations,
+        }
+    }
 }
 
-/// The eleven negative boots, in run order. Handle values here are the
-/// ones the kernel-side setup guarantees: a fresh child table's first
-/// entry lands in slot 0 at generation 1, the initial process's bootstrap
-/// handles are slots 0..4 at generation 1, and `1<<63|k` names produced
-/// slot `k` of the previous step.
+/// Guest virtual address of the bench samples page (one frame of u64
+/// TSC-cycle deltas written by the bench payload, read kernel-side after
+/// exit). Distinct from every other guest page.
+pub const SAMPLES_VA: u64 = 0x0060_0000;
+/// Samples one bench run collects (= the samples page capacity).
+pub const SAMPLES_COUNT: usize = 512;
+
+/// The eleven negative boots, in run order — then the measurement run.
+/// Handle values here are the ones the kernel-side setup guarantees: a
+/// fresh child table's first entry lands in slot 0 at generation 1, the
+/// initial process's bootstrap handles are slots 0..4 at generation 1,
+/// and `1<<63|k` names produced slot `k` of the previous step.
 ///
 /// `unmap` runs last on purpose: its setup consumes the root-job handle
-/// (the revoke kills it), so nothing may spawn after it.
+/// (the revoke kills it), so nothing may spawn after it. The bench runs
+/// just before it — it spawns a child of its own.
 ///
 /// Uses the generated row ids — never literals.
 #[must_use]
-pub fn script_table() -> [GuestScript; 11] {
+pub fn script_table() -> [GuestScript; 12] {
     use sol_abi::syscall as sc;
     use sol_abi::{
         ARGUMENT_INVALID_FIELD, AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, ObjType,
@@ -284,6 +366,7 @@ pub fn script_table() -> [GuestScript; 11] {
 
     let mut scripts = core::array::from_fn(|_| GuestScript {
         name: "",
+        kind: ScriptKind::Escape,
         steps: core::array::from_fn(|_| SyscallBlock::new(0)),
         expects: [Expect::Ok; MAX_STEPS],
         count: 0,
@@ -436,10 +519,26 @@ pub fn script_table() -> [GuestScript; 11] {
         &[Expect::Ok; 9],
     );
 
-    // 11. unmap (the flagship, F A20): a derived chain, revoked at the
-    //     root, refuses at every depth — the guest proves the deaths
-    //     through the surface after the setup's revoke.
-    scripts[10] = GuestScript::new(
+    // 11. syscall bench (the measurement run, not an escape): the payload
+    //     loops the cheapest complete boundary crossing — a forged-handle
+    //     close refused with AUTHORITY_REVOKED — `SAMPLES_COUNT` times,
+    //     bracketing each with serialized rdtsc reads, and records the
+    //     per-call cycle deltas into the samples page. The kernel computes
+    //     the distribution and prints it; nothing is gated on the values.
+    //     It runs BEFORE unmap: the bench spawns a child, and unmap's
+    //     setup consumes the root-job handle — nothing may spawn after it.
+    scripts[10] = GuestScript::new_bench(
+        "syscall bench",
+        SyscallBlock::new(sc::handle_close::ID as u64).with_handle(0, raw_handle(0, 999)),
+        SAMPLES_COUNT,
+    );
+
+    // 12. unmap (the flagship, F A20) stays LAST: its setup consumes the
+    //     root-job handle (the revoke kills it), so nothing may spawn
+    //     after it. A derived chain, revoked at the root, refuses at
+    //     every depth — the guest proves the deaths through the surface
+    //     after the setup's revoke.
+    scripts[11] = GuestScript::new(
         "unmap",
         &[
             SyscallBlock::new(sc::handle_duplicate::ID as u64)
@@ -522,7 +621,7 @@ static GUEST_KERNEL: SyncCell<Option<sol_core::kernel::Kernel>> = SyncCell::new(
 /// current script's core-side handles, and whether any verdict failed.
 #[cfg(target_os = "none")]
 struct Driver {
-    scripts: [GuestScript; 11],
+    scripts: [GuestScript; 12],
     next: usize,
     failed: bool,
     /// The initial process's caller — the parent of every guest.
@@ -548,6 +647,8 @@ struct Driver {
     /// Physical frame of the current program page (the guest-written
     /// copy is diagnostic only — see the authoritative trace below).
     prog_frame: u64,
+    /// The bench run's samples page frame (zero for escape scripts).
+    samples_frame: u64,
     /// The AUTHORITATIVE per-step returns, recorded kernel-side at
     /// dispatch. The guest also writes a copy into its program page, but
     /// the page is guest-writable: trusting it would let a payload forge
@@ -768,6 +869,8 @@ unsafe fn driver_ref() -> DriverMut {
 unsafe extern "C" {
     static sol_guest_payload: u8;
     static sol_guest_payload_end: u8;
+    static sol_guest_bench_payload: u8;
+    static sol_guest_bench_payload_end: u8;
     // Linker script span symbols (see linker-x86_64.ld): the virtual
     // bounds of the loaded image, used with Limine's load base to keep
     // the frame pool off the kernel's own physical frames.
@@ -917,8 +1020,10 @@ fn setup_script(idx: usize) -> Result<&'static str, &'static str> {
     match name {
         // forge / beyond / type_confusion / control: nothing pre-arranged;
         // the child acts on nothing (type_confusion's channel is created
-        // by the guest itself — the confusion is the point).
-        "forge" | "beyond" | "type_confusion" | "control" => {}
+        // by the guest itself — the confusion is the point). The bench
+        // spawns only: its syscalls are forged-handle refusals, so the
+        // caller's table content is irrelevant.
+        "forge" | "beyond" | "type_confusion" | "control" | "syscall bench" => {}
 
         // unowned: a fixture process (also spawned through the surface)
         // holds an event; the child uses the fixture's raw value.
@@ -1097,9 +1202,24 @@ pub extern "sysv64" fn sol_syscall_router(frame: &mut TrapFrame) {
 fn answer_syscall_impl(frame: &mut TrapFrame) {
     let id = frame.rax as u32;
     let block_va = frame.rdi;
-    let base = 0x0050_0000 + (HEADER_QWORDS * 8) as u64;
-    let block_size = BLOCK_SIZE as u64;
-    let step_index = ((block_va - base) / block_size) as usize;
+    // The pointer names either a step boundary inside the program page or
+    // the built-in runaway exit block — decode the offset from the
+    // pointer itself (the exit block shares the page but not the
+    // 208-byte step grid).
+    let exit_block_va = 0x0050_0000 + EXIT_BLOCK_OFFSET as u64;
+    let is_exit_block = block_va == exit_block_va;
+    let block_offset = if is_exit_block {
+        EXIT_BLOCK_OFFSET
+    } else {
+        let base = 0x0050_0000 + (HEADER_QWORDS * 8) as u64;
+        HEADER_QWORDS * 8 + (((block_va - base) / (BLOCK_SIZE as u64)) as usize) * BLOCK_SIZE
+    };
+    // The runaway exit block is not a script step: nothing is recorded.
+    let step_index = if is_exit_block {
+        usize::MAX
+    } else {
+        ((block_va - (0x0050_0000 + (HEADER_QWORDS * 8) as u64)) / (BLOCK_SIZE as u64)) as usize
+    };
 
     let (caller, prog_frame) = {
         let driver = unsafe { driver_ref() };
@@ -1107,7 +1227,7 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
     };
     let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
     let page = hhdm + prog_frame;
-    let block_addr = page + (HEADER_QWORDS * 8) as u64 + (step_index * BLOCK_SIZE) as u64;
+    let block_addr = page + block_offset as u64;
 
     // The in-section: id, handles, words, rights, payload_len, payload.
     //
@@ -1209,10 +1329,10 @@ extern "sysv64" fn finish_script() -> ! {
         let driver = unsafe { driver_ref() };
         driver.next
     };
-    let (name, count, expects) = {
+    let (name, kind, count, expects) = {
         let driver = unsafe { driver_ref() };
         let script = &driver.scripts[idx];
-        (script.name, script.count, script.expects)
+        (script.name, script.kind, script.count, script.expects)
     };
     // Back to the kernel's own translation before anything the guest
     // owned is freed: tearing down the ACTIVE address space would be a
@@ -1241,31 +1361,59 @@ extern "sysv64" fn finish_script() -> ! {
             }
         }
     }
-    // The authoritative trace is the kernel-side record; the guest's
-    // copy in its program page is diagnostic only.
-    let results = unsafe { driver_ref() }.trace;
+    if kind == ScriptKind::Bench {
+        // The measurement run: read the payload's cycle samples through
+        // the HHDM alias of the samples frame, compute the distribution,
+        // print it. Nothing is gated on the values — the boot harness
+        // (bench_syscall.py) consumes them, and only on KVM runs.
+        let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
+        let samples_frame = unsafe { driver_ref() }.samples_frame;
+        let mut samples = [0u64; SAMPLES_COUNT];
+        for (i, sample) in samples.iter_mut().enumerate() {
+            // SAFETY: the samples array is within the bench frame.
+            *sample = unsafe {
+                core::ptr::read_unaligned((hhdm + samples_frame + (i * 8) as u64) as *const u64)
+            };
+        }
+        let stats = sample_stats(&samples);
+        com1_print_num("syscall bench (cycles): n=", u64::from(stats.n), "");
+        com1_print_num("  min=", stats.min, "");
+        com1_print_num("  p50=", stats.p50, "");
+        com1_print_num("  p90=", stats.p90, "");
+        com1_print_num("  p99=", stats.p99, "");
+        com1_print_num("  max=", stats.max, "");
+        com1_print_num("  mean=", stats.mean, "");
+        // No ns conversion here: qemu64/KVM exposes no TSC-frequency leaf
+        // (0x15 absent, 0x40000010 zero). bench_syscall.py derives the
+        // host TSC frequency from its own Linux run (cycles ÷ ns) and
+        // converts this table; cycles are the comparison currency.
+    } else {
+        // The authoritative trace is the kernel-side record; the guest's
+        // copy in its program page is diagnostic only.
+        let results = unsafe { driver_ref() }.trace;
 
-    let verdict = verify_trace(&results[..MAX_STEPS], &expects[..count]);
-    match verdict {
-        Ok(()) => print_verdict(idx, name),
-        Err((step, reason)) => {
-            com1_print_num("guest FAIL: script ", idx as u64, " step verdict");
-            com1_print_num("  step ", step as u64, "");
-            com1_print(reason);
-            for (i, &got) in results.iter().enumerate() {
-                if got != 0 {
-                    com1_print_num("  results[", i as u64, "] =");
-                    com1_print_hex("    ", got, "");
-                    let wire = got as i64 as i32;
-                    if wire < 0 {
-                        let packed = (-wire) as u32;
-                        com1_print_num("    domain ", u64::from(packed >> 16), "");
-                        com1_print_num("    code ", u64::from(packed & 0xffff), "");
+        let verdict = verify_trace(&results[..MAX_STEPS], &expects[..count]);
+        match verdict {
+            Ok(()) => print_verdict(idx, name),
+            Err((step, reason)) => {
+                com1_print_num("guest FAIL: script ", idx as u64, " step verdict");
+                com1_print_num("  step ", step as u64, "");
+                com1_print(reason);
+                for (i, &got) in results.iter().enumerate() {
+                    if got != 0 {
+                        com1_print_num("  results[", i as u64, "] =");
+                        com1_print_hex("    ", got, "");
+                        let wire = got as i64 as i32;
+                        if wire < 0 {
+                            let packed = (-wire) as u32;
+                            com1_print_num("    domain ", u64::from(packed >> 16), "");
+                            com1_print_num("    code ", u64::from(packed & 0xffff), "");
+                        }
                     }
                 }
+                let driver = unsafe { driver_ref() };
+                driver.failed = true;
             }
-            let driver = unsafe { driver_ref() };
-            driver.failed = true;
         }
     }
 
@@ -1452,6 +1600,56 @@ core::arch::global_asm!(
     exit_id = const sol_abi::syscall::process_exit::ID as u64,
 );
 
+/// The measurement payload: `SAMPLES_COUNT` iterations of the null
+/// syscall at step-0's block, each bracketed by serialized `rdtsc` reads
+/// (`lfence` orders the counter read against prior instructions), the
+/// cycle deltas written to the samples page. Then the built-in exit.
+///
+/// Entry contract: RDI = program-page address, RSI = samples-page
+/// address (set by the entry frame), RBX/RBP/R12-R15 callee-saved across
+/// every syscall. Pure register + immediate arithmetic: position
+/// independent, no absolute addresses.
+#[cfg(target_os = "none")]
+core::arch::global_asm!(
+    ".section .guest.bench_payload,\"ax\"",
+    ".globl sol_guest_bench_payload",
+    "sol_guest_bench_payload:",
+    "mov rbp, rdi",
+    "mov rbx, [rbp + 8]", // iteration count from the header
+    "lea r13, [rbp + {bsteps_off}]", // the null-syscall block
+    "mov r12, rsi", // samples base
+    "1:",
+    "lfence",
+    "rdtsc",
+    "mov r10, rdx",
+    "shl r10, 32",
+    "or r10, rax", // start = rdtsc
+    "mov rdi, r13",
+    "mov rax, [rdi]",
+    "syscall",
+    "lfence",
+    "rdtsc",
+    "mov r11, rdx",
+    "shl r11, 32",
+    "or r11, rax", // end = rdtsc
+    "sub r11, r10",
+    "mov [r12], r11",
+    "add r12, 8",
+    "dec rbx",
+    "jnz 1b",
+    // Done sampling: exit through the built-in block.
+    "lea rdi, [rbp + {bexit_off}]",
+    "mov rax, {bexit_id}",
+    "mov [rdi], rax",
+    "syscall",
+    ".globl sol_guest_bench_payload_end",
+    "sol_guest_bench_payload_end:",
+    ".text",
+    bsteps_off = const HEADER_QWORDS * 8,
+    bexit_off = const EXIT_BLOCK_OFFSET,
+    bexit_id = const sol_abi::syscall::process_exit::ID as u64,
+);
+
 // ---------------------------------------------------------------------------
 // Host tests of the pure shapes.
 // ---------------------------------------------------------------------------
@@ -1471,6 +1669,38 @@ mod tests {
         for i in 0..MAX_STEPS {
             assert_eq!((HEADER_QWORDS * 8 + i * BLOCK_SIZE) % 8, 0);
         }
+    }
+
+    #[test]
+    fn sample_stats_percentiles_follow_nearest_rank() {
+        // 0x100..=0x109 in shuffled order; sorted percentile picks.
+        let samples = [
+            0x105u64, 0x101, 0x108, 0x102, 0x100, 0x106, 0x103, 0x109, 0x104, 0x107,
+        ];
+        let stats = sample_stats(&samples);
+        assert_eq!(stats.n, 10);
+        assert_eq!(stats.min, 0x100);
+        assert_eq!(stats.max, 0x109);
+        // p50: ceil(5) = 5th sample sorted -> 0x104; p90: ceil(9) -> 0x108;
+        // p99: ceil(9.9) = 10 -> 0x109.
+        assert_eq!(stats.p50, 0x104);
+        assert_eq!(stats.p90, 0x108);
+        assert_eq!(stats.p99, 0x109);
+    }
+
+    #[test]
+    fn bench_script_loops_the_forged_close_into_the_samples_page() {
+        let table = script_table();
+        let bench = &table[10];
+        assert_eq!(bench.name, "syscall bench");
+        assert_eq!(bench.kind, ScriptKind::Bench);
+        assert_eq!(bench.count, SAMPLES_COUNT);
+        assert_eq!(SAMPLES_COUNT, 512);
+        assert_eq!(SAMPLES_VA, 0x0060_0000, "disjoint from code/prog/stack");
+        // The looped syscall: handle_close on a forged value — the
+        // cheapest complete boundary crossing.
+        assert_eq!(bench.steps[0].id, sol_abi::syscall::handle_close::ID as u64);
+        assert_eq!(bench.steps[0].handles[0], raw_handle(0, 999));
     }
 
     #[test]
@@ -1539,7 +1769,7 @@ mod tests {
     }
 
     #[test]
-    fn script_table_has_eleven_named_scripts_with_exit_endings() {
+    fn script_table_has_twelve_scripts_eleven_escapes_and_the_bench() {
         let table = script_table();
         let names: std::vec::Vec<&str> = table.iter().map(|s| s.name).collect();
         assert_eq!(
@@ -1555,10 +1785,23 @@ mod tests {
                 "quota",
                 "state",
                 "control",
+                "syscall bench",
                 "unmap",
             ]
         );
         for script in &table {
+            if script.kind == ScriptKind::Bench {
+                // The measurement run: `count` is the iteration count the
+                // payload reads from the header; step 0 is the null
+                // syscall it loops on; no verdict to verify.
+                assert_eq!(script.count, SAMPLES_COUNT);
+                assert_eq!(
+                    script.steps[0].id,
+                    sol_abi::syscall::handle_close::ID as u64,
+                    "the bench loops a forged-handle close"
+                );
+                continue;
+            }
             assert!(
                 script.count >= 2,
                 "{} needs at least one syscall + exit",
@@ -1599,6 +1842,9 @@ mod tests {
         // Every escape's refusal steps carry a wire expectation that
         // round-trips through the real packing.
         for script in &table {
+            if script.kind == ScriptKind::Bench {
+                continue;
+            }
             for (i, expect) in script.expects[..script.count].iter().enumerate() {
                 if let Expect::Wire(wire) = expect {
                     assert!(
@@ -1768,6 +2014,7 @@ extern "sysv64" fn guest_main() -> ! {
             fixture: None,
             kernel_cr3: AddressSpace::current_cr3(),
             prog_frame: 0,
+            samples_frame: 0,
             trace: [0; MAX_STEPS],
             space: None,
         });
@@ -1818,9 +2065,11 @@ unsafe fn run_next() -> ! {
     let pool = unsafe { pool_ref() };
     let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
     let cr3 = unsafe { driver_ref() }.kernel_cr3;
+    let bench = unsafe { driver_ref() }.scripts[idx].kind == ScriptKind::Bench;
 
     // Address space: code page (the payload, copied out of kernel text),
-    // program page (header, steps, zeroed results), stack page.
+    // program page (header, steps, zeroed results), stack page (+ the
+    // samples page for the bench).
     let mut space = match AddressSpace::new(hhdm, cr3, pool) {
         Ok(space) => space,
         Err(err) => {
@@ -1852,15 +2101,47 @@ unsafe fn run_next() -> ! {
     }
     let [code_frame, prog_frame, stack_frame] = frames;
 
-    // Copy the payload bytes into the code frame.
+    // The bench run's samples page: one extra RW/NX frame the payload
+    // fills with per-call cycle deltas.
+    let mut samples_frame = 0u64;
+    if bench {
+        match pool.alloc() {
+            Ok(frame) => samples_frame = frame,
+            Err(err) => {
+                com1_print_num("guest FAIL: samples frame for script ", idx as u64, ":");
+                com1_print(match err {
+                    sol_arch::frames::FramePoolError::Exhausted => "pool exhausted",
+                    sol_arch::frames::FramePoolError::FreeListFull => "free list full",
+                    sol_arch::frames::FramePoolError::Misaligned => "misaligned",
+                });
+                let driver = unsafe { driver_ref() };
+                driver.failed = true;
+                driver.next += 1;
+                unsafe { run_next() };
+            }
+        }
+    }
+
+    // Copy the payload bytes into the code frame: the interpreter for
+    // the escapes, the measurement loop for the bench script.
     //
     // SAFETY: the payload bytes live in kernel text (read-only under the
     // current CR3) and the code frame is a fresh pool frame accessed
     // through HHDM; both slices are exclusive.
+    let (payload_start, payload_end) = if bench {
+        (
+            core::ptr::addr_of!(sol_guest_bench_payload) as usize,
+            core::ptr::addr_of!(sol_guest_bench_payload_end) as usize,
+        )
+    } else {
+        (
+            core::ptr::addr_of!(sol_guest_payload) as usize,
+            core::ptr::addr_of!(sol_guest_payload_end) as usize,
+        )
+    };
     unsafe {
-        let start = core::ptr::addr_of!(sol_guest_payload) as usize;
-        let end = core::ptr::addr_of!(sol_guest_payload_end) as usize;
-        let bytes = core::slice::from_raw_parts(start as *const u8, end - start);
+        let bytes =
+            core::slice::from_raw_parts(payload_start as *const u8, payload_end - payload_start);
         let dst = space.frame_slice_mut(code_frame);
         assert!(bytes.len() <= dst.len(), "guest payload overflows its page");
         dst[..bytes.len()].copy_from_slice(bytes);
@@ -1884,13 +2165,27 @@ unsafe fn run_next() -> ! {
         }
     }
 
-    // Map: code RX, program + stack RW/NX.
-    let maps = [
+    // Map: code RX, program + stack RW/NX (+ the samples page for the
+    // bench run).
+    let mut maps = [
         (0x0040_0000u64, code_frame, MapPerms::UserExec),
         (0x0050_0000, prog_frame, MapPerms::UserRw),
         (0x007f_f000, stack_frame, MapPerms::UserRw),
     ];
-    for (vaddr, frame, perms) in maps {
+    if bench {
+        maps[2] = (0x007f_f000, stack_frame, MapPerms::UserRw);
+    }
+    let maps: &[(u64, u64, MapPerms)] = if bench {
+        &[
+            (0x0040_0000, code_frame, MapPerms::UserExec),
+            (0x0050_0000, prog_frame, MapPerms::UserRw),
+            (0x007f_f000, stack_frame, MapPerms::UserRw),
+            (0x0060_0000, samples_frame, MapPerms::UserRw),
+        ]
+    } else {
+        &maps[..3]
+    };
+    for &(vaddr, frame, perms) in maps {
         if let Err(err) = space.map_user(pool, vaddr, frame, perms) {
             com1_print_num("guest FAIL: map for script ", idx as u64, ":");
             com1_print(space_err_text(err));
@@ -1906,6 +2201,7 @@ unsafe fn run_next() -> ! {
         driver.trace = [0; MAX_STEPS];
         driver.space = Some(space);
         driver.prog_frame = prog_frame;
+        driver.samples_frame = samples_frame;
     }
 
     // Kernel stack: this script's pool slot; the stub switches to its top
@@ -1931,7 +2227,7 @@ unsafe fn run_next() -> ! {
         let frame = TrapFrame {
             rax: 0,
             rdi: 0x0050_0000,
-            rsi: 0,
+            rsi: if bench { 0x0060_0000 } else { 0 },
             rdx: 0,
             r10: 0,
             r8: 0,
