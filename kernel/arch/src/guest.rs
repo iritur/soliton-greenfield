@@ -968,6 +968,8 @@ type KernelMut = &'static mut sol_core::kernel::Kernel; // ALLOW-STATIC-MUT: &mu
 type PoolMut = &'static mut FramePool; // ALLOW-STATIC-MUT: &mut into a SyncCell static; boot-CPU exclusivity is the invariant
 #[cfg(target_os = "none")]
 type DriverMut = &'static mut Driver; // ALLOW-STATIC-MUT: &mut into a SyncCell static; boot-CPU exclusivity is the invariant
+#[cfg(target_os = "none")]
+type TasksMut = &'static mut [Option<GuestTask>]; // ALLOW-STATIC-MUT: &mut into a SyncCell static; boot-CPU exclusivity is the invariant
 
 /// Kernel and pool accessors for the router and driver.
 ///
@@ -1146,12 +1148,18 @@ fn setup_script(idx: usize) -> Result<&'static str, &'static str> {
     use sol_abi::{ObjType, Rights};
 
     let kernel = unsafe { kernel_ref() };
-    let (name, script) = {
+    let (name, kind, script) = {
         let driver = unsafe { driver_ref() };
         let script = &driver.scripts[idx];
-        (script.name, script.count)
+        (script.name, script.kind, script.count)
     };
     let _ = script;
+
+    // The sched run builds its own tasks (one child + space per task
+    // spec) — the generic single-child spawn below does not apply.
+    if kind == ScriptKind::Sched {
+        return sched_setup(kernel, idx);
+    }
 
     let (child_caller, child_proc, child_vmar, child_thread) = spawn_guest(kernel)?;
     {
@@ -1390,6 +1398,9 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
     // driver owns; the read is a plain kernel-memory load.
     let block = unsafe { core::ptr::read_unaligned(block_addr as *const SyscallBlock) };
     if (block.id as u32) != id {
+        com1_print_num("guest FAIL: RAX ", u64::from(id), "");
+        com1_print_hex("  block id ", block.id, "");
+        com1_print_hex("  block va ", block_va, "");
         com1_print("guest FAIL: RAX and the block disagree on the syscall id");
         fail_and_advance();
     }
@@ -1444,6 +1455,94 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
         if step_index < MAX_STEPS {
             driver.trace[step_index] = encoded;
         }
+    }
+
+    // ---- sched-script dispatch points ----
+    // The sched script's tasks are switched by the scheduler on the
+    // trampoline; the three outcomes are park (blocking arm refused to
+    // complete), exit (process_exit), and wake (a wake list named parked
+    // threads). The escape/bench path below is unchanged.
+    let sched_mode = unsafe { driver_ref() }.current != usize::MAX;
+    if sched_mode {
+        let task = unsafe { driver_ref() }.current;
+        // Wake lists: port_queue (words[3] = count, [0..3] = ids) and
+        // futex_wake (same shape) name the threads to mark Ready.
+        if id == sol_abi::syscall::port_queue::ID || id == sol_abi::syscall::futex_wake::ID {
+            let count = args.word(3) as usize;
+            for slot in 0..count.min(3) {
+                let woken_id = args.word(slot);
+                for opt in driver_tasks_mut() {
+                    if let Some(t) = opt {
+                        if t.caller.thread.packed() == woken_id && t.state == TaskState::Parked {
+                            t.state = TaskState::Ready;
+                        }
+                    }
+                }
+            }
+            // Return normally: the waker sysretqs back and keeps running.
+            return;
+        }
+        // Delivered evidence: a completed port_wait records the key it
+        // popped — the FIFO order IS the verdict data.
+        if id == sol_abi::syscall::port_wait::ID && args.word(2) == 0 {
+            let key = args.word(0);
+            for opt in driver_tasks_mut() {
+                if let Some(t) = opt {
+                    if t.caller.thread.packed() == caller.thread.packed() {
+                        if t.delivered_len < t.delivered.len() {
+                            t.delivered[t.delivered_len] = key;
+                            t.delivered_len += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Park: a blocking arm that did not complete. The saved frame
+        // REWINDS onto the syscall instruction — the kernel's parked
+        // thread re-calls port_wait on resume (its documented semantic),
+        // which is what delivers the packet once one is queued.
+        let parked = (id == sol_abi::syscall::port_wait::ID
+            || id == sol_abi::syscall::futex_wait::ID)
+            && args.word(2) == 1;
+        if parked {
+            {
+                let driver = unsafe { driver_ref() };
+                let mut saved = *frame;
+                saved.user_rip -= 2; // the 2-byte `syscall` instruction
+                // The rewind re-executes `syscall`, whose number register is
+                // RAX — but dispatch already replaced RAX with the answer
+                // (0 for a bare park). Restore the id so the re-call names
+                // the same syscall; the block still carries its handles.
+                saved.rax = u64::from(id);
+                if let Some(Some(t)) = driver.tasks.get_mut(task) {
+                    t.saved = saved;
+                    t.trace = driver.trace;
+                    t.state = TaskState::Parked;
+                }
+            }
+            // SAFETY: trampoline top armed at launch; the park chain
+            // abandons this stack exactly like the exit path.
+            unsafe {
+                run_on_trampoline(sched_pick_trampoline);
+            }
+        }
+        // Exit: this task's life is over.
+        if id == sol_abi::syscall::process_exit::ID {
+            {
+                let driver = unsafe { driver_ref() };
+                if let Some(Some(t)) = driver.tasks.get_mut(task) {
+                    t.saved = *frame;
+                    t.trace = driver.trace;
+                    t.state = TaskState::Exited;
+                }
+            }
+            // SAFETY: trampoline top armed at launch.
+            unsafe {
+                run_on_trampoline(sched_finish_task_trampoline);
+            }
+        }
+        // Otherwise: return normally — the stub sysretqs back.
+        return;
     }
 
     if id == sol_abi::syscall::process_exit::ID {
@@ -1666,6 +1765,373 @@ fn fail_and_advance() -> ! {
     driver.failed = true;
     com1_print("M1 boots FAIL");
     crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+}
+
+// ---------------------------------------------------------------------------
+// The sched run: multi-task build + the round-robin scheduler.
+// ---------------------------------------------------------------------------
+
+/// Mutates the sched tasks (boot CPU only).
+#[cfg(target_os = "none")]
+fn driver_tasks_mut() -> TasksMut {
+    let driver = unsafe { driver_ref() };
+    driver.tasks.as_mut_slice()
+}
+
+/// Builds the sched run: two children (one per task spec), a port created
+/// by the parent and seeded to each child, and a private address space per
+/// task (interpreter code page, program page from the spec, stack). The
+/// entry frames are built here; `sched_pick` brings each to life.
+#[cfg(target_os = "none")]
+fn sched_setup(
+    kernel: &mut sol_core::kernel::Kernel,
+    idx: usize,
+) -> Result<&'static str, &'static str> {
+    use sol_abi::ObjType;
+    use sol_abi::syscall as sc;
+
+    let specs = sched_tasks();
+    let hhdm = unsafe { *HHDM_OFFSET.as_ptr() };
+    let cr3 = AddressSpace::current_cr3();
+
+    // One port, created by the parent (id 18 = port_create).
+    let mut args = sol_core::dispatch::SysArgs::new();
+    kernel
+        .dispatch(
+            unsafe { driver_ref() }.parent,
+            sc::port_create::ID,
+            &mut args,
+        )
+        .map_err(|_| "the parent's port refused")?;
+    let port = args
+        .produced()
+        .first()
+        .copied()
+        .flatten()
+        .ok_or("no port handle")?;
+
+    for (i, spec) in specs.iter().enumerate() {
+        // The child: one process + one thread per task.
+        let (caller, proc_h, vmar_h, thread_h) =
+            spawn_guest(kernel).map_err(|_| "the sched spawn refused")?;
+
+        // Seed a full-right PORT copy into the child (fresh table: its
+        // own slot 0, generation 1) — transfer_out splice-removes what it
+        // carries, so the copy never walks back.
+        let mut args = sol_core::dispatch::SysArgs::new()
+            .with_handle(0, port)
+            .with_rights_request(ObjType::PORT.vocabulary().bits());
+        kernel
+            .dispatch(
+                unsafe { driver_ref() }.parent,
+                sc::handle_duplicate::ID,
+                &mut args,
+            )
+            .map_err(|_| "the port copy refused")?;
+        let copy = args
+            .produced()
+            .first()
+            .copied()
+            .flatten()
+            .ok_or("no port copy")?;
+        let flying = kernel
+            .transfer_out(unsafe { driver_ref() }.parent.process, copy)
+            .map_err(|_| "the port copy would not transfer")?;
+        kernel
+            .transfer_in(caller.process, flying)
+            .map_err(|_| "the child could not receive")?;
+
+        // Address space: interpreter code page, program page from the
+        // spec, stack page.
+        // SAFETY: pool statics initialized in launch.
+        let pool = unsafe { pool_ref() };
+        let mut space = AddressSpace::new(hhdm, cr3, pool).map_err(|e| space_err_text(e))?;
+        let mut frames = [0u64; 3];
+        for frame in frames.iter_mut() {
+            // SAFETY: pool initialized in launch.
+            *frame = unsafe { pool_ref() }
+                .alloc()
+                .map_err(|_| "a task frame refused")?;
+        }
+        let [code_frame, prog_frame, stack_frame] = frames;
+
+        // SAFETY: payload bytes in kernel text; the code frame is a fresh
+        // pool frame through HHDM; both slices exclusive.
+        unsafe {
+            let start = core::ptr::addr_of!(sol_guest_payload) as usize;
+            let end = core::ptr::addr_of!(sol_guest_bench_payload_end) as usize + 1;
+            // NOTE: interpreter payload only — see the copy below.
+            let _ = end;
+            let end = core::ptr::addr_of!(sol_guest_payload_end) as usize;
+            let bytes = core::slice::from_raw_parts(start as *const u8, end - start);
+            let dst = space.frame_slice_mut(code_frame);
+            assert!(bytes.len() <= dst.len(), "payload overflows its page");
+            dst[..bytes.len()].copy_from_slice(bytes);
+        }
+
+        // Program page: header + the spec's steps.
+        //
+        // SAFETY: the program frame is a fresh pool frame through HHDM.
+        unsafe {
+            let page = space.frame_slice_mut(prog_frame);
+            page.fill(0);
+            page[0..8].copy_from_slice(&PROGRAM_MAGIC.to_ne_bytes());
+            page[8..16].copy_from_slice(&(spec.count as u64).to_ne_bytes());
+            for (j, block) in spec.steps.iter().take(spec.count).enumerate() {
+                let base = HEADER_QWORDS * 8 + j * BLOCK_SIZE;
+                let bytes = core::slice::from_raw_parts(
+                    core::ptr::addr_of!(*block) as *const u8,
+                    BLOCK_SIZE,
+                );
+                page[base..base + BLOCK_SIZE].copy_from_slice(bytes);
+            }
+        }
+
+        // Map: code RX, program + stack RW/NX.
+        let maps = [
+            (0x0040_0000u64, code_frame, MapPerms::UserExec),
+            (0x0050_0000, prog_frame, MapPerms::UserRw),
+            (0x007f_f000, stack_frame, MapPerms::UserRw),
+        ];
+        for (vaddr, frame, perms) in maps {
+            space
+                // SAFETY: pool initialized in launch.
+                .map_user(unsafe { pool_ref() }, vaddr, frame, perms)
+                .map_err(|e| space_err_text(e))?;
+        }
+
+        // Kernel stack: rotating pool slots (scripts 0..10 used stacks
+        // 0..10; this script's two tasks take the next free pair).
+        let kstack_top = (core::ptr::addr_of!(KERNEL_STACKS) as usize
+            + ((idx * 2 + i) % MAX_TASKS) * KERNEL_STACK_SIZE
+            + KERNEL_STACK_SIZE) as u64;
+
+        let saved = TrapFrame {
+            rax: 0,
+            rdi: 0x0050_0000,
+            rsi: 0,
+            rdx: 0,
+            r10: 0,
+            r8: 0,
+            r9: 0,
+            rbx: 0,
+            rbp: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            user_rip: 0x0040_0000,
+            user_cs: u64::from(USER_CS),
+            user_rflags: USER_RFLAGS,
+            user_rsp: 0x0080_0000 - 8,
+            user_ss: u64::from(USER_SS),
+        };
+
+        let driver = unsafe { driver_ref() };
+        driver.tasks[i] = Some(GuestTask {
+            name: spec.name,
+            caller,
+            space: Some(space),
+            prog_frame,
+            kstack_top,
+            saved,
+            trace: [0; MAX_STEPS],
+            delivered: [0; 8],
+            delivered_len: 0,
+            state: TaskState::Ready,
+            parent_handles: [Some(proc_h), Some(vmar_h), Some(thread_h)],
+        });
+    }
+    Ok(unsafe { driver_ref() }.scripts[idx].name)
+}
+
+/// The scheduler: restore the kernel translation, pick the oldest Ready
+/// task, switch the machine to it (per-CPU stack, TSS RSP0, CR3, driver
+/// state), and `enter_user` its saved frame. Never returns.
+///
+/// # Safety
+///
+/// Tasks built and driver armed; called on the trampoline stack (every
+/// hop here comes through `run_on_trampoline`); single CPU, IF clear.
+#[cfg(target_os = "none")]
+extern "sysv64" fn sched_pick_trampoline() -> ! {
+    // SAFETY: the kernel root was captured before any guest activated.
+    unsafe {
+        AddressSpace::activate_cr3(driver_ref().kernel_cr3);
+    }
+
+    let mut picked: Option<usize> = None;
+    {
+        let driver = unsafe { driver_ref() };
+        for (i, opt) in driver.tasks.iter().enumerate() {
+            if let Some(t) = opt {
+                if t.state == TaskState::Ready {
+                    picked = Some(i);
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(i) = picked {
+        let (caller, prog_frame, saved) = {
+            let driver = unsafe { driver_ref() };
+            let t = driver.tasks[i].as_ref().expect("picked exists");
+            (t.caller, t.prog_frame, t.saved)
+        };
+        let (space_ref, kstack_top) = {
+            let driver = unsafe { driver_ref() };
+            let t = driver.tasks[i].as_ref().expect("picked exists");
+            (t.space.as_ref().expect("task space"), t.kstack_top)
+        };
+        // SAFETY: exclusive boot write between tasks.
+        unsafe {
+            (*PER_CPU.as_mut_ptr()).kernel_stack_top = kstack_top;
+            set_tss_rsp0(kstack_top);
+        }
+        {
+            let driver = unsafe { driver_ref() };
+            driver.child = Some(caller);
+            driver.prog_frame = prog_frame;
+            driver.current = i;
+            driver.trace = driver.tasks[i].as_ref().expect("picked").trace;
+            driver.samples_frame = 0;
+        }
+        // SAFETY: the task's tables were built at setup; no references
+        // into another space's user pages are held across this switch.
+        unsafe {
+            space_ref.activate();
+            enter_user(&saved);
+        }
+    }
+
+    // Nobody Ready: all exited → the sched verdict; some parked with
+    // nothing to run → their wakes can only come from a running task, so
+    // this is a deadlock the boot must refuse.
+    let mut any_parked = false;
+    let mut all_exited = true;
+    {
+        let driver = unsafe { driver_ref() };
+        for opt in driver.tasks.iter() {
+            match opt {
+                Some(t) if t.state != TaskState::Exited => all_exited = false,
+                _ => {}
+            }
+            if let Some(t) = opt {
+                if t.state == TaskState::Parked {
+                    any_parked = true;
+                }
+            }
+        }
+    }
+    if all_exited {
+        sched_finish_script();
+    }
+    let _ = any_parked;
+    com1_print("guest FAIL: scheduler deadlock (parked tasks, nothing running)");
+    crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+}
+
+/// Finishes the task that just exited (current): kernel translation back,
+/// its space torn down, its parent-side handles closed. Then the verdict
+/// once every task has exited, else the next pick. Never returns.
+#[cfg(target_os = "none")]
+extern "sysv64" fn sched_finish_task_trampoline() -> ! {
+    let task = unsafe { driver_ref() }.current;
+    // SAFETY: back to the kernel's own translation before freeing the
+    // exiting task's space (never tear down the active root).
+    unsafe {
+        AddressSpace::activate_cr3(driver_ref().kernel_cr3);
+    }
+    {
+        let space = unsafe { driver_ref() }.tasks[task]
+            .as_mut()
+            .and_then(|t| t.space.take());
+        if let Some(space) = space {
+            let pool = unsafe { pool_ref() };
+            if space.teardown(pool).is_err() {
+                com1_print("guest FAIL: sched task teardown leaked");
+                let driver = unsafe { driver_ref() };
+                driver.failed = true;
+            }
+        }
+    }
+    // Close the parent-side handles of this task (proc, vmar, thread).
+    let parent = unsafe { driver_ref() }.parent;
+    let kernel = unsafe { kernel_ref() };
+    let handles = unsafe { driver_ref() }.tasks[task]
+        .as_mut()
+        .map(|t| t.parent_handles);
+    if let Some(handles) = handles {
+        for handle in handles.into_iter().flatten() {
+            let mut args = sol_core::dispatch::SysArgs::new().with_handle(0, handle);
+            if kernel
+                .dispatch(parent, sol_abi::syscall::handle_close::ID, &mut args)
+                .is_err()
+            {
+                com1_print("guest FAIL: a sched task handle would not close");
+                let driver = unsafe { driver_ref() };
+                driver.failed = true;
+            }
+        }
+    }
+    // SAFETY: the chain continues on the trampoline.
+    unsafe {
+        sched_pick_trampoline();
+    }
+}
+
+/// The sched verdict: every task's trace clean, and the waiter's
+/// delivered-key sequence matching the waker's queue order — the FIFO
+/// evidence recorded at dispatch. Then the next script. Never returns.
+#[cfg(target_os = "none")]
+extern "sysv64" fn sched_finish_script() -> ! {
+    let mut ok = true;
+    {
+        let driver = unsafe { driver_ref() };
+        for (i, opt) in driver.tasks.iter().enumerate() {
+            let Some(t) = opt else {
+                continue;
+            };
+            let spec = &sched_tasks()[i];
+            if let Err((step, _reason)) =
+                verify_trace(&t.trace[..MAX_STEPS], &spec.expects[..spec.count])
+            {
+                com1_print_num("guest FAIL: sched task ", i as u64, " step");
+                com1_print_num("  step ", step as u64, "");
+                ok = false;
+            }
+            assert!(t.state == TaskState::Exited, "a task never exited");
+        }
+    }
+    // The waiter (task 0) must have delivered the waker's keys in order:
+    // the end-to-end FIFO evidence through park, wake, and re-call.
+    {
+        let driver = unsafe { driver_ref() };
+        let waiter = driver.tasks[0].as_ref().expect("the waiter task");
+        if waiter.delivered_len != 2 || waiter.delivered[0] != 100 || waiter.delivered[1] != 101 {
+            com1_print("guest FAIL: the delivered keys are not the waker's FIFO");
+            com1_print_num("  delivered ", waiter.delivered_len as u64, "");
+            ok = false;
+        }
+    }
+
+    if ok {
+        com1_print("sched port wake: ok (delivered [100, 101] FIFO)");
+    } else {
+        com1_print("sched port wake: FAIL");
+        let driver = unsafe { driver_ref() };
+        driver.failed = true;
+    }
+
+    let driver = unsafe { driver_ref() };
+    // Leave sched mode: the scripts after this one dispatch through the
+    // plain escape path, and a stale `current` would route their exit
+    // through the sched teardown (closing already-closed handles).
+    driver.current = usize::MAX;
+    driver.next += 1;
+    // SAFETY: the wave continues into the next script.
+    unsafe { run_next() }
 }
 
 // ---------------------------------------------------------------------------
@@ -2224,6 +2690,15 @@ unsafe fn run_next() -> ! {
             driver.failed = true;
             driver.next += 1;
             unsafe { run_next() };
+        }
+    }
+
+    // The sched script built its tasks and spaces: the scheduler takes
+    // over from here (it never returns through this frame).
+    if unsafe { driver_ref() }.scripts[idx].kind == ScriptKind::Sched {
+        // SAFETY: tasks built, kernel CR3 active, trampoline armed.
+        unsafe {
+            sched_pick_trampoline();
         }
     }
 
