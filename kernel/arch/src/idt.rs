@@ -254,6 +254,15 @@ extern "sysv64" fn isr_dispatcher(frame: *mut IsrFrame) {
     let frame = unsafe { &mut *frame };
     let vector = frame.vector as u8;
     if vector >= 0x20 {
+        // The two counted vectors attribute to THIS CPU: the dispatcher
+        // reads the bank slot from the GS-relative per-CPU area (ring 0 runs
+        // with IF clear — no swapgs in flight — so GS.base is the kernel
+        // bank) and bumps that slot's atomic counter.
+        if vector == crate::apic::LAPIC_TIMER_VECTOR {
+            crate::smp::count_tick();
+        } else if vector == crate::apic::LAPIC_IPI_VECTOR {
+            crate::smp::count_ipi();
+        }
         ack_timer_stub();
         return;
     }
@@ -335,6 +344,9 @@ entry_no_err!(exc_res_31, 31);
 // Stub LAPIC timer entry point (0x20): acknowledges via the LAPIC and
 // resumes — macro-produced items cannot carry doc comments.
 entry_no_err!(lapic_timer_stub, LAPIC_TIMER_VECTOR);
+
+// IPI entry point (0x50): counts in this CPU's bank, acknowledges, resumes.
+entry_no_err!(lapic_ipi_stub, crate::apic::LAPIC_IPI_VECTOR);
 
 // Stub for any other external vector (stray IRQs, spurious): acknowledges
 // via the LAPIC and resumes, so unconfigured hardware cannot triple-fault.
@@ -457,25 +469,50 @@ pub unsafe fn load_idt() {
         0,
     );
     idt.set(
+        crate::apic::LAPIC_IPI_VECTOR,
+        lapic_ipi_stub as RawIsrEntry as usize as u64,
+        0,
+    );
+    idt.set(
         LAPIC_SPURIOUS_VECTOR,
         external_stub as RawIsrEntry as usize as u64,
         0,
     );
     let mut external: u8 = LAPIC_TIMER_VECTOR + 1;
     while external < LAPIC_SPURIOUS_VECTOR {
-        idt.set(external, external_stub as RawIsrEntry as usize as u64, 0);
+        // The IPI gate (set above) survives this sweep: skipping it here is
+        // what keeps the counted IPI path from being reverted to the
+        // uncounting stub.
+        if external != crate::apic::LAPIC_IPI_VECTOR {
+            idt.set(external, external_stub as RawIsrEntry as usize as u64, 0);
+        }
         external += 1;
     }
     // SAFETY: single-threaded boot owns the table until `lidt` consumes it.
     unsafe {
         core::ptr::write(INTERRUPT_DESCRIPTOR_TABLE.as_mut_ptr(), idt);
     }
+    // SAFETY: the table static is fully built above.
+    unsafe {
+        load_idt_register();
+    }
+}
+
+/// Points this CPU's IDTR at the already-built
+/// [`INTERRUPT_DESCRIPTOR_TABLE`] — the AP bring-up path (the table itself
+/// is shared; only the per-CPU IDTR register needs arming).
+///
+/// # Safety
+///
+/// Ring 0 only: `lidt` is privileged, and the table static stays mapped for
+/// the kernel's lifetime.
+pub unsafe fn load_idt_register() {
     let idt_ptr = IdtPointer {
-        limit: idt.limit(),
+        limit: Idt::empty().limit(),
         base: &raw const INTERRUPT_DESCRIPTOR_TABLE as u64,
     };
-    // SAFETY: `idt_ptr` is an aligned local pointing at a fully built table;
-    // `lidt` is the single privileged operation here.
+    // SAFETY: `idt_ptr` is an aligned local pointing at the shared built
+    // table; `lidt` is the single privileged operation here.
     unsafe {
         core::arch::asm!("lidt [{idt}]", idt = in(reg) &idt_ptr, options(nostack));
     }

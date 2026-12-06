@@ -268,6 +268,80 @@ pub static GLOBAL_DESCRIPTOR_TABLE: SyncCell<KernelGdt> =
 /// also covers all 104 content bytes of the packed TSS.
 const TSS_LIMIT: u16 = (core::mem::size_of::<AlignedTaskStateSegment>() - 1) as u16;
 
+/// Per-AP table banks. Every AP gets its own GDT (naming its own TSS), its
+/// own TSS with its own IST1 stack, and its own double-fault stack — the
+/// CPU loads GDTR/TR per CPU, and a shared TSS would make every AP's
+/// interrupt land on one CPU's stack. Slot 0 belongs to the BSP (which uses
+/// its own statics above); slots 1.. start APs. Indexed by the smp module's
+/// bank slot, never by arrival order.
+///
+/// The bank count is the SMP slice's gate (8 = the eight-core exit
+/// criterion), not percpu::MAX_CPUS: 64 double-fault stacks would add a
+/// MiB of .bss and break the minimal size budget.
+pub const MAX_AP_BANKS: usize = 8;
+
+macro_rules! ap_bank {
+    ($name:ident, $ty:ty, $val:expr, $doc:literal) => {
+        #[doc = $doc]
+        pub static $name: [$crate::limine::SyncCell<$ty>; MAX_AP_BANKS] =
+            [const { $crate::limine::SyncCell::new($val) }; MAX_AP_BANKS];
+    };
+}
+
+ap_bank!(
+    AP_TASK_STATE_SEGMENT,
+    AlignedTaskStateSegment,
+    AlignedTaskStateSegment(TaskStateSegment64::zeroed()),
+    "Per-AP TSS placements."
+);
+ap_bank!(
+    AP_GLOBAL_DESCRIPTOR_TABLE,
+    KernelGdt,
+    KernelGdt::new(0, TSS_LIMIT),
+    "Per-AP GDTs (rebuilt around each AP's TSS at arm time)."
+);
+ap_bank!(
+    AP_DOUBLE_FAULT_STACK,
+    DoubleFaultStack,
+    DoubleFaultStack {
+        bytes: [0; DOUBLE_FAULT_IST_SIZE],
+    },
+    "Per-AP double-fault (IST1) stacks."
+);
+
+/// Arms slot `slot`'s TSS and GDT: the TSS's IST1 names slot's own
+/// double-fault stack, and the GDT names slot's own TSS.
+///
+/// # Safety
+///
+/// Called from that AP's bring-up on its own behalf (no other CPU reads the
+/// bank until the slot's readiness flag publishes it), IF clear, ring 0.
+pub unsafe fn arm_ap_tables(slot: usize) {
+    let stack_top = (core::ptr::addr_of!(AP_DOUBLE_FAULT_STACK) as usize
+        + slot * core::mem::size_of::<DoubleFaultStack>()
+        + DOUBLE_FAULT_IST_SIZE) as u64;
+    let tss = TaskStateSegment64 {
+        ist: [stack_top, 0, 0, 0, 0, 0, 0],
+        ..TaskStateSegment64::zeroed()
+    };
+    // SAFETY: this AP's own bank, exclusive until readiness publishes.
+    unsafe {
+        core::ptr::write(
+            AP_TASK_STATE_SEGMENT[slot].as_mut_ptr(),
+            AlignedTaskStateSegment(tss),
+        );
+    }
+    let tss_base =
+        (&raw const AP_TASK_STATE_SEGMENT[slot] as *const AlignedTaskStateSegment) as u64;
+    // SAFETY: same exclusive bank access.
+    unsafe {
+        core::ptr::write(
+            AP_GLOBAL_DESCRIPTOR_TABLE[slot].as_mut_ptr(),
+            KernelGdt::new(tss_base, TSS_LIMIT),
+        );
+    }
+}
+
 /// Fills the BSP TSS and GDT statics through their raw slots.
 ///
 /// # Safety
@@ -307,9 +381,22 @@ pub unsafe fn arm_bsp_tables() {
 ///
 /// Ring 0 only; see [`load_kernel_gdt`].
 pub unsafe fn lgdt_kernel() {
+    // SAFETY: the BSP table static is armed by `arm_bsp_tables`.
+    unsafe {
+        lgdt_base(&raw const GLOBAL_DESCRIPTOR_TABLE as u64);
+    }
+}
+
+/// Points this CPU's GDTR at an already-armed GDT base (the AP path: the
+/// bank was built by [`arm_ap_tables`] on the AP's own behalf).
+///
+/// # Safety
+///
+/// Ring 0 only; the base must name a fully armed [`KernelGdt`].
+pub unsafe fn lgdt_base(base: u64) {
     let gdt_ptr = DescriptorTablePointer {
         limit: KernelGdt::new(0, TSS_LIMIT).byte_len(),
-        base: &raw const GLOBAL_DESCRIPTOR_TABLE as u64,
+        base,
     };
     // SAFETY: `lgdt` reads the 10-byte pointer through `rdi`; `gdt_ptr` is an
     // aligned local that outlives the asm block. `lgdt` itself is the single

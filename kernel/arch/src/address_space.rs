@@ -305,11 +305,13 @@ fn hhdm_ptr(hhdm: u64, phys: u64) -> *mut u64 {
     (hhdm + phys) as *mut u64
 }
 
-/// Upper bound on page-table frames one live hierarchy can hold. The
-/// kernel half (Limine's mappings) plus the guest half of one space is
-/// dozens of frames; the cap keeps the walker bounded without being
-/// clever.
-pub const MAX_TABLE_FRAMES: usize = 512;
+/// Upper bound on page-table frames one live hierarchy can hold — and the
+/// frame-exclusion list's cap. The kernel half (Limine's mappings) plus
+/// the guest half of one space is dozens of frames, but the image-range
+/// leaf collector expands the kernel image's own mapped pages (up to a
+/// thousand once huge-leaf coverage is expanded to 4 KiB frames), so the
+/// cap keeps the walker bounded at image scale without being clever.
+pub const MAX_TABLE_FRAMES: usize = 1024;
 
 /// The page-table frames of one live hierarchy, walker-collected.
 #[derive(Debug, Clone, Copy)]
@@ -416,7 +418,8 @@ pub unsafe fn collect_table_frames(hhdm: u64, cr3: u64, out: &mut TableFrameList
 /// Walks the live hierarchy rooted at `cr3` and records the DATA frame
 /// every present leaf maps for the virtual range `va_start..va_end`
 /// (4 KiB granularity), descending only through entries that intersect
-/// the range.
+/// the range. A 2 MiB leaf inside the range expands to its 4 KiB frames;
+/// a 1 GiB leaf saturates the list.
 ///
 /// The kernel image's physical frames are NOT a linear function of its
 /// link addresses: Limine maps each ELF segment at its own physical
@@ -509,10 +512,22 @@ pub unsafe fn collect_range_leaf_frames(
                 continue;
             }
             if entry.is_huge() {
-                // A 2 MiB or 1 GiB leaf inside the range: refusing beats
-                // guessing (see the doc comment above).
-                out.truncated = true;
-                return;
+                // A huge leaf (2 MiB or 1 GiB) inside the range: expand to
+                // its 4 KiB frames — but only the ones covering the
+                // intersecting sub-range, which is bounded by the caller's
+                // range (the kernel image's own page count), not by the
+                // leaf's size. The kernel image legitimately maps with
+                // huge leaves once it crosses an alignment boundary
+                // (Limine's choice), and every covered page is
+                // kernel-owned memory the pool must never hand out.
+                let base = entry.bits() & 0x000f_ffff_ffff_f000 & !(stride - 1);
+                let mut page = entry_va0.max(va_start) & !0xfff;
+                let range_end = va_end.min(entry_va1);
+                while page < range_end {
+                    out.push(base + (page - entry_va0));
+                    page += 0x1000;
+                }
+                continue;
             }
             // SAFETY: bounded recursion over a live table frame.
             unsafe {

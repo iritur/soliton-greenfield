@@ -319,7 +319,9 @@ def _run_t3_profile_boots(
     profiles: tuple[tuple[str, int, bool], ...] = (
         ("minimal", 1, False),
         ("desktop", 2, True),
-        ("debug", 2, True),
+        # The debug profile IS the eight-core gate (M1.2's exit criterion):
+        # the full guest wave runs while seven APs hold their own timers.
+        ("debug", 8, True),
     )
     with tempfile.TemporaryDirectory(prefix="soliton-t3-") as td:
         td_p = Path(td)
@@ -367,6 +369,8 @@ def _run_t3_profile_boots(
                 "gop: ",
                 "--expect",
                 "M0 ok",
+                "--expect",
+                f"arch: smp ok ({cpus} cpus",
                 "--expect",
                 "M1 abi ok",
                 "--expect",
