@@ -241,23 +241,15 @@ mod kernel_entry {
         let lapic_id = apic::bring_up(hhdm)?;
         let _ = writeln!(serial, "arch: lapic ok (hhdm {hhdm:#x})");
 
-        // 4b. SMP: start every parked AP (Limine's MP feature), wait for
-        // each to report, and run the timer + directed-IPI evidence. The
-        // APs print nothing — this line is the whole wave's evidence, in
-        // bank-slot order, deterministic for the boot gates.
+        // 4b. SMP: start every parked AP (Limine's MP feature) and wait for
+        // each to publish readiness. The APs HOLD with interrupts disabled
+        // until the guest wave's launch releases them (SMP_GO) — the timer
+        // ticks and directed-IPI evidence land after the pool init, then
+        // launch prints the whole wave's evidence in bank-slot order.
         //
         // SAFETY: boot context (single BSP, IF clear), LAPIC mapped above,
         // IDT armed; runs exactly once.
         let report = unsafe { smp::bsp_bring_up(hhdm)? };
-        let _ = writeln!(
-            serial,
-            "arch: smp ok ({} cpus, {} aps up, bsp lapic {}, min ticks {}, min ipis {})",
-            report.cpu_count,
-            report.aps_started,
-            report.bsp_lapic_id,
-            report.min_ticks,
-            report.min_ipis
-        );
 
         // 5. Per-CPU: register the BSP area and verify the GS-base round trip.
         let mut gs = percpu::NativeGsBase;

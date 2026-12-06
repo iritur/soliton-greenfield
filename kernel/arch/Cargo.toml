@@ -13,6 +13,9 @@ sol-abi = { path = "../abi" }
 # The kernel core: the boot smoke also runs its dispatcher-ledger
 # self-check (M1.3) — nothing of sol-core is instantiated at boot.
 sol-core = { path = "../core" }
+# The EEVDF run queue: the sched run's picks are the real scheduler's
+# ordering authority (M1.4 wiring), driven by the driver's logical clock.
+sol-sched = { path = "../sched" }
 
 [[bin]]
 name = "soliton-kernel"

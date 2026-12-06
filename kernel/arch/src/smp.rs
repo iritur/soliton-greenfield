@@ -111,6 +111,19 @@ static SLOT_LAPIC_ID: [AtomicU32; gdt::MAX_AP_BANKS] =
 #[cfg(target_os = "none")]
 static SMP_HHDM: AtomicU64 = AtomicU64::new(0);
 
+/// The bring-up report, stored by [`bsp_bring_up`] and consumed by
+/// [`release_and_collect`] at launch.
+#[cfg(target_os = "none")]
+static STORED_REPORT: SyncCell<Option<SmpReport>> = SyncCell::new(None);
+
+/// The go signal: 0 = hold (the AP spins with IF clear, taking no
+/// interrupts), 1 = go (enable interrupts and park). The BSP publishes it
+/// once boot-time initialization is done — an AP taking timer ticks while
+/// the BSP is mid-initialization races the init writes, and the race was
+/// observed as a not-present fault inside the BSP's pool-init copy.
+#[cfg(target_os = "none")]
+static SMP_GO: AtomicU64 = AtomicU64::new(0);
+
 /// Bounded-wait budget in spin iterations. Generous on any plausible host:
 /// an AP that misses it is a real failure, not a slow boot. The bound is a
 /// spin count, not a time claim (seconds under KVM, longer under TCG).
@@ -278,12 +291,11 @@ pub unsafe fn bsp_bring_up(hhdm: u64) -> Result<SmpReport, &'static str> {
         }
     }
 
-    // Directed-IPI round trip + timer evidence, per AP in slot order.
-    let mut min_ipis: u64 = 0;
-    let mut min_ticks: u64 = 0;
-    let mut first = true;
+    // Per AP: send the directed IPI now. The AP holds with IF clear until
+    // the go signal, so the IPI parks in its IRR and is served the moment
+    // the AP goes live — the evidence lands post-launch, see
+    // [`collect_evidence`].
     for s in 1..slot {
-        let pre = IPI_COUNT[s].load(Ordering::Acquire);
         // SAFETY: BSP context; the LAPIC window is mapped and the ICR is
         // this CPU's own register file.
         unsafe {
@@ -291,22 +303,61 @@ pub unsafe fn bsp_bring_up(hhdm: u64) -> Result<SmpReport, &'static str> {
                 lapic.send_ipi(SLOT_LAPIC_ID[s].load(Ordering::Relaxed), LAPIC_IPI_VECTOR)
             })?;
         }
-        // Per AP: send the directed IPI, then wait — the AP's own timer
-        // ticks first (it needs nothing from the BSP), then the served-IPI
-        // count moves. Both waits are bounded.
-        let mut tspins: u64 = 0;
-        while TICKS[s].load(Ordering::Acquire) == 0 {
-            tspins += 1;
-            if tspins > SPIN_BUDGET {
-                return Err("an AP's LAPIC timer never ticked");
-            }
-            core::hint::spin_loop();
-        }
+    }
+
+    let mut ap_lapic_ids = [0u32; gdt::MAX_AP_BANKS];
+    for (s, id) in ap_lapic_ids.iter_mut().enumerate() {
+        *id = SLOT_LAPIC_ID[s].load(Ordering::Relaxed);
+    }
+    let report = SmpReport {
+        cpu_count: cpu_count as u32,
+        bsp_lapic_id,
+        aps_started: started,
+        ap_lapic_ids,
+        min_ticks: 0,
+        min_ipis: 0,
+    };
+    // SAFETY: exclusive boot write; launch consumes it once.
+    unsafe {
+        *STORED_REPORT.as_mut_ptr() = Some(report);
+    }
+    Ok(report)
+}
+
+/// Releases the APs (they enable interrupts and serve their pending IPI and
+/// timer), waits — bounded — for every AP's timer tick and directed-IPI
+/// evidence, and returns the full gate report.
+///
+/// # Safety
+///
+/// BSP boot context; [`bsp_bring_up`] completed and the caller has finished
+/// every boot-time write the APs' interrupt handlers could race with.
+#[cfg(target_os = "none")]
+pub unsafe fn release_and_collect() -> Result<SmpReport, &'static str> {
+    let mut report = {
+        // SAFETY: exclusive boot read of the stored bring-up report.
+        let stored = unsafe { ptr::read_volatile(STORED_REPORT.as_ptr()) };
+        stored.ok_or("the SMP bring-up report was never stored")?
+    };
+    SMP_GO.store(1, Ordering::Release);
+    let mut min_ipis: u64 = 0;
+    let mut min_ticks: u64 = 0;
+    let mut first = true;
+    for s in 1..=(report.aps_started as usize) {
+        let pre = IPI_COUNT[s].load(Ordering::Acquire);
         let mut spins: u64 = 0;
         while IPI_COUNT[s].load(Ordering::Acquire) == pre {
             spins += 1;
             if spins > SPIN_BUDGET {
                 return Err("an AP never served its directed IPI");
+            }
+            core::hint::spin_loop();
+        }
+        let mut tspins: u64 = 0;
+        while TICKS[s].load(Ordering::Acquire) == 0 {
+            tspins += 1;
+            if tspins > SPIN_BUDGET {
+                return Err("an AP's LAPIC timer never ticked");
             }
             core::hint::spin_loop();
         }
@@ -320,18 +371,10 @@ pub unsafe fn bsp_bring_up(hhdm: u64) -> Result<SmpReport, &'static str> {
         }
         first = false;
     }
-
-    let mut ap_lapic_ids = [0u32; gdt::MAX_AP_BANKS];
-    for (s, id) in ap_lapic_ids.iter_mut().enumerate() {
-        *id = SLOT_LAPIC_ID[s].load(Ordering::Relaxed);
-    }
     Ok(SmpReport {
-        cpu_count: cpu_count as u32,
-        bsp_lapic_id,
-        aps_started: started,
-        ap_lapic_ids,
         min_ticks,
         min_ipis,
+        ..report
     })
 }
 
@@ -478,17 +521,27 @@ extern "sysv64" fn ap_main(slot: usize, top: u64, info: &'static MpInfo) -> ! {
         // The kernel's IDT is shared; only this CPU's IDTR needs arming.
         idt::load_idt_register();
 
-        // Enable this AP's timer interrupts and publish readiness. From the
-        // store on, this AP's dispatcher attributes its ticks and IPIs via
-        // the slot in its GS bank.
-        core::arch::asm!("sti", options(nomem, nostack));
+        // Publish readiness with IF still CLEAR: the BSP's bounded waits
+        // see the AP alive while it holds. Interrupts enable only at the
+        // go signal — a tick landing during the BSP's boot-time writes
+        // races them, and the race was observed as a not-present fault in
+        // the BSP's pool-init copy.
         READY[slot].store(
             SLOT_LAPIC_ID[slot].load(Ordering::Relaxed) + 1,
             Ordering::Release,
         );
 
-        // Park: the timer and any IPI are serviced by the IDT on this
-        // stack; the kernel has no AP work for this slice yet.
+        // Hold: interrupts stay disabled until the BSP releases the APs.
+        loop {
+            if SMP_GO.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        core::arch::asm!("sti", options(nomem, nostack));
+
+        // Park: the timer and the directed IPI are serviced by the IDT on
+        // this stack; the kernel has no AP work for this slice yet.
         loop {
             core::arch::asm!("hlt", options(nomem, nostack));
         }
