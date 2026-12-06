@@ -52,8 +52,9 @@ pub enum FramePoolError {
     Misaligned,
 }
 
-/// Capacity of the never-hand-out list (the live hierarchy's table
-/// frames — a few dozen; the cap matches the collector's).
+/// Capacity of the never-hand-out list (the live hierarchy's table frames
+/// plus the kernel image's expanded leaf frames — hundreds; the cap matches
+/// the collectors').
 pub const MAX_EXCLUDED: usize = crate::address_space::MAX_TABLE_FRAMES;
 
 /// The boot frame pool: region cursors, a bounded free stack, and an

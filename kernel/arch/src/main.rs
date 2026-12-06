@@ -45,6 +45,7 @@ mod kernel_entry {
     #[cfg(feature = "qemu-exit")]
     use sol_arch::serial::PortIo as _;
     use sol_arch::serial::{COM1_PORT, UART_PORT_LEN, Uart16550, X86PortRange};
+    use sol_arch::smp;
     use sol_arch::syscall_entry;
     use sol_arch::syscall_entry::PER_CPU;
     use sol_arch::tsc;
@@ -239,6 +240,24 @@ mod kernel_entry {
         };
         let lapic_id = apic::bring_up(hhdm)?;
         let _ = writeln!(serial, "arch: lapic ok (hhdm {hhdm:#x})");
+
+        // 4b. SMP: start every parked AP (Limine's MP feature), wait for
+        // each to report, and run the timer + directed-IPI evidence. The
+        // APs print nothing — this line is the whole wave's evidence, in
+        // bank-slot order, deterministic for the boot gates.
+        //
+        // SAFETY: boot context (single BSP, IF clear), LAPIC mapped above,
+        // IDT armed; runs exactly once.
+        let report = unsafe { smp::bsp_bring_up(hhdm)? };
+        let _ = writeln!(
+            serial,
+            "arch: smp ok ({} cpus, {} aps up, bsp lapic {}, min ticks {}, min ipis {})",
+            report.cpu_count,
+            report.aps_started,
+            report.bsp_lapic_id,
+            report.min_ticks,
+            report.min_ipis
+        );
 
         // 5. Per-CPU: register the BSP area and verify the GS-base round trip.
         let mut gs = percpu::NativeGsBase;

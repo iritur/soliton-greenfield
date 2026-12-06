@@ -2626,7 +2626,10 @@ pub unsafe fn launch() -> ! {
         );
     }
     if image_leaves.truncated {
-        com1_print("guest FAIL: a huge leaf covers the kernel image range");
+        // Saturated: the expansion pushes the image's own 4 KiB frames, so
+        // hitting the cap means the image outgrew MAX_TABLE_FRAMES — fail
+        // loudly rather than let the pool under-exclude.
+        com1_print("guest FAIL: kernel image frames exceeded the exclusion cap");
         crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
     }
     for &frame in &image_leaves.frames[..image_leaves.len] {

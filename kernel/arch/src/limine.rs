@@ -71,6 +71,20 @@ pub const LIMINE_EXECUTABLE_FILE_REQUEST_ID: [u64; 4] = [
     0x31eb_5d1c_5ff2_3b69,
 ];
 
+/// Limine MP (multiprocessor) request ID. Its mere presence makes Limine
+/// bootstrap the secondary processors; each parked AP then jumps to
+/// `MpInfo::goto_address` once the kernel publishes it.
+pub const LIMINE_MP_REQUEST_ID: [u64; 4] = [
+    LIMINE_COMMON_MAGIC[0],
+    LIMINE_COMMON_MAGIC[1],
+    0x95a6_7b81_9a1b_857e,
+    0xa0b6_1b72_3b6a_73e0,
+];
+
+/// Limine MP response flag: the bootloader enabled x2APIC mode. The kernel
+/// speaks xAPIC MMIO only, so a set bit is a boot refusal, not a fallback.
+pub const LIMINE_MP_RESPONSE_X86_64_X2APIC: u32 = 1 << 0;
+
 /// Limine `memory_model` tag indicating direct linear RGB pixels.
 pub const LIMINE_FRAMEBUFFER_RGB: u8 = 1;
 
@@ -616,6 +630,92 @@ impl SyncCell<ExecutableFileRequest> {
 #[unsafe(link_section = ".limine_requests_end")]
 pub static LIMINE_REQUESTS_END_MARKER: SyncCell<[u64; 2]> =
     SyncCell::new(LIMINE_REQUESTS_END_MAGIC);
+
+/// One MP-table CPU entry (`struct limine_mp_info`), x86-64 layout.
+///
+/// Limine owns the slot for the BSP CPU; AP slots are parked until the
+/// kernel publishes `goto_address`. The kernel writes only
+/// `extra_argument` (kernel-chosen slot index) and `goto_address`.
+#[repr(C)]
+pub struct MpInfo {
+    /// ACPI Processor UID from the MADT.
+    pub processor_id: u32,
+    /// Local APIC ID from the MADT — the IPI destination address.
+    pub lapic_id: u32,
+    /// Bootloader-reserved (holds the parked AP's bootloader stack).
+    pub reserved: u64,
+    /// The entry the parked AP jumps to once published atomically.
+    pub goto_address: *const (),
+    /// Kernel-use slot: the smp module's per-CPU bank index.
+    pub extra_argument: u64,
+}
+
+/// Limine MP response (`struct limine_mp_response`), x86-64 layout.
+#[repr(C)]
+pub struct MpResponse {
+    pub revision: u64,
+    /// [`LIMINE_MP_RESPONSE_X86_64_X2APIC`] when the bootloader enabled x2APIC.
+    pub flags: u32,
+    /// The bootstrap processor's Local APIC ID.
+    pub bsp_lapic_id: u32,
+    /// CPU count including the bootstrap processor.
+    pub cpu_count: u64,
+    /// Pointer to `cpu_count` pointers to [`MpInfo`].
+    pub cpus: *const *const MpInfo,
+}
+
+/// Limine MP request (`struct limine_mp_request`). Present in the request
+/// section = Limine bootstraps the secondary processors before handoff.
+#[repr(C)]
+pub struct MpRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const MpResponse,
+    /// Bit 0 requests x2APIC; the kernel leaves it clear (xAPIC MMIO only).
+    pub flags: u64,
+}
+
+impl MpRequest {
+    /// Constructs a revision-0 xAPIC request with a null response slot.
+    pub const fn new() -> Self {
+        Self {
+            id: LIMINE_MP_REQUEST_ID,
+            revision: 0,
+            response: ptr::null(),
+            flags: 0,
+        }
+    }
+}
+
+impl Default for MpRequest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "none")]
+#[used]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".limine_requests")]
+pub static LIMINE_MP_REQUEST: SyncCell<MpRequest> = SyncCell::new(MpRequest::new());
+
+impl SyncCell<MpRequest> {
+    /// Volatile-loads the MP response pointer, `None` when the bootloader
+    /// did not answer (the protocol promises a response even for one CPU
+    /// when the request is present — a null slot is a protocol violation).
+    pub fn response(&self) -> Option<*const MpResponse> {
+        let req_ptr = self.as_ptr();
+        // SAFETY: field projection within the request allocation.
+        let resp_field = unsafe { &raw const (*req_ptr).response };
+        // SAFETY: aligned pointer-sized volatile read.
+        let resp_ptr = unsafe { ptr::read_volatile(resp_field) };
+        if resp_ptr.is_null() {
+            None
+        } else {
+            Some(resp_ptr)
+        }
+    }
+}
 
 /// Verifies the start and end markers via volatile loads, also anchoring them
 /// into the linked kernel image so archive stripping cannot discard them.

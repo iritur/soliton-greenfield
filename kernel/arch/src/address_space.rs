@@ -305,11 +305,13 @@ fn hhdm_ptr(hhdm: u64, phys: u64) -> *mut u64 {
     (hhdm + phys) as *mut u64
 }
 
-/// Upper bound on page-table frames one live hierarchy can hold. The
-/// kernel half (Limine's mappings) plus the guest half of one space is
-/// dozens of frames; the cap keeps the walker bounded without being
-/// clever.
-pub const MAX_TABLE_FRAMES: usize = 512;
+/// Upper bound on page-table frames one live hierarchy can hold — and the
+/// frame-exclusion list's cap. The kernel half (Limine's mappings) plus
+/// the guest half of one space is dozens of frames, but the image-range
+/// leaf collector expands the kernel image's own mapped pages (up to a
+/// thousand once huge-leaf coverage is expanded to 4 KiB frames), so the
+/// cap keeps the walker bounded at image scale without being clever.
+pub const MAX_TABLE_FRAMES: usize = 1024;
 
 /// The page-table frames of one live hierarchy, walker-collected.
 #[derive(Debug, Clone, Copy)]
@@ -416,7 +418,10 @@ pub unsafe fn collect_table_frames(hhdm: u64, cr3: u64, out: &mut TableFrameList
 /// Walks the live hierarchy rooted at `cr3` and records the DATA frame
 /// every present leaf maps for the virtual range `va_start..va_end`
 /// (4 KiB granularity), descending only through entries that intersect
-/// the range.
+/// the range. A huge leaf (2 MiB or 1 GiB) inside the range expands to
+/// its 4 KiB frames over the INTERSECTING SUB-RANGE only — the push count
+/// is bounded by the caller's range (the kernel image's own page count),
+/// never by the leaf's size; saturating the list still fails loudly.
 ///
 /// The kernel image's physical frames are NOT a linear function of its
 /// link addresses: Limine maps each ELF segment at its own physical
@@ -428,10 +433,9 @@ pub unsafe fn collect_table_frames(hhdm: u64, cr3: u64, out: &mut TableFrameList
 /// *translation's own leaves* across the image range is the only
 /// layout-independent way to keep the pool's hands off kernel memory.
 ///
-/// A huge leaf inside the range saturates the list (`truncated`): this
-/// walker excludes at 4 KiB granularity and refuses to guess what a 2 MiB
-/// or 1 GiB leaf covers, so the caller fails the boot loudly instead of
-/// under-excluding.
+/// A huge leaf inside the range expands over the intersecting sub-range
+/// (its 4 KiB frames — kernel-owned memory, all excluded); saturating the
+/// list still fails the boot loudly instead of under-excluding.
 ///
 /// # Safety
 ///
@@ -509,10 +513,27 @@ pub unsafe fn collect_range_leaf_frames(
                 continue;
             }
             if entry.is_huge() {
-                // A 2 MiB or 1 GiB leaf inside the range: refusing beats
-                // guessing (see the doc comment above).
-                out.truncated = true;
-                return;
+                // A huge leaf (2 MiB or 1 GiB) inside the range: expand to
+                // its 4 KiB frames — but only the ones covering the
+                // intersecting sub-range, which is bounded by the caller's
+                // range (the kernel image's own page count), not by the
+                // leaf's size. The kernel image legitimately maps with
+                // huge leaves once it crosses an alignment boundary
+                // (Limine's choice), and every covered page is
+                // kernel-owned memory the pool must never hand out.
+                let base = entry.bits() & 0x000f_ffff_ffff_f000 & !(stride - 1);
+                let mut page = entry_va0.max(va_start) & !0xfff;
+                // The topmost entries' range end wraps past 2^64 (a wrapped
+                // end means the leaf reaches the top of the space): treat a
+                // wrapped end as `va_end`, never as zero — a zero here would
+                // silently skip the expansion and under-exclude.
+                let leaf_end = if entry_va1 == 0 { u64::MAX } else { entry_va1 };
+                let range_end = va_end.min(leaf_end);
+                while page < range_end {
+                    out.push(base + (page - entry_va0));
+                    page += 0x1000;
+                }
+                continue;
             }
             // SAFETY: bounded recursion over a live table frame.
             unsafe {
@@ -825,6 +846,46 @@ mod tests {
         assert!(!list.truncated);
         assert_eq!(list.len, 0);
         space.teardown(&mut h.pool).expect("teardown");
+    }
+
+    #[test]
+    fn range_leaf_collector_expands_a_huge_leaf_over_the_intersection() {
+        // Limine maps the kernel with huge leaves once the image crosses an
+        // alignment boundary; the collector must exclude every 4 KiB page
+        // the leaf covers INSIDE the range (and only those) — the pool's
+        // never-hand-out list depends on it. The walk only extracts frame
+        // bits, so the "physical" leaf base is a fake 2 MiB-aligned value.
+        // Hierarchy: root[511] -> pdpt[511] -> pd[0] = one 2 MiB leaf whose
+        // window starts at 0xffff_ffff_c000_0000 (both top entries' range
+        // ends wrap past 2^64).
+        let mut h = Harness::new(16);
+        let root = h.pool.alloc().expect("root");
+        let pdpt = h.pool.alloc().expect("pdpt");
+        let pd = h.pool.alloc().expect("pd");
+        let leaf_base: u64 = 0x0040_0000; // fake 2 MiB-aligned phys
+        wr(
+            (h.hhdm + root + 511 * 8) as *mut u64,
+            Pte::table(pdpt, Pte::WRITABLE).expect("aligned").bits(),
+        );
+        wr(
+            (h.hhdm + pdpt + 511 * 8) as *mut u64,
+            Pte::table(pd, Pte::WRITABLE).expect("aligned").bits(),
+        );
+        wr(
+            (h.hhdm + pd) as *mut u64,
+            leaf_base | Pte::PRESENT | Pte::WRITABLE | Pte::HUGE,
+        );
+        let leaf_va: u64 = 0xffff_ffff_c000_0000;
+
+        let mut list = TableFrameList::new();
+        // SAFETY: the harness owns every frame on this path.
+        unsafe {
+            collect_range_leaf_frames(h.hhdm, root, leaf_va + 0x1000, leaf_va + 0x3000, &mut list);
+        }
+        assert!(!list.truncated);
+        assert_eq!(list.len, 2, "two intersecting pages of the huge leaf");
+        assert_eq!(list.frames[0], leaf_base + 0x1000);
+        assert_eq!(list.frames[1], leaf_base + 0x2000);
     }
 
     #[test]

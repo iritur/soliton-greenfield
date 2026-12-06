@@ -319,7 +319,9 @@ def _run_t3_profile_boots(
     profiles: tuple[tuple[str, int, bool], ...] = (
         ("minimal", 1, False),
         ("desktop", 2, True),
-        ("debug", 2, True),
+        # The debug profile IS the eight-core gate (M1.2's exit criterion):
+        # the full guest wave runs while seven APs hold their own timers.
+        ("debug", 8, True),
     )
     with tempfile.TemporaryDirectory(prefix="soliton-t3-") as td:
         td_p = Path(td)
@@ -367,6 +369,8 @@ def _run_t3_profile_boots(
                 "gop: ",
                 "--expect",
                 "M0 ok",
+                "--expect",
+                f"arch: smp ok ({cpus} cpus",
                 "--expect",
                 "M1 abi ok",
                 "--expect",
@@ -634,6 +638,12 @@ def run_tier(
 
         t0 = time.monotonic()
         if not record("clippy xtask", _run_cargo(wt, ["clippy", "-p", "soliton-xtask", "--all-targets", "--", "-D", "warnings"], timeout_s=1200), t0):
+            return False, results, []
+
+        # The kernel crates carry the unsafe surface; xtask-only clippy once
+        # let an 11-diagnostic host-target dead-code block land green.
+        t0 = time.monotonic()
+        if not record("clippy kernel", _run_cargo(wt, ["clippy", "-p", "sol-arch", "-p", "sol-core", "-p", "sol-abi", "--all-targets", "--", "-D", "warnings"], timeout_s=1200), t0):
             return False, results, []
 
         t0 = time.monotonic()

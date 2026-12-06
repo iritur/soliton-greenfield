@@ -31,6 +31,8 @@ pub const REG_EOI: u16 = 0x0B0;
 pub const REG_SPURIOUS: u16 = 0x0F0;
 /// LAPIC Interrupt Command Register low half (offset 0x300).
 pub const REG_ICR_LOW: u16 = 0x300;
+/// LAPIC Interrupt Command Register high half (destination id, bits 24..31).
+pub const REG_ICR_HIGH: u16 = 0x310;
 /// LAPIC LVT timer register (offset 0x320).
 pub const REG_LVT_TIMER: u16 = 0x320;
 /// LAPIC timer initial-count register (offset 0x380).
@@ -39,14 +41,29 @@ pub const REG_TIMER_INITIAL_COUNT: u16 = 0x380;
 pub const REG_TIMER_DIVIDE: u16 = 0x3E0;
 /// LAPIC LVT timer masked bit (bit 16).
 pub const LVT_TIMER_MASKED: u32 = 1 << 16;
+/// LAPIC LVT timer periodic-mode bit (bit 17).
+pub const LVT_TIMER_PERIODIC: u32 = 1 << 17;
+/// LAPIC ICR delivery-status bit (bit 12, read-only: set while sending).
+pub const ICR_SENDING: u32 = 1 << 12;
+/// LAPIC ICR level-assert bit (bit 14) — rides every fixed IPI.
+pub const ICR_LEVEL_ASSERT: u32 = 1 << 14;
 /// LAPIC spurious-register enable bit (bit 8).
 pub const SPURIOUS_ENABLED: u32 = 1 << 8;
 /// Vector for the stub LAPIC timer handler (first external-interrupt vector).
 pub const LAPIC_TIMER_VECTOR: u8 = 0x20;
+/// The inter-processor-interrupt vector: parked in the generic external
+/// range, distinct from the timer so a stray timer tick can never be
+/// mistaken for a peer's signal.
+pub const LAPIC_IPI_VECTOR: u8 = 0x50;
 /// Spurious vector: highest 8-bit vector, no real handler work.
 pub const LAPIC_SPURIOUS_VECTOR: u8 = 0xff;
 /// Divide configuration value selecting divide-by-1.
 pub const TIMER_DIVIDE_BY_1: u32 = 0xB;
+/// The periodic timer's initial count. The LAPIC timer clock is the bus
+/// frequency divided by the divide register; QEMU's count is machine-model
+/// dependent, so the gate treats this as "ticks keep arriving", not as a
+/// time claim — no number here is a budget.
+pub const TIMER_PERIOD_COUNT: u32 = 0x0100_0000;
 
 /// Bounds-checked MMIO window covering `[base, base + byte_len)`.
 ///
@@ -198,6 +215,43 @@ impl<M: LapicMmio> Lapic<M> {
     /// Reads the raw spurious register.
     pub fn spurious(&mut self) -> u32 {
         self.mmio.read32(REG_SPURIOUS)
+    }
+
+    /// Arms this CPU's LAPIC timer in periodic mode at `vector` (unmasked).
+    ///
+    /// The tick interval is not a time claim (see [`TIMER_PERIOD_COUNT`]):
+    /// the bring-up gate only requires that ticks keep arriving on every
+    /// started CPU.
+    pub fn arm_timer_periodic(&mut self, vector: u8, initial_count: u32) {
+        self.mmio
+            .write32(REG_LVT_TIMER, u32::from(vector) | LVT_TIMER_PERIODIC);
+        self.mmio.write32(REG_TIMER_DIVIDE, TIMER_DIVIDE_BY_1);
+        self.mmio.write32(REG_TIMER_INITIAL_COUNT, initial_count);
+    }
+
+    /// Sends a fixed IPI naming `lapic_id`, waiting (bounded) for delivery.
+    ///
+    /// Physical destination mode (ICR bit 11 clear): the id goes to the
+    /// high half's bits 24..31, exactly as xAPIC defines.
+    pub fn send_ipi(&mut self, lapic_id: u32, vector: u8) -> Result<(), &'static str> {
+        if lapic_id > 0xff {
+            return Err("IPI destination beyond xAPIC id range");
+        }
+        self.mmio.write32(REG_ICR_HIGH, lapic_id << 24);
+        self.mmio
+            .write32(REG_ICR_LOW, u32::from(vector) | ICR_LEVEL_ASSERT);
+        // Bounded spin on the read-only delivery-status bit: a CPU that
+        // never drains the IPI turns this into a loud failure instead of a
+        // hung boot.
+        let mut spins: u32 = 0;
+        while self.mmio.read32(REG_ICR_LOW) & ICR_SENDING != 0 {
+            spins += 1;
+            if spins > 1_000_000 {
+                return Err("IPI delivery status never cleared");
+            }
+            core::hint::spin_loop();
+        }
+        Ok(())
     }
 }
 
@@ -521,6 +575,30 @@ pub fn bring_up(hhdm_offset: u64) -> Result<u32, &'static str> {
     // the failure signal we screen for).
     let reg_base = (virt as usize) as *mut u32;
     BSP_LAPIC_MMIO.store(reg_base, Ordering::Release);
+    Ok(id)
+}
+
+/// Enables the LAPIC of the CPU executing this call (a just-started AP).
+///
+/// The MMIO window was mapped once by [`bring_up`] through the shared
+/// kernel page tables, and the LAPIC register file is banked per CPU — the
+/// same virtual address addresses *this* CPU's registers on every core, so
+/// no second mapping exists and none is needed.
+///
+/// Returns the LAPIC xAPIC id, or the failing reason.
+pub fn cpu_enable(hhdm_offset: u64) -> Result<u32, &'static str> {
+    let virt = LAPIC_MMIO_PHYS_BASE
+        .checked_add(hhdm_offset)
+        .ok_or("HHDM + LAPIC base overflow")?;
+    let base = (virt as usize) as *mut u8;
+    // SAFETY: the window covers the LAPIC MMIO page mapped for the whole
+    // kernel by `bring_up`; this CPU accesses its own banked registers.
+    let window = unsafe { MmioWindow::new(base, LAPIC_MMIO_BYTES) }
+        .ok_or("LAPIC MMIO window validation failed")?;
+    let mut mmio = VolatileLapicMmio::new(window);
+    let mut lapic = Lapic::new(&mut mmio);
+    let id = lapic.id();
+    lapic.enable();
     Ok(id)
 }
 

@@ -31,6 +31,7 @@ pub mod limine;
 pub mod paging;
 pub mod percpu;
 pub mod serial;
+pub mod smp;
 pub mod syscall_entry;
 pub mod tsc;
 
