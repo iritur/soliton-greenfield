@@ -57,6 +57,7 @@ use crate::percpu::{GsBaseOps as _, NativeGsBase};
 use crate::syscall_entry::KernelPerCpu;
 #[cfg(target_os = "none")]
 use core::ptr;
+use core::sync::atomic::AtomicU8;
 #[cfg(target_os = "none")]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -111,11 +112,115 @@ static SLOT_LAPIC_ID: [AtomicU32; gdt::MAX_AP_BANKS] =
 #[cfg(target_os = "none")]
 static SMP_HHDM: AtomicU64 = AtomicU64::new(0);
 
+/// The bring-up report, stored by [`bsp_bring_up`] and consumed by
+/// [`release_and_collect`] at launch.
+#[cfg(target_os = "none")]
+static STORED_REPORT: SyncCell<Option<SmpReport>> = SyncCell::new(None);
+
+/// The go signal: 0 = hold (the AP spins with IF clear, taking no
+/// interrupts), 1 = go (enable interrupts and park). The BSP publishes it
+/// once boot-time initialization is done — an AP taking timer ticks while
+/// the BSP is mid-initialization races the init writes, and the race was
+/// observed as a not-present fault inside the BSP's pool-init copy.
+#[cfg(target_os = "none")]
+static SMP_GO: AtomicU64 = AtomicU64::new(0);
+
 /// Bounded-wait budget in spin iterations. Generous on any plausible host:
 /// an AP that misses it is a real failure, not a slow boot. The bound is a
 /// spin count, not a time claim (seconds under KVM, longer under TCG).
 #[cfg(target_os = "none")]
 const SPIN_BUDGET: u64 = 1 << 30;
+
+/// The per-AP boot stages, written by the AP into its own stage byte as it
+/// passes each point, and read by the BSP's bounded waits. The evidence
+/// reaches the serial port before the failure rather than after it — the
+/// only ordering that survives the failure it describes. One byte, one
+/// writer (the AP), one reader (the BSP): a plain store, a stage read late
+/// costs a reader nothing.
+///
+/// The realization is F's (the sibling kernel's `ap.rs` parameter-block
+/// stage byte), narrowed: Limine hands this kernel's APs long mode on the
+/// kernel page tables directly, so F's trampoline stages 1–8 (real mode
+/// through the on-ramp) do not exist here and stage numbering starts at
+/// the arrival point.
+/// The stage vocabulary is not target-gated: the IPI handler (shared with
+/// the host test build through the dispatcher) records SERVED against it.
+mod stage {
+    /// The slot is armed; kernel code on this AP is running.
+    pub const ARRIVED: u8 = 1;
+    /// Its GDT/TSS/IST1 banks and its selectors are its own.
+    pub const TABLES: u8 = 2;
+    /// Its GS bank and parked user base are installed.
+    pub const GS_BANK: u8 = 3;
+    /// Its local APIC is adopted and the timer armed.
+    pub const LAPIC: u8 = 4;
+    /// Its IDTR names the shared table; interrupts still disabled.
+    pub const IDT: u8 = 5;
+    /// Readiness published; holding for the go signal, IF clear.
+    pub const HOLDING: u8 = 6;
+    /// Released: interrupts on, ticking, parked.
+    pub const LIVE: u8 = 7;
+    /// Served at least one directed IPI (recorded by the IPI handler on
+    /// this AP). Splits "the IPI never arrived" from "it arrived and the
+    /// BSP cannot see the counter".
+    pub const SERVED: u8 = 8;
+
+    // The numbering is the report's grammar — monotone, one step apart,
+    // ending at SERVED — pinned where the values are declared. (The pin
+    // also keeps every stage live on the host build, where only the IPI
+    // counter's SERVED record runs.)
+    const _: () = {
+        assert!(ARRIVED == 1);
+        assert!(TABLES == ARRIVED + 1);
+        assert!(GS_BANK == TABLES + 1);
+        assert!(LAPIC == GS_BANK + 1);
+        assert!(IDT == LAPIC + 1);
+        assert!(HOLDING == IDT + 1);
+        assert!(LIVE == HOLDING + 1);
+        assert!(SERVED == LIVE + 1);
+    };
+
+    /// What each stage is called, for the BSP's failure line. Only the
+    /// kernel target's timeouts call it in production; the host build
+    /// keeps it for the vocabulary test that pins the wording.
+    #[must_use]
+    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+    pub const fn name(stage: u8) -> &'static str {
+        match stage {
+            ARRIVED => "in kernel code, slot taken",
+            TABLES => "its own descriptor tables",
+            GS_BANK => "its GS bank installed",
+            LAPIC => "local apic adopted, timer armed",
+            IDT => "idtr armed",
+            HOLDING => "readiness published, holding for go",
+            LIVE => "released and ticking",
+            SERVED => "served its directed IPI",
+            // Zero is what the slot says before the AP writes anything: a
+            // different finding from dying part-way — it never executed.
+            0 => "nothing; it never executed",
+            _ => "not a stage this build names",
+        }
+    }
+}
+
+/// Per-AP stage bytes, one writer per slot (the AP itself), read by the
+/// BSP's waits. A plain byte store is atomic here; ordering against it is
+/// not needed — a stage read late is a stage reported late. Not
+/// target-gated: the IPI counter's SERVED record must compile on the host
+/// test build too (the dispatcher is shared).
+static STAGE: [AtomicU8; gdt::MAX_AP_BANKS] = [const { AtomicU8::new(0) }; gdt::MAX_AP_BANKS];
+
+/// The AP records its stage. Called from the AP on its own slot.
+#[cfg(target_os = "none")]
+fn record_stage(slot: usize, stage: u8) {
+    STAGE[slot].store(stage, Ordering::Relaxed);
+}
+
+/// The stage an AP reached, for the BSP's failure line.
+#[cfg(target_os = "none")]
+fn stage_of(slot: usize) -> u8 {
+    STAGE[slot].load(Ordering::Relaxed)
+}
 
 /// What the SMP bring-up proved, in bank-slot order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +277,10 @@ pub fn count_ipi() {
     let slot = this_cpu_slot();
     if slot < gdt::MAX_AP_BANKS {
         IPI_COUNT[slot].fetch_add(1, Ordering::Relaxed);
+        // The AP's own claim, for the evidence timeout: a slot that says
+        // SERVED served the IPI and the BSP cannot see the counter; a slot
+        // below LIVE means the IPI never arrived here at all.
+        STAGE[slot].store(stage::SERVED, Ordering::Relaxed);
     }
 }
 
@@ -266,24 +375,26 @@ pub unsafe fn bsp_bring_up(hhdm: u64) -> Result<SmpReport, &'static str> {
         slot += 1;
     }
 
-    // Bounded wait for every AP's readiness flag.
+    // Bounded wait for every AP's readiness flag. A timeout names the
+    // stage the AP reached — the whole point of the stage byte: the
+    // evidence exists even when the AP is gone and could not print.
     for s in 1..slot {
         let mut spins: u64 = 0;
         while READY[s].load(Ordering::Acquire) == 0 {
             spins += 1;
             if spins > SPIN_BUDGET {
-                return Err("an AP never reported ready");
+                let reached = stage_of(s);
+                return Err(never_reported(s, reached));
             }
             core::hint::spin_loop();
         }
     }
 
-    // Directed-IPI round trip + timer evidence, per AP in slot order.
-    let mut min_ipis: u64 = 0;
-    let mut min_ticks: u64 = 0;
-    let mut first = true;
+    // Per AP: send the directed IPI now. The AP holds with IF clear until
+    // the go signal, so the IPI parks in its IRR and is served the moment
+    // the AP goes live — the evidence lands post-launch, see
+    // [`collect_evidence`].
     for s in 1..slot {
-        let pre = IPI_COUNT[s].load(Ordering::Acquire);
         // SAFETY: BSP context; the LAPIC window is mapped and the ICR is
         // this CPU's own register file.
         unsafe {
@@ -291,26 +402,74 @@ pub unsafe fn bsp_bring_up(hhdm: u64) -> Result<SmpReport, &'static str> {
                 lapic.send_ipi(SLOT_LAPIC_ID[s].load(Ordering::Relaxed), LAPIC_IPI_VECTOR)
             })?;
         }
-        // Per AP: send the directed IPI, then wait — the AP's own timer
-        // ticks first (it needs nothing from the BSP), then the served-IPI
-        // count moves. Both waits are bounded.
+    }
+
+    let mut ap_lapic_ids = [0u32; gdt::MAX_AP_BANKS];
+    for (s, id) in ap_lapic_ids.iter_mut().enumerate() {
+        *id = SLOT_LAPIC_ID[s].load(Ordering::Relaxed);
+    }
+    let report = SmpReport {
+        cpu_count: cpu_count as u32,
+        bsp_lapic_id,
+        aps_started: started,
+        ap_lapic_ids,
+        min_ticks: 0,
+        min_ipis: 0,
+    };
+    // SAFETY: exclusive boot write; launch consumes it once.
+    unsafe {
+        *STORED_REPORT.as_mut_ptr() = Some(report);
+    }
+    Ok(report)
+}
+
+/// Releases the APs (they enable interrupts and serve their pending IPI and
+/// timer), waits — bounded — for every AP's timer tick and directed-IPI
+/// evidence, and returns the full gate report.
+///
+/// # Safety
+///
+/// BSP boot context; [`bsp_bring_up`] completed and the caller has finished
+/// every boot-time write the APs' interrupt handlers could race with.
+#[cfg(target_os = "none")]
+pub unsafe fn release_and_collect() -> Result<SmpReport, &'static str> {
+    let mut report = {
+        // SAFETY: exclusive boot read of the stored bring-up report.
+        let stored = unsafe { ptr::read_volatile(STORED_REPORT.as_ptr()) };
+        stored.ok_or("the SMP bring-up report was never stored")?
+    };
+    // Snapshot the baselines BEFORE the go release: the go signal is what
+    // makes the APs serve their pending IPIs, so a baseline read after it
+    // races the serve and can observe the post-bump value — against which
+    // the poll then waits forever. This race was the 2-vCPU wave death.
+    let mut pre_ipi = [0u64; gdt::MAX_AP_BANKS];
+    for s in 1..=(report.aps_started as usize) {
+        pre_ipi[s] = IPI_COUNT[s].load(Ordering::Acquire);
+    }
+    SMP_GO.store(1, Ordering::Release);
+    let mut min_ipis: u64 = 0;
+    let mut min_ticks: u64 = 0;
+    let mut first = true;
+    for s in 1..=(report.aps_started as usize) {
+        let mut spins: u64 = 0;
+        while IPI_COUNT[s].load(Ordering::Acquire) == pre_ipi[s] {
+            spins += 1;
+            if spins > SPIN_BUDGET {
+                let reached = stage_of(s);
+                return Err(never_served(s, reached));
+            }
+            core::hint::spin_loop();
+        }
         let mut tspins: u64 = 0;
         while TICKS[s].load(Ordering::Acquire) == 0 {
             tspins += 1;
             if tspins > SPIN_BUDGET {
-                return Err("an AP's LAPIC timer never ticked");
+                let reached = stage_of(s);
+                return Err(never_ticked(s, reached));
             }
             core::hint::spin_loop();
         }
-        let mut spins: u64 = 0;
-        while IPI_COUNT[s].load(Ordering::Acquire) == pre {
-            spins += 1;
-            if spins > SPIN_BUDGET {
-                return Err("an AP never served its directed IPI");
-            }
-            core::hint::spin_loop();
-        }
-        let ipis = IPI_COUNT[s].load(Ordering::Acquire) - pre;
+        let ipis = IPI_COUNT[s].load(Ordering::Acquire) - pre_ipi[s];
         let ticks = TICKS[s].load(Ordering::Acquire);
         if first || ipis < min_ipis {
             min_ipis = ipis;
@@ -320,19 +479,65 @@ pub unsafe fn bsp_bring_up(hhdm: u64) -> Result<SmpReport, &'static str> {
         }
         first = false;
     }
-
-    let mut ap_lapic_ids = [0u32; gdt::MAX_AP_BANKS];
-    for (s, id) in ap_lapic_ids.iter_mut().enumerate() {
-        *id = SLOT_LAPIC_ID[s].load(Ordering::Relaxed);
-    }
     Ok(SmpReport {
-        cpu_count: cpu_count as u32,
-        bsp_lapic_id,
-        aps_started: started,
-        ap_lapic_ids,
         min_ticks,
         min_ipis,
+        ..report
     })
+}
+
+/// Prints the stage an AP reached, then returns the failure sentence for
+/// the wait that gave up on it. F's rule: the give-up path prints the last
+/// stage either way, because a core that is gone is exactly the one that
+/// cannot print. The print runs on the BSP (the AP prints nothing), so the
+/// boot log stays a fixture.
+#[cfg(target_os = "none")]
+fn stage_timeout(slot: usize, reached: u8, what: &'static str) -> &'static str {
+    use crate::serial::PortIo as _;
+    use crate::serial::{COM1_PORT, UART_PORT_LEN, Uart16550, X86PortRange};
+    use core::fmt::Write as _;
+    // The AP's bank carries the diagnosis: reserved[1] = the directed IPI
+    // seen pending in this LAPIC's IRR while holding; reserved[2] = the
+    // LAPIC id the AP's own registers reported (versus what Limine's MP
+    // table claimed and what the IPI addressed).
+    let bank = (&raw const AP_PER_CPU[slot]) as *mut KernelPerCpu;
+    // SAFETY: read of an AP's bank whose AP is halted or parked; the BSP
+    // is the only writer of nothing here.
+    let (irr_pending, self_lapic_id, claimed) = unsafe {
+        (
+            (*bank).reserved[1],
+            (*bank).reserved[2],
+            SLOT_LAPIC_ID[slot].load(Ordering::Relaxed),
+        )
+    };
+    if let Some(io) = unsafe { X86PortRange::new(COM1_PORT, UART_PORT_LEN) }
+        && let Some(mut serial) = Uart16550::new(COM1_PORT, io)
+    {
+        let _ = writeln!(
+            serial,
+            "smp: ap slot {slot} gave up at stage {reached}, {}; irr pending {}, self id {}, claimed id {}",
+            stage::name(reached),
+            irr_pending,
+            self_lapic_id,
+            claimed
+        );
+    }
+    what
+}
+
+#[cfg(target_os = "none")]
+fn never_reported(slot: usize, reached: u8) -> &'static str {
+    stage_timeout(slot, reached, "an AP never reported ready")
+}
+
+#[cfg(target_os = "none")]
+fn never_served(slot: usize, reached: u8) -> &'static str {
+    stage_timeout(slot, reached, "an AP never served its directed IPI")
+}
+
+#[cfg(target_os = "none")]
+fn never_ticked(slot: usize, reached: u8) -> &'static str {
+    stage_timeout(slot, reached, "an AP's LAPIC timer never ticked")
 }
 
 /// Runs `f` with this CPU's LAPIC driver (the shared MMIO window banked
@@ -430,6 +635,29 @@ extern "sysv64" fn ap_main(slot: usize, top: u64, info: &'static MpInfo) -> ! {
     // The HHDM offset the BSP published before waking this AP.
     let hhdm = SMP_HHDM.load(Ordering::Acquire);
 
+    /// Whether this AP's LAPIC IRR currently latches `vector` — read
+    /// through the shared LAPIC window (banked per CPU).
+    fn irr_has(hhdm: u64, vector: u8) -> bool {
+        let Some(virt) = LAPIC_MMIO_PHYS_BASE.checked_add(hhdm) else {
+            return false;
+        };
+        // SAFETY: the window wraps the LAPIC MMIO page the BSP mapped;
+        // this AP reads its own banked register file.
+        let Some(window) =
+            (unsafe { MmioWindow::new((virt as usize) as *mut u8, LAPIC_MMIO_BYTES) })
+        else {
+            return false;
+        };
+        use crate::apic::LapicMmio as _;
+        let mut mmio = VolatileLapicMmio::new(window);
+        let reg =
+            crate::apic::REG_IRR_BASE + (u16::from(vector) / 32) * crate::apic::LAPIC_REG_STRIDE;
+        let bit = 1u32 << (u16::from(vector) % 32);
+        mmio.read32(reg) & bit != 0
+    }
+
+    record_stage(slot, stage::ARRIVED);
+
     // Per-CPU identity: own GDT/TSS, own GS bank, user GS parked at 0.
     //
     // SAFETY: ring 0, this AP's own banks, IF clear.
@@ -441,6 +669,7 @@ extern "sysv64" fn ap_main(slot: usize, top: u64, info: &'static MpInfo) -> ! {
         gdt::reload_cs_and_load_data_selectors();
         gdt::load_task_register();
     }
+    record_stage(slot, stage::TABLES);
     // SAFETY: the bank is this AP's exclusively-owned, mapped, 16-byte
     // aligned per-CPU area for the kernel's lifetime; IF is clear so no
     // interrupt can observe the half-set state.
@@ -458,6 +687,7 @@ extern "sysv64" fn ap_main(slot: usize, top: u64, info: &'static MpInfo) -> ! {
         gs.write_gs_base(&raw const AP_PER_CPU[slot] as u64);
         percpu::write_kernel_gs_base(0);
     }
+    record_stage(slot, stage::GS_BANK);
 
     // This CPU's LAPIC: enable, then arm the periodic timer whose ticks are
     // the bring-up evidence.
@@ -465,30 +695,61 @@ extern "sysv64" fn ap_main(slot: usize, top: u64, info: &'static MpInfo) -> ! {
     // SAFETY: ring 0; the window was mapped on the BSP through the shared
     // page tables this AP runs on.
     unsafe {
-        let Ok(_) = apic::cpu_enable(hhdm) else {
+        let Ok(self_id) = apic::cpu_enable(hhdm) else {
             ap_fail(slot, "AP LAPIC enable failed");
         };
+        // The AP's own LAPIC id, for the BSP's evidence timeout: the bank
+        // records what this physical LAPIC reports, versus what Limine's
+        // MP table claimed and what the directed IPI addressed.
+        let bank0 = (&raw const AP_PER_CPU[slot]) as *mut KernelPerCpu;
+        // SAFETY: this AP's own bank.
+        unsafe {
+            (*bank0).reserved[2] = u64::from(self_id);
+        }
         let Ok(_) = with_current_cpu_lapic(hhdm, |lapic| {
             lapic.arm_timer_periodic(LAPIC_TIMER_VECTOR, TIMER_PERIOD_COUNT);
             Ok(())
         }) else {
             ap_fail(slot, "AP LAPIC timer arm failed");
         };
+        record_stage(slot, stage::LAPIC);
 
         // The kernel's IDT is shared; only this CPU's IDTR needs arming.
         idt::load_idt_register();
+        record_stage(slot, stage::IDT);
 
-        // Enable this AP's timer interrupts and publish readiness. From the
-        // store on, this AP's dispatcher attributes its ticks and IPIs via
-        // the slot in its GS bank.
-        core::arch::asm!("sti", options(nomem, nostack));
+        // Publish readiness with IF still CLEAR: the BSP's bounded waits
+        // see the AP alive while it holds. Interrupts enable only at the
+        // go signal — a tick landing during the BSP's boot-time writes
+        // races them, and the race was observed as a not-present fault in
+        // the BSP's pool-init copy.
         READY[slot].store(
             SLOT_LAPIC_ID[slot].load(Ordering::Relaxed) + 1,
             Ordering::Release,
         );
+        record_stage(slot, stage::HOLDING);
 
-        // Park: the timer and any IPI are serviced by the IDT on this
-        // stack; the kernel has no AP work for this slice yet.
+        // Hold: interrupts stay disabled until the BSP releases the APs.
+        // While holding, sample this LAPIC's IRR for the directed vector:
+        // a pending-but-unserved IPI is a delivery-side finding, and the
+        // bank records it for the BSP's timeout line.
+        loop {
+            if SMP_GO.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            let pending = irr_has(hhdm, LAPIC_IPI_VECTOR);
+            let bank = (&raw const AP_PER_CPU[slot]) as *mut KernelPerCpu;
+            // SAFETY: this AP's own bank.
+            unsafe {
+                (*bank).reserved[1] = pending as u64;
+            }
+            core::hint::spin_loop();
+        }
+        core::arch::asm!("sti", options(nomem, nostack));
+        record_stage(slot, stage::LIVE);
+
+        // Park: the timer and the directed IPI are serviced by the IDT on
+        // this stack; the kernel has no AP work for this slice yet.
         loop {
             core::arch::asm!("hlt", options(nomem, nostack));
         }
@@ -538,5 +799,28 @@ mod tests {
         assert_eq!(core::mem::size_of::<ApIdleStack>(), 1 << 14);
         assert_eq!(core::mem::align_of::<ApIdleStack>(), 16);
         assert_eq!(gdt::MAX_AP_BANKS, 8);
+    }
+
+    /// The stage vocabulary is total and worded exactly as the BSP's
+    /// timeout lines print it — the T3 boot gate matches on these lines,
+    /// so a wording change must be deliberate. (This test also keeps the
+    /// host build's dead-code lint quiet: the vocabulary is shared with
+    /// the IPI counter, but only the kernel target calls `name`.)
+    #[test]
+    fn stage_vocabulary_is_total_and_worded_for_the_gate() {
+        use super::stage;
+        assert_eq!(stage::name(0), "nothing; it never executed");
+        assert_eq!(stage::name(stage::ARRIVED), "in kernel code, slot taken");
+        assert_eq!(stage::name(stage::TABLES), "its own descriptor tables");
+        assert_eq!(stage::name(stage::GS_BANK), "its GS bank installed");
+        assert_eq!(stage::name(stage::LAPIC), "local apic adopted, timer armed");
+        assert_eq!(stage::name(stage::IDT), "idtr armed");
+        assert_eq!(
+            stage::name(stage::HOLDING),
+            "readiness published, holding for go"
+        );
+        assert_eq!(stage::name(stage::LIVE), "released and ticking");
+        assert_eq!(stage::name(stage::SERVED), "served its directed IPI");
+        assert_eq!(stage::name(9), "not a stage this build names");
     }
 }

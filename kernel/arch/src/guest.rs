@@ -772,6 +772,14 @@ struct Driver {
     /// parent's table must stay bounded, one leaked handle per boot
     /// is still a leak.
     sched_port: Option<sol_core::handle::Handle>,
+    /// The real scheduler's ordering authority for the sched run (M1.4):
+    /// wake = insert, park/exit = dequeue, pick = EEVDF's least-urgent
+    /// task under the driver's logical clock. Capacity covers every bank.
+    queue: sol_sched::RunQueue<{ MAX_TASKS }>,
+    /// The driver's logical clock (invariant I6: time as a parameter —
+    /// no ambient reads). One tick per driver event; `(seed, commit)`
+    /// reproduces the whole run, burst ramps included.
+    sched_ticks: u64,
 }
 
 #[cfg(target_os = "none")]
@@ -795,6 +803,11 @@ struct GuestTask {
     delivered_len: usize,
     state: TaskState,
     parent_handles: [Option<sol_core::handle::Handle>; 3],
+    /// The task's EEVDF record. `Some` while PARKED (the run queue does not
+    /// own it); `None` while queued (the queue owns it) — `SchedTask` is
+    /// non-Clone, one live owner, so the queue and the task record can never
+    /// both hold a scheduling claim on the same task.
+    sched: Option<sol_sched::SchedTask>,
 }
 
 /// Lifecycle of one schedulable guest.
@@ -1482,6 +1495,22 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
                     if let Some(t) = opt {
                         if t.caller.thread.packed() == woken_id && t.state == TaskState::Parked {
                             t.state = TaskState::Ready;
+                            // The woken task rejoins the run queue; its
+                            // accrued vruntime rides the record.
+                            if let Some(record) = t.sched.take() {
+                                let driver = unsafe { driver_ref() };
+                                driver.sched_ticks += 1;
+                                // BORE wake: ramp + position, then the
+                                // plain refusal rules.
+                                if driver
+                                    .queue
+                                    .insert_wake(record, driver.sched_ticks)
+                                    .is_err()
+                                {
+                                    t.state = TaskState::Exited;
+                                    driver.failed = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -1531,6 +1560,14 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
                     t.saved = saved;
                     t.trace = driver.trace;
                     t.state = TaskState::Parked;
+                    // The task's EEVDF record already rides on it (the pick
+                    // moved it off the queue); a parked task is not queued.
+                    // Stamp the block tick: the wake measures the sleep
+                    // length against it for the BORE burst ramp.
+                    driver.sched_ticks += 1;
+                    if let Some(record) = t.sched.take() {
+                        t.sched = Some(record.mark_blocked_at(driver.sched_ticks));
+                    }
                 }
             }
             // SAFETY: trampoline top armed at launch; the park chain
@@ -1548,6 +1585,8 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
                     t.saved = *frame;
                     t.trace = driver.trace;
                     t.state = TaskState::Exited;
+                    // The record is not re-queued: an exited task never
+                    // runs again (it drops with the task record).
                 }
             }
             // SAFETY: trampoline top armed at launch.
@@ -1966,6 +2005,17 @@ fn sched_setup_inner(
         };
 
         let driver = unsafe { driver_ref() };
+        // The task enters the real scheduler's run queue (M1.4): EEVDF
+        // orders the picks from here on; equal weights and equal vruntimes
+        // break ties by id, so bank order still decides the first pick.
+        let sched_task = sol_sched::SchedTask::default_class(
+            sol_sched::TaskId(i as u64),
+            1, // one logical tick per run — the driver's quantum
+        );
+        let queued = driver.queue.insert(sched_task);
+        if queued.is_err() {
+            return Err("the sched run queue refused a task");
+        }
         driver.tasks[i] = Some(GuestTask {
             caller,
             space: Some(space),
@@ -1977,6 +2027,7 @@ fn sched_setup_inner(
             delivered_len: 0,
             state: TaskState::Ready,
             parent_handles: [Some(proc_h), Some(vmar_h), Some(thread_h)],
+            sched: None, // queued: the run queue owns the record
         });
     }
     Ok(unsafe { driver_ref() }.scripts[idx].name)
@@ -1997,18 +2048,24 @@ extern "sysv64" fn sched_pick_trampoline() -> ! {
         AddressSpace::activate_cr3(driver_ref().kernel_cr3);
     }
 
-    let mut picked: Option<usize> = None;
-    {
+    // The real scheduler picks (M1.4): the least-urgent queued task LEAVES
+    // the queue and runs — the queue holds exactly the runnable tasks, so
+    // a running or parked task is never re-picked. EEVDF orders by accrued
+    // vruntime; equal weights and equal vruntimes break ties by task id,
+    // so the first pick is bank 0.
+    let picked: Option<usize> = {
         let driver = unsafe { driver_ref() };
-        for (i, opt) in driver.tasks.iter().enumerate() {
-            if let Some(t) = opt {
-                if t.state == TaskState::Ready {
-                    picked = Some(i);
-                    break;
-                }
+        driver.sched_ticks += 1;
+        driver.queue.pop_least_urgent().map(|record| {
+            let slot = record.id().0 as usize;
+            if let Some(Some(t)) = driver.tasks.get_mut(slot) {
+                // The record rides on the task while it runs or parks; a
+                // wake re-queues it, an exit drops it.
+                t.sched = Some(record);
             }
-        }
-    }
+            slot
+        })
+    };
 
     if let Some(i) = picked {
         let (caller, prog_frame, saved) = {
@@ -2650,11 +2707,174 @@ pub unsafe fn launch() -> ! {
     }
     excluded[..excluded_len].sort_unstable();
 
+    // The wedge-class self-check: every frame a kernel static lives on
+    // must be on the exclusion list the pool is about to be built from.
+    // A miss means the leaf collector under-covered the image span, and
+    // the pool would hand that frame to a guest mid-wave — whose
+    // zero-fill kills a live translation silently (the exact post-SMP
+    // wedge these loud checks convert into a deterministic boot FAIL).
+    let guarded: [(&str, u64, usize); 14] = [
+        (
+            "frame pool",
+            core::ptr::addr_of!(FRAME_POOL) as u64,
+            core::mem::size_of_val(&FRAME_POOL),
+        ),
+        (
+            "trampoline stack",
+            core::ptr::addr_of!(TRAMPOLINE_STACK) as u64,
+            core::mem::size_of_val(&TRAMPOLINE_STACK),
+        ),
+        (
+            "kernel stacks",
+            core::ptr::addr_of!(KERNEL_STACKS) as u64,
+            core::mem::size_of_val(&KERNEL_STACKS),
+        ),
+        (
+            "guest kernel",
+            core::ptr::addr_of!(GUEST_KERNEL) as u64,
+            core::mem::size_of_val(&GUEST_KERNEL),
+        ),
+        (
+            "driver",
+            core::ptr::addr_of!(DRIVER) as u64,
+            core::mem::size_of_val(&DRIVER),
+        ),
+        (
+            "hhdm offset",
+            core::ptr::addr_of!(HHDM_OFFSET) as u64,
+            core::mem::size_of_val(&HHDM_OFFSET),
+        ),
+        (
+            "trampoline top",
+            core::ptr::addr_of!(TRAMPOLINE_TOP) as u64,
+            core::mem::size_of_val(&TRAMPOLINE_TOP),
+        ),
+        (
+            "idt",
+            core::ptr::addr_of!(sol_arch::idt::INTERRUPT_DESCRIPTOR_TABLE) as u64,
+            core::mem::size_of_val(&sol_arch::idt::INTERRUPT_DESCRIPTOR_TABLE),
+        ),
+        (
+            "gdt",
+            core::ptr::addr_of!(sol_arch::gdt::GLOBAL_DESCRIPTOR_TABLE) as u64,
+            core::mem::size_of_val(&sol_arch::gdt::GLOBAL_DESCRIPTOR_TABLE),
+        ),
+        (
+            "tss",
+            core::ptr::addr_of!(sol_arch::gdt::TASK_STATE_SEGMENT) as u64,
+            core::mem::size_of_val(&sol_arch::gdt::TASK_STATE_SEGMENT),
+        ),
+        (
+            "df stack",
+            core::ptr::addr_of!(sol_arch::gdt::DOUBLE_FAULT_STACK) as u64,
+            core::mem::size_of_val(&sol_arch::gdt::DOUBLE_FAULT_STACK),
+        ),
+        (
+            "bsp per-cpu",
+            core::ptr::addr_of!(sol_arch::syscall_entry::PER_CPU) as u64,
+            core::mem::size_of_val(&sol_arch::syscall_entry::PER_CPU),
+        ),
+        (
+            "ap idle stacks",
+            core::ptr::addr_of!(sol_arch::smp::AP_IDLE_STACKS) as u64,
+            core::mem::size_of_val(&sol_arch::smp::AP_IDLE_STACKS),
+        ),
+        (
+            "ap per-cpu banks",
+            core::ptr::addr_of!(sol_arch::smp::AP_PER_CPU) as u64,
+            core::mem::size_of_val(&sol_arch::smp::AP_PER_CPU),
+        ),
+    ];
+    for (name, base, size) in guarded {
+        let end = base + size as u64;
+        // The guard walks the TRANSLATION, not the VA: the exclusion list
+        // holds physical frames, and the image's physical placement is not
+        // a linear function of its link addresses. Each static's span must
+        // yield exactly one leaf frame per page it touches — a short count
+        // means the walk missed a page (an unmapped page or a huge-leaf
+        // edge), and the pool could hand that page's frame out.
+        let mut leaves = sol_arch::address_space::TableFrameList::new();
+        // SAFETY: boot context; the kernel root is live and read-only here.
+        unsafe {
+            sol_arch::address_space::collect_range_leaf_frames(
+                hhdm,
+                kernel_cr3_now,
+                base,
+                end,
+                &mut leaves,
+            );
+        }
+        let expected = ((end - 1) >> 12) - (base >> 12) + 1;
+        if leaves.truncated || (leaves.len as u64) != expected {
+            com1_print_hex(
+                "guest FAIL: kernel static guard walk missed pages: ",
+                leaves.len as u64,
+                " of ",
+            );
+            com1_print_hex("", expected, " for ");
+            com1_print(name);
+            crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+        }
+        for &frame in &leaves.frames[..leaves.len] {
+            if excluded[..excluded_len].binary_search(&frame).is_err() {
+                com1_print_hex(
+                    "guest FAIL: kernel static frame not excluded: ",
+                    frame,
+                    " (",
+                );
+                com1_print(name);
+                crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+            }
+        }
+    }
+
     // SAFETY: exclusive boot write before any guest exists.
     unsafe {
         *HHDM_OFFSET.as_mut_ptr() = hhdm;
         *FRAME_POOL.as_mut_ptr() = Some(FramePool::from_snapshot_excluding(&snapshot, &excluded));
     }
+
+    // Release the APs and collect their evidence (timer ticks + the
+    // directed IPI each one served, now that holding is over). Boot-time
+    // writes are done: nothing the APs' interrupt handlers touch can race
+    // this anymore. The line is the whole wave's evidence, in bank-slot
+    // order, deterministic for the boot gates.
+    //
+    // SAFETY: boot context; bsp_bring_up completed above.
+    let smp_report = match unsafe { sol_arch::smp::release_and_collect() } {
+        Ok(report) => report,
+        Err(reason) => {
+            com1_print("guest FAIL: smp evidence failed: ");
+            com1_print(reason);
+            crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+        }
+    };
+    // ONE line: the T3 gate's marker matches inside it, and the APs print
+    // nothing, so the line is the whole wave's evidence.
+    let mut n1 = [0u8; 20];
+    let mut n2 = [0u8; 20];
+    let mut n3 = [0u8; 20];
+    let mut n4 = [0u8; 20];
+    let mut n5 = [0u8; 20];
+    let mut out = [0u8; 160];
+    let mut at = 0usize;
+    for part in [
+        "arch: smp ok (".as_bytes(),
+        decimal(u64::from(smp_report.cpu_count), &mut n1),
+        " cpus, ".as_bytes(),
+        decimal(u64::from(smp_report.aps_started), &mut n2),
+        " aps up, bsp lapic ".as_bytes(),
+        decimal(smp_report.bsp_lapic_id as u64, &mut n3),
+        ", min ticks ".as_bytes(),
+        decimal(smp_report.min_ticks, &mut n4),
+        ", min ipis ".as_bytes(),
+        decimal(smp_report.min_ipis, &mut n5),
+        ")".as_bytes(),
+    ] {
+        out[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    }
+    com1_print(core::str::from_utf8(&out[..at]).unwrap_or("guest: log line lost"));
 
     let top = (core::ptr::addr_of!(TRAMPOLINE_STACK) as usize + 1024 * 1024) as u64;
     // Arm the task-boundary switch target (run_on_trampoline reads it):
@@ -2714,6 +2934,8 @@ extern "sysv64" fn guest_main() -> ! {
             tasks: [None, None],
             current: usize::MAX,
             sched_port: None,
+            queue: sol_sched::RunQueue::new(),
+            sched_ticks: 0,
         });
     }
     com1_print("guest: eleven negative boots begin");
@@ -2795,6 +3017,12 @@ unsafe fn run_next() -> ! {
                     sol_arch::frames::FramePoolError::Exhausted => "pool exhausted",
                     sol_arch::frames::FramePoolError::FreeListFull => "free list full",
                     sol_arch::frames::FramePoolError::Misaligned => "misaligned",
+                    // Free-side refusals: unreachable at alloc, matched
+                    // only to keep the enum's diagnostics total.
+                    sol_arch::frames::FramePoolError::KernelOwned => {
+                        "free refused a kernel-owned frame"
+                    }
+                    sol_arch::frames::FramePoolError::DoubleFree => "free refused a double free",
                 });
                 let driver = unsafe { driver_ref() };
                 driver.failed = true;
@@ -2817,6 +3045,12 @@ unsafe fn run_next() -> ! {
                     sol_arch::frames::FramePoolError::Exhausted => "pool exhausted",
                     sol_arch::frames::FramePoolError::FreeListFull => "free list full",
                     sol_arch::frames::FramePoolError::Misaligned => "misaligned",
+                    // Free-side refusals: unreachable at alloc, matched
+                    // only to keep the enum's diagnostics total.
+                    sol_arch::frames::FramePoolError::KernelOwned => {
+                        "free refused a kernel-owned frame"
+                    }
+                    sol_arch::frames::FramePoolError::DoubleFree => "free refused a double free",
                 });
                 let driver = unsafe { driver_ref() };
                 driver.failed = true;

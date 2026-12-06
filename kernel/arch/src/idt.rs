@@ -448,7 +448,9 @@ fn exception_entry_addr(vector: u8) -> usize {
 
 /// The BSP IDT. SyncCell-wrapped: `load_idt` builds the gate array at boot
 /// because entry addresses are link-time relocations (not const-computable).
-static INTERRUPT_DESCRIPTOR_TABLE: SyncCell<Idt> = SyncCell::new(Idt::empty());
+/// `pub(crate)` so the guest wave's exclusion self-check can guard its
+/// frame against the boot pool.
+pub static INTERRUPT_DESCRIPTOR_TABLE: SyncCell<Idt> = SyncCell::new(Idt::empty());
 
 /// Builds the full gate table and loads it with `lidt`.
 ///

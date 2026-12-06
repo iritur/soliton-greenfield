@@ -14,6 +14,7 @@
 
 #![no_std]
 
+mod bore;
 mod eevdf;
 mod env;
 mod policy;
@@ -22,6 +23,7 @@ mod rt;
 mod steal;
 mod task;
 
+pub use bore::{BOOST_MAX, BOOST_STEP, SLEEP_GRACE};
 pub use eevdf::{EevdfKey, deadline_increment, is_eligible, key, lag_units, weighted_avg};
 pub use env::{FixedEnv, SchedEnv};
 pub use policy::{EevdfPolicy, Policy};
