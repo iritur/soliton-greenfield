@@ -24,8 +24,8 @@ use sol_core::kernel::{Caller, Kernel};
 use sol_core::process::{PROCESS_HANDLES, ProcessLimits, ProcessState};
 use sol_core::{
     ARGUMENT_INVALID_FIELD, ARGUMENT_UNKNOWN_OPCODE, AUTHORITY_MISSING_CAPABILITY,
-    AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, INTERNAL_UNIMPLEMENTED, ObjType,
-    RESOURCE_QUOTA_EXHAUSTED, Rights, SolError,
+    AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, ObjType, RESOURCE_QUOTA_EXHAUSTED, Rights,
+    SolError,
 };
 use std::boxed::Box;
 use std::vec::Vec;
@@ -805,11 +805,6 @@ fn sched_port_wait_parks_and_queue_wakes_in_fifo_order() {
         .dispatch(parent, 18, &mut args)
         .expect("the parent's port");
     let port = args.produced()[0].expect("the port handle");
-    let port_obj = kernel
-        .resolve_handle(parent.process, port)
-        .expect("live")
-        .2
-        .expect("named");
     for caller in [&wait_a, &wait_b] {
         // Derive a fresh full-right copy per seed: transfer_out splice-
         // removes the handle it carries, so the parent's own port handle
@@ -899,11 +894,6 @@ fn sched_futex_wait_parks_on_the_checked_copy_and_wake_names_the_threads() {
         .dispatch(parent, 22, &mut args)
         .expect("the parent's futex");
     let futex = args.produced()[0].expect("the futex handle");
-    let futex_obj = kernel
-        .resolve_handle(parent.process, futex)
-        .expect("live")
-        .2
-        .expect("named");
     let flying = kernel
         .transfer_out(parent.process, futex)
         .expect("transferable");

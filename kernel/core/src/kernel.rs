@@ -946,7 +946,11 @@ impl Kernel {
         }
     }
 
-    /// Queue a user packet on a port (`port_queue`).
+    /// Queue a user packet on a port, propagating a full queue. Drain-side
+    /// deliveries use [`Self::queue_observer_packet`] (a full port there
+    /// is the port owner's own bound, not a kernel error); host tests use
+    /// this variant directly.
+    #[cfg(test)]
     pub(crate) fn port_queue_packet(&mut self, port: KoId, packet: Packet) -> Result<(), SolError> {
         let cell = self.ipc_cell(port, ObjType::PORT)?;
         let core = self.ports[cell]
