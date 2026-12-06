@@ -316,11 +316,17 @@ ap_bank!(
 ///
 /// Called from that AP's bring-up on its own behalf (no other CPU reads the
 /// bank until the slot's readiness flag publishes it), IF clear, ring 0.
-pub unsafe fn arm_ap_tables(slot: usize) {
+pub unsafe fn arm_ap_tables(slot: usize, rsp0: u64) {
     let stack_top = (core::ptr::addr_of!(AP_DOUBLE_FAULT_STACK) as usize
         + slot * core::mem::size_of::<DoubleFaultStack>()
         + DOUBLE_FAULT_IST_SIZE) as u64;
     let tss = TaskStateSegment64 {
+        // RSP0 names this AP's idle stack: the first ring-3 -> ring-0
+        // transition on this CPU (a syscall or an interrupt while a guest
+        // runs) pushes its frame there. A zeroed RSP0 pushes at RSP = 0
+        // and triple-faults — the exact precondition the security review
+        // flagged for APs hosting guests.
+        rsp: [rsp0, 0, 0],
         ist: [stack_top, 0, 0, 0, 0, 0, 0],
         ..TaskStateSegment64::zeroed()
     };

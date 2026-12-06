@@ -277,7 +277,10 @@ impl<M: LapicMmio> Lapic<M> {
 /// and set only in ring 3 (SFMASK clears it at entry, the sysret path
 /// restores it) — so every IDT handler must stay GS-clean (no `swapgs`, no
 /// `gs:`-relative access) until a conditional swapgs lands with real guest
-/// fault handling.
+/// fault handling. (The counted vectors' slot attribution already went
+/// GS-free: `count_tick`/`count_ipi` read the LAPIC's own ID register —
+/// smp.rs's `slot_from_lapic` — so ticks and IPIs attribute correctly
+/// even from an interrupt a ring-3 guest provoked.)
 static BSP_LAPIC_MMIO: AtomicPtr<u32> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Masks both 8259 PICs (all IRQ lines off).
