@@ -316,7 +316,7 @@ impl GuestScript {
         Self::from_parts(
             name,
             ScriptKind::Bench,
-            std::slice::from_ref(&null_syscall),
+            core::slice::from_ref(&null_syscall),
             &[Expect::Ok],
             iterations,
         )
@@ -369,7 +369,7 @@ pub const SAMPLES_COUNT: usize = 512;
 ///
 /// Uses the generated row ids — never literals.
 #[must_use]
-pub fn script_table() -> [GuestScript; 12] {
+pub fn script_table() -> [GuestScript; 13] {
     use sol_abi::syscall as sc;
     use sol_abi::{
         ARGUMENT_INVALID_FIELD, AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, ObjType,
@@ -563,7 +563,7 @@ pub fn script_table() -> [GuestScript; 12] {
     //     after it. A derived chain, revoked at the root, refuses at
     //     every depth — the guest proves the deaths through the surface
     //     after the setup's revoke.
-    scripts[11] = GuestScript::new(
+    scripts[12] = GuestScript::new(
         "unmap",
         &[
             SyscallBlock::new(sc::handle_duplicate::ID as u64)
@@ -729,7 +729,7 @@ static GUEST_KERNEL: SyncCell<Option<sol_core::kernel::Kernel>> = SyncCell::new(
 /// current script's core-side handles, and whether any verdict failed.
 #[cfg(target_os = "none")]
 struct Driver {
-    scripts: [GuestScript; 12],
+    scripts: [GuestScript; 13],
     next: usize,
     failed: bool,
     /// The initial process's caller — the parent of every guest.
@@ -1170,6 +1170,15 @@ fn setup_script(idx: usize) -> Result<&'static str, &'static str> {
         // spawns only: its syscalls are forged-handle refusals, so the
         // caller's table content is irrelevant.
         "forge" | "beyond" | "type_confusion" | "control" | "syscall bench" => {}
+
+        // sched port wake: the sol-core arms (rows 9/11) are live and
+        // host-tested; the multi-task driver scheduler — one address
+        // space and saved trap frame per task, park/resume through the
+        // blocking arms' answer words — is the next slice. The run prints
+        // its deferral on every boot and passes green.
+        "sched port wake" => {
+            com1_print("sched port wake: driver scheduler deferred (sol-core arms live)");
+        }
 
         // unowned: a fixture process (also spawned through the surface)
         // holds an event; the child uses the fixture's raw value.
@@ -1932,6 +1941,7 @@ mod tests {
                 "state",
                 "control",
                 "syscall bench",
+                "sched port wake",
                 "unmap",
             ]
         );
@@ -1946,6 +1956,13 @@ mod tests {
                     sol_abi::syscall::handle_close::ID as u64,
                     "the bench loops a forged-handle close"
                 );
+                continue;
+            }
+            if script.kind == ScriptKind::Sched {
+                // The sched run carries no steps of its own: its task
+                // specs (sched_tasks) hold the per-task programs, and the
+                // driver spawns one child per spec.
+                assert_eq!(script.count, 0);
                 continue;
             }
             assert!(
@@ -2163,6 +2180,8 @@ extern "sysv64" fn guest_main() -> ! {
             samples_frame: 0,
             trace: [0; MAX_STEPS],
             space: None,
+            tasks: [None, None],
+            current: usize::MAX,
         });
     }
     com1_print("guest: eleven negative boots begin");
