@@ -852,6 +852,69 @@ unsafe fn run_on_trampoline(entry: extern "sysv64" fn() -> !) -> ! {
     }
 }
 
+/// Runs `f` on the trampoline stack and returns to the caller's stack.
+///
+/// Unlike [`run_on_trampoline`] — which abandons the caller's frame for a
+/// never-returning entry — this parks the boot RSP on the trampoline stack
+/// itself and pops it back, so launch continues where it left off. The
+/// reason it exists: stack temporaries of a big constructor must never
+/// build on the bootloader's stack (its smallness already smashed live
+/// frames once, and at 512 MiB an arena-sized temporary overflows into a
+/// live page-table frame).
+///
+/// # Safety
+///
+/// `TRAMPOLINE_TOP` armed; `f` must return with RSP at its entry value
+/// (plain ABI code does), and no live reference into the trampoline stack
+/// may cross the call. Interrupts may fire throughout: every intermediate
+/// RSP value is a consistent stack top.
+#[cfg(target_os = "none")]
+unsafe fn call_on_trampoline(f: extern "sysv64" fn()) {
+    let top = unsafe { *TRAMPOLINE_TOP.as_ptr() };
+    // SAFETY: interrupts are ON at the only call site (launch post-boot;
+    // the timer ticks and the post-seed evidence poll needs them), so
+    // `sti` at the return restores the exact state without saving FLAGS.
+    // They stay masked from the park to the return because an interrupt
+    // landing on the trampoline would write its frame over the parked
+    // slots. `top` and `f` ride PINNED registers (rcx/rdx) because a
+    // generic `in(reg)` once landed `f` in rax and the block's own
+    // `mov rax, rsp` turned `call f` into a call on the boot RSP's value;
+    // the incoming rbx — which `clobber_abi` promises this block to
+    // preserve — waits one slot below the trampoline top, and the boot RSP
+    // itself rides rbx (ABI-preserved across `f`) until `mov rsp, rbx`
+    // returns to it.
+    unsafe {
+        core::arch::asm!(
+            "mov rax, rsp",     // park the boot RSP (rax is asm-internal)
+            "cli",              // the switch and the call run interrupt-free
+            "mov rsp, rcx",     // switch to the trampoline
+            "push rbx",         // save the incoming callee-saved rbx
+            "mov rbx, rax",     // borrow rbx for the boot RSP
+            "call rdx",         // f, ABI-preserving rbx
+            "pop rbx",          // restore the incoming rbx, RSP = top
+            "mov rsp, rbx",     // back to the boot stack
+            "sti",              // interrupts exactly as they were
+            in("rcx") top,
+            in("rdx") f,
+            clobber_abi("sysv64"),
+        );
+    }
+}
+
+/// Seeds the buddy-backed frame window on the trampoline stack (run by
+/// [`call_on_trampoline`]): sol-mem's `MemArena` takes over the wave's
+/// frame path from the top region's top, above every excluded frame. A
+/// skipped seed is not an error — the pool remains the sole allocator.
+#[cfg(target_os = "none")]
+extern "sysv64" fn seed_buddy_window() {
+    let window_frames = unsafe { pool_ref() }.seed_arena();
+    if window_frames > 0 {
+        com1_print_hex("guest: buddy window seeded, ", window_frames, " frames");
+    } else {
+        com1_print("guest: buddy window skipped");
+    }
+}
+
 /// Answers one syscall on the trampoline stack and returns.
 ///
 /// The 16 KiB guest kernel stacks cannot host `Kernel::dispatch`'s debug
@@ -2834,6 +2897,29 @@ pub unsafe fn launch() -> ! {
         *FRAME_POOL.as_mut_ptr() = Some(FramePool::from_snapshot_excluding(&snapshot, &excluded));
     }
 
+    // Arm the task-boundary switch target (run_on_trampoline and
+    // call_on_trampoline read it) BEFORE anything runs on the trampoline:
+    // without this the first switch would jump to RSP = 0.
+    let top = (core::ptr::addr_of!(TRAMPOLINE_STACK) as usize + 1024 * 1024) as u64;
+    // SAFETY: exclusive boot write before any guest exists.
+    unsafe {
+        *TRAMPOLINE_TOP.as_mut_ptr() = top;
+    }
+
+    // Slice B: the buddy-backed window (sol-mem's MemArena) takes over the
+    // wave's frame path, carved from the top region above every excluded
+    // frame. A skipped seed is not an error — the pool remains the sole
+    // allocator and correctness never depends on this succeeding.
+    //
+    // The seed builds the arena in a stack temporary of its own size
+    // (~24 KiB of buddy bitmaps), and the boot stack is the bootloader's —
+    // too small to host Kernel::dispatch's debug frame once already, and
+    // an overflow smashes whatever the bootloader parked below it (at 512
+    // MiB that is a live page-table frame: kernel translations died and
+    // the boot faulted in the SMP timeout printer). The trampoline is
+    // 1 MiB of ours: build there, then return to this stack.
+    unsafe { call_on_trampoline(seed_buddy_window) };
+
     // Release the APs and collect their evidence (timer ticks + the
     // directed IPI each one served, now that holding is over). Boot-time
     // writes are done: nothing the APs' interrupt handlers touch can race
@@ -2875,15 +2961,6 @@ pub unsafe fn launch() -> ! {
         at += part.len();
     }
     com1_print(core::str::from_utf8(&out[..at]).unwrap_or("guest: log line lost"));
-
-    let top = (core::ptr::addr_of!(TRAMPOLINE_STACK) as usize + 1024 * 1024) as u64;
-    // Arm the task-boundary switch target (run_on_trampoline reads it):
-    // without this the first process_exit would switch to RSP = 0.
-    //
-    // SAFETY: exclusive boot write before any guest exists.
-    unsafe {
-        *TRAMPOLINE_TOP.as_mut_ptr() = top;
-    }
 
     let entry: extern "sysv64" fn() -> ! = guest_main;
     // SAFETY: switch to the trampoline stack and call the driver; the
@@ -3023,6 +3100,7 @@ unsafe fn run_next() -> ! {
                         "free refused a kernel-owned frame"
                     }
                     sol_arch::frames::FramePoolError::DoubleFree => "free refused a double free",
+                    sol_arch::frames::FramePoolError::ArenaRefused => "arena refused the free",
                 });
                 let driver = unsafe { driver_ref() };
                 driver.failed = true;
@@ -3051,6 +3129,7 @@ unsafe fn run_next() -> ! {
                         "free refused a kernel-owned frame"
                     }
                     sol_arch::frames::FramePoolError::DoubleFree => "free refused a double free",
+                    sol_arch::frames::FramePoolError::ArenaRefused => "arena refused the free",
                 });
                 let driver = unsafe { driver_ref() };
                 driver.failed = true;

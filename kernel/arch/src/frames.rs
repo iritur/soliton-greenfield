@@ -58,6 +58,10 @@ pub enum FramePoolError {
     /// would hand it to two owners, and the second owner's zero-fill
     /// destroys the first's page tables.
     DoubleFree,
+    /// The buddy-backed window refused the free (the arena's leaf bitmap
+    /// or cache validation rejected the frame — never allocated, already
+    /// freed, or a foreign frame routed into the window).
+    ArenaRefused,
 }
 
 /// Capacity of the never-hand-out list (the live hierarchy's table frames
@@ -65,12 +69,27 @@ pub enum FramePoolError {
 /// the collectors').
 pub const MAX_EXCLUDED: usize = crate::address_space::MAX_TABLE_FRAMES;
 
-/// The boot frame pool: region cursors, a bounded free stack, and an
-/// owned never-hand-out list (sorted ascending frame bases, copied in at
-/// construction — the pool outlives the caller's list by design, and a
-/// 4 KiB inline copy is cheaper than a lifetime argument at every call
-/// site).
-#[derive(Debug)]
+/// The embedded arena's per-CPU cache capacity (one LIFO stack; the sizing
+/// is a policy stub — measured against Linux's pagesets in an efficiency
+/// wave, per sol-mem's cache module).
+const ARENA_CACHE: usize = 64;
+
+/// CPUs the embedded arena serves. The wave runs on the BSP only; AP frame
+/// allocation arrives with APs hosting guests (per-CPU caches are already
+/// the arena's shape — this constant grows to the bank count then).
+const ARENA_CPUS: usize = 1;
+
+/// A window under this many frames is not worth a buddy's 24 KiB of
+/// bitmaps: the pool stays the sole allocator and nothing is lost.
+const ARENA_MIN_FRAMES: u64 = 64;
+
+/// The frame pool's allocator tiers: the bump cursor/free stack that has
+/// carried every wave so far, plus — seeded at launch when the memmap
+/// allows — a buddy-backed window (sol-mem's `MemArena`: per-CPU cache over
+/// a `NodeBuddy` span) carved from the top region's top. This is the
+/// roadmap's slice B: the buddy takes over the frame path the pool was a
+/// placeholder for, with the pool kept as the fallback so correctness
+/// never depends on the seed succeeding.
 pub struct FramePool {
     regions: [BumpRegion; MAX_REGIONS],
     region_count: usize,
@@ -78,6 +97,24 @@ pub struct FramePool {
     excluded_len: usize,
     free: [u64; MAX_FREE_STACK],
     free_len: usize,
+    /// The buddy-backed window (frame numbers, `[base, base + frames)`).
+    /// Set together with `arena` at seed time; both unset means pool-only.
+    window: sol_mem::FrameRange,
+    arena: Option<sol_mem::MemArena<1, ARENA_CPUS, ARENA_CACHE>>,
+}
+
+impl core::fmt::Debug for FramePool {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // The arena has no Debug of its own; its cache stats carry the
+        // interesting numbers anyway.
+        f.debug_struct("FramePool")
+            .field("region_count", &self.region_count)
+            .field("excluded_len", &self.excluded_len)
+            .field("free_len", &self.free_len)
+            .field("window", &self.window)
+            .field("arena", &self.arena.is_some())
+            .finish()
+    }
 }
 
 impl FramePool {
@@ -119,6 +156,8 @@ impl FramePool {
             excluded_len: excluded.len().min(MAX_EXCLUDED),
             free: [0; MAX_FREE_STACK],
             free_len: 0,
+            window: sol_mem::FrameRange { base: 0, frames: 0 },
+            arena: None,
         };
         pool.excluded[..pool.excluded_len].copy_from_slice(&excluded[..pool.excluded_len]);
         for entry in &snapshot.entries[..snapshot.len] {
@@ -156,16 +195,105 @@ impl FramePool {
             excluded_len: 0,
             free: [0; MAX_FREE_STACK],
             free_len: 0,
+            window: sol_mem::FrameRange { base: 0, frames: 0 },
+            arena: None,
         }
     }
 
+    /// Carves the buddy-backed window from the highest region's top and
+    /// seeds the embedded arena. Called once at launch, after the excluded
+    /// list is final and before the wave allocates anything.
+    ///
+    /// The window stops above every excluded frame of the region — the
+    /// buddy must never receive a kernel-owned frame, and the bump cursor
+    /// retreats to the window's base so the pool can never hand the
+    /// window's frames out twice. A region with no room above its excluded
+    /// frames, or a window under [`ARENA_MIN_FRAMES`], skips the seed: the
+    /// pool remains the sole allocator and correctness never depends on
+    /// the seed succeeding.
+    ///
+    /// Returns the seeded frame count (0 = pool-only).
+    #[must_use]
+    pub fn seed_arena(&mut self) -> u64 {
+        // The highest cursor: the same region the bump would drain first.
+        let mut best: Option<usize> = None;
+        for (i, region) in self.regions[..self.region_count].iter().enumerate() {
+            match best {
+                Some(b) if self.regions[b].cursor_top >= region.cursor_top => {}
+                _ => best = Some(i),
+            }
+        }
+        let Some(i) = best else {
+            return 0;
+        };
+        let region = self.regions[i];
+        let top_frame = region.cursor_top / FRAME_SIZE;
+        let base_frame = region.base / FRAME_SIZE;
+        if top_frame <= base_frame {
+            return 0;
+        }
+        // Excluded frames inside the region bound the window from below:
+        // the window is the run strictly above the highest of them. (The
+        // excluded list holds PHYSICAL addresses; frames here are numbers.)
+        let mut floor = base_frame;
+        for &f in &self.excluded[..self.excluded_len] {
+            let f = f / FRAME_SIZE;
+            if f >= base_frame && f < top_frame {
+                floor = floor.max(f + 1);
+            }
+        }
+        if top_frame <= floor {
+            return 0;
+        }
+        let want = (top_frame - floor)
+            .min(1u64 << sol_mem::BUDDY_ORDER_CAP)
+            .min(top_frame - base_frame);
+        if want < ARENA_MIN_FRAMES {
+            return 0;
+        }
+        let window_base = top_frame - want;
+        let mut map = sol_mem::RegionMap::<1>::new();
+        let added = map.add(sol_mem::RegionEntry {
+            base: window_base * FRAME_SIZE,
+            len: want * FRAME_SIZE,
+            kind: sol_mem::RegionKind::Available,
+            node: sol_mem::NodeId(0),
+        });
+        debug_assert!(added.is_ok(), "one entry always fits a one-slot map");
+        let Ok(mut arena) = sol_mem::MemArena::<1, ARENA_CPUS, ARENA_CACHE>::from_plan(&map.plan())
+        else {
+            return 0;
+        };
+        if arena.bind_cpu(0, sol_mem::NodeId(0)).is_err() {
+            return 0;
+        }
+        // Retreat the cursor below the window: the bump path can never
+        // reach a frame the arena owns.
+        self.regions[i].cursor_top = window_base * FRAME_SIZE;
+        self.window = sol_mem::FrameRange {
+            base: window_base,
+            frames: want,
+        };
+        self.arena = Some(arena);
+        want
+    }
+
     /// Allocates one 4 KiB physical frame: the free stack first (LIFO),
-    /// then the highest-address bump cursor. Excluded frames are skipped
-    /// and returned to nobody — the cursor walks straight past them.
+    /// then the buddy-backed window when seeded, then the highest-address
+    /// bump cursor. Excluded frames are skipped and returned to nobody —
+    /// the cursor walks straight past them, and the window is carved above
+    /// every excluded frame at seed time.
     pub fn alloc(&mut self) -> Result<u64, FramePoolError> {
         if self.free_len > 0 {
             self.free_len -= 1;
             return Ok(self.free[self.free_len]);
+        }
+        if let Some(arena) = self.arena.as_mut() {
+            // A drained window falls through to the bump path below it:
+            // the tiers are ordered by speed, not by exclusivity.
+            if let Ok(f) = arena.alloc_frame(0) {
+                return Ok(f * FRAME_SIZE);
+            }
         }
         // Pick the region whose cursor is highest: allocation walks
         // physical memory downward across regions.
@@ -196,7 +324,9 @@ impl FramePool {
         Ok(frame)
     }
 
-    /// Returns one frame to the pool.
+    /// Returns one frame to the pool: window frames route to the arena
+    /// (whose leaf bitmap and cache validation refuse double frees
+    /// natively), everything else to the bounded free stack.
     ///
     /// # Errors
     ///
@@ -208,6 +338,8 @@ impl FramePool {
     /// [`FramePoolError::DoubleFree`] when the free stack already holds
     /// `frame` (a linear scan — the stack is bounded and the boot wave
     /// frees only dozens of frames, so the scan is trivially cheap);
+    /// [`FramePoolError::ArenaRefused`] when the arena rejects a window
+    /// frame (never allocated, already freed);
     /// [`FramePoolError::FreeListFull`] when the bounded free stack cannot
     /// take it (the caller treats that as a teardown bug).
     pub fn free(&mut self, frame: u64) -> Result<(), FramePoolError> {
@@ -220,6 +352,16 @@ impl FramePool {
         if self.free[..self.free_len].contains(&frame) {
             return Err(FramePoolError::DoubleFree);
         }
+        if self.window.contains(frame / FRAME_SIZE) {
+            let Some(arena) = self.arena.as_mut() else {
+                // Unreachable by construction (window and arena are set
+                // together), but a refusal beats a corrupt free stack.
+                return Err(FramePoolError::ArenaRefused);
+            };
+            return arena
+                .free_frame(0, frame / FRAME_SIZE)
+                .map_err(|_| FramePoolError::ArenaRefused);
+        }
         if self.free_len >= MAX_FREE_STACK {
             return Err(FramePoolError::FreeListFull);
         }
@@ -228,12 +370,18 @@ impl FramePool {
         Ok(())
     }
 
-    /// Total frames the pool can still hand out, free stack included.
-    /// Excluded frames inside a region's span are deducted — they are
-    /// skipped at allocation, not held.
+    /// Total frames the pool can still hand out: the free stack, the
+    /// seeded window's buddy-free frames, and every region's undrained
+    /// span. Excluded frames inside a region's span are deducted — they
+    /// are skipped at allocation, not held. Frames sitting in the arena's
+    /// cache count as taken (they are allocated in the buddy's bitmap);
+    /// the arena's `CacheStats` tell them apart.
     #[must_use]
     pub fn remaining(&self) -> u64 {
         let mut total = u64::from(self.free_len as u32);
+        if let Some(arena) = &self.arena {
+            total += arena.free_frames_on(sol_mem::NodeId(0));
+        }
         for region in &self.regions[..self.region_count] {
             let mut span = region.remaining();
             for &frame in &self.excluded[..self.excluded_len] {
@@ -244,6 +392,16 @@ impl FramePool {
             total += span;
         }
         total
+    }
+
+    /// The seeded window's stats (hits/misses/refills/drains), or `None`
+    /// when the pool is pool-only.
+    #[must_use]
+    pub const fn arena_stats(&self) -> Option<sol_mem::CacheStats> {
+        match &self.arena {
+            Some(arena) => arena.stats(0),
+            None => None,
+        }
     }
 }
 
@@ -422,5 +580,82 @@ mod tests {
         let f = pool.alloc().expect("frame");
         assert_eq!(f, 0x1000, "frame 0 is a real frame when the map says so");
         pool.free(f).expect("round trip");
+    }
+
+    /// Region frames 0x1..0x101 (256 frames); frame 0x80 excluded. The
+    /// window must stop above it: frames 0x81..0x101 (128 frames), the
+    /// bump cursor retreats to the window's base, and seeding never
+    /// changes `remaining`.
+    #[test]
+    fn arena_seeds_above_excluded_frames_and_serves_the_window() {
+        let mut pool =
+            FramePool::from_snapshot_excluding(&snapshot(&[(0x1000, 0x10_0000)]), &[0x80 * 0x1000]);
+        assert_eq!(pool.remaining(), 255);
+        assert_eq!(pool.seed_arena(), 128, "the window is the run above 0x80");
+        // The window's frames are served through the arena's cache: within
+        // a refill batch the order is the cache LIFO (a policy detail),
+        // but every served frame must be a window frame.
+        let a = pool.alloc().expect("window frame");
+        let b = pool.alloc().expect("window frame");
+        assert!(pool.window.contains(a / 0x1000), "{a:#x} not in the window");
+        assert!(pool.window.contains(b / 0x1000), "{b:#x} not in the window");
+        assert_ne!(a, b);
+        // Freed window frames come back through the arena's cache (LIFO).
+        pool.free(a).expect("free a");
+        assert_eq!(pool.alloc(), Ok(a), "cache hit returns the same frame");
+        // A second free of a cached/allocated window frame is refused by
+        // the arena's own validation.
+        pool.free(a).expect("put it back");
+        assert_eq!(pool.free(a), Err(FramePoolError::ArenaRefused));
+        // Seeding never changes the accounting: the only frames not shown
+        // as remaining are the refill batch (ARENA_CACHE / 4 = 16 by the
+        // default policy) that sits in the arena's cache, counted as taken.
+        assert_eq!(pool.remaining(), 255 - 16);
+        // The arena's stats answer per-CPU.
+        let stats = pool.arena_stats().expect("seeded");
+        assert_eq!(stats.refills, 1, "one batch refill served the first allocs");
+        assert!(stats.hits >= 1, "the free-then-alloc round trip was a hit");
+    }
+
+    /// Once the window drains, allocation falls through to the bump path
+    /// below it — and the bump path still skips excluded frames.
+    #[test]
+    fn drained_window_falls_back_to_the_exclusion_aware_bump() {
+        let mut pool =
+            FramePool::from_snapshot_excluding(&snapshot(&[(0x1000, 0x10_0000)]), &[0x80 * 0x1000]);
+        assert_eq!(pool.seed_arena(), 128);
+        // Drain the whole window: exactly frames 0x81..0x101 come out,
+        // each exactly once (the buddy never double-hands a frame).
+        let mut served = std::vec::Vec::new();
+        for _ in 0..128 {
+            let got = pool.alloc().expect("window frame");
+            assert!(pool.window.contains(got / 0x1000));
+            served.push(got);
+        }
+        served.sort_unstable();
+        let expect: std::vec::Vec<u64> = (0x81..0x101).map(|f| f * 0x1000).collect();
+        assert_eq!(served, expect);
+        // Window exhausted: the bump serves frame 0x7f (0x80 skipped).
+        assert_eq!(pool.alloc(), Ok(0x7f * 0x1000));
+        assert_eq!(pool.alloc(), Ok(0x7e * 0x1000));
+    }
+
+    /// No room above the region's excluded frames: no seed, pool-only
+    /// behavior untouched.
+    #[test]
+    fn seed_skips_when_exclusions_reach_the_region_top() {
+        let mut pool = FramePool::from_snapshot_excluding(
+            &snapshot(&[(0x1000, 0x10_0000)]),
+            &[0x100 * 0x1000],
+        );
+        assert_eq!(
+            pool.seed_arena(),
+            0,
+            "only 0x1..0x100 remain below the exclusion"
+        );
+        assert!(pool.arena_stats().is_none());
+        // Old top-down bump semantics: 0x100 skipped, 0xff served first.
+        assert_eq!(pool.alloc(), Ok(0xff * 0x1000));
+        assert_eq!(pool.remaining(), 254, "255 minus the one frame just served");
     }
 }

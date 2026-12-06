@@ -28,7 +28,7 @@ mod region;
 pub use account::{
     AccountId, AccountLimits, FrameCredit, MemoryAccount, ObjectCredit, PinnedCredit, Usage,
 };
-pub use buddy::NodeBuddy;
+pub use buddy::{BUDDY_ORDER_CAP, NodeBuddy};
 pub use cache::{CacheStats, MemArena};
 pub use object::{Backing, CowState, MemoryObject, ObjectId, PagerId};
 pub use own::{MappedPages, PinnedFrames, VirtRange};
