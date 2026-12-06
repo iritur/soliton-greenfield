@@ -57,9 +57,11 @@ use crate::percpu::{GsBaseOps as _, NativeGsBase};
 use crate::syscall_entry::KernelPerCpu;
 #[cfg(target_os = "none")]
 use core::ptr;
+#[cfg(target_os = "none")]
 use core::sync::atomic::AtomicU8;
 #[cfg(target_os = "none")]
 use core::sync::atomic::AtomicU32;
+#[cfg(target_os = "none")]
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The per-AP idle stack (16 KiB, 16-byte aligned). Interrupts on an AP
@@ -94,10 +96,12 @@ static READY: [AtomicU32; gdt::MAX_AP_BANKS] = [const { AtomicU32::new(0) }; gdt
 
 /// Bank-slot timer-tick counts, bumped by the LAPIC-timer interrupt on the
 /// owning AP. The BSP polls these in its bounded waits.
+#[cfg(target_os = "none")]
 static TICKS: [AtomicU64; gdt::MAX_AP_BANKS] = [const { AtomicU64::new(0) }; gdt::MAX_AP_BANKS];
 
 /// Bank-slot directed-IPI counts, bumped by the IPI interrupt on the
 /// owning AP.
+#[cfg(target_os = "none")]
 static IPI_COUNT: [AtomicU64; gdt::MAX_AP_BANKS] = [const { AtomicU64::new(0) }; gdt::MAX_AP_BANKS];
 
 /// The LAPIC id each bank slot serves: 0 = unassigned, else the id. Written
@@ -205,9 +209,10 @@ mod stage {
 
 /// Per-AP stage bytes, one writer per slot (the AP itself), read by the
 /// BSP's waits. A plain byte store is atomic here; ordering against it is
-/// not needed — a stage read late is a stage reported late. Not
-/// target-gated: the IPI counter's SERVED record must compile on the host
-/// test build too (the dispatcher is shared).
+/// not needed — a stage read late is a stage reported late. Target-gated
+/// (only the kernel target writes stages); the vocabulary itself stays
+/// host-visible for the wording test.
+#[cfg(target_os = "none")]
 static STAGE: [AtomicU8; gdt::MAX_AP_BANKS] = [const { AtomicU8::new(0) }; gdt::MAX_AP_BANKS];
 
 /// The AP records its stage. Called from the AP on its own slot.
@@ -243,38 +248,24 @@ pub struct SmpReport {
 /// reads slot 0.
 ///
 /// VALID ONLY WHILE COUNTED VECTORS (timer/IPI) CANNOT FIRE FROM RING 3:
-/// interrupt entry does not `swapgs`, so a tick arriving while a guest
-/// runs would read the guest's GS base — with the parked user base of 0
-/// that faults (linear 16 unmapped), with a crafted base it misattributes
-/// at most a bounded counter (the `slot < MAX_AP_BANKS` checks below).
-/// Before APs host guests, the counted-vector attribution must move
-/// GS-free (per-vector stubs carrying the slot, or a conditional-swapgs
-/// entry) — see the house rule in `apic.rs`.
-fn this_cpu_slot() -> usize {
-    let v: u64;
-    // SAFETY: gs-relative read of this CPU's own per-CPU area, valid under
-    // the condition documented above (ring-0-only counted vectors; IF is
-    // set in ring 3 and interrupt entry does not swapgs). The slot byte is
-    // installed once, before interrupts are enabled, so `readonly` (not
-    // `nomem`) is the honest contract: the asm reads memory it does not
-    // write.
-    unsafe {
-        core::arch::asm!("mov {v}, gs:16", v = out(reg) v, options(readonly, nostack, preserves_flags));
-    }
-    v as usize
-}
-
 /// Counts one LAPIC-timer tick on the interrupting CPU's slot.
+///
+/// Attribution is GS-FREE (the LAPIC's own ID register): once an AP
+/// hosts a ring-3 guest, interrupt entry does not swap GS and a gs:16
+/// read would name the USER base — attributing every tick to slot 0.
+#[cfg(target_os = "none")]
 pub fn count_tick() {
-    let slot = this_cpu_slot();
+    let slot = slot_from_lapic(SMP_HHDM.load(Ordering::Acquire));
     if slot < gdt::MAX_AP_BANKS {
         TICKS[slot].fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Counts one served directed IPI on the interrupting CPU's slot.
+/// Counts one served directed IPI on the interrupting CPU's slot
+/// (GS-free attribution — see [`count_tick`]).
+#[cfg(target_os = "none")]
 pub fn count_ipi() {
-    let slot = this_cpu_slot();
+    let slot = slot_from_lapic(SMP_HHDM.load(Ordering::Acquire));
     if slot < gdt::MAX_AP_BANKS {
         IPI_COUNT[slot].fetch_add(1, Ordering::Relaxed);
         // The AP's own claim, for the evidence timeout: a slot that says
@@ -282,6 +273,69 @@ pub fn count_ipi() {
         // below LIVE means the IPI never arrived here at all.
         STAGE[slot].store(stage::SERVED, Ordering::Relaxed);
     }
+}
+
+// The host test build runs no ISRs: nothing to count.
+#[cfg(not(target_os = "none"))]
+pub fn count_tick() {}
+#[cfg(not(target_os = "none"))]
+pub fn count_ipi() {}
+
+/// The slot whose banked LAPIC answers at THIS cpu — read from the
+/// LAPIC's own ID register, never GS (see [`count_tick`]). The register
+/// file is banked per CPU, so the same window address names the
+/// interrupting CPU's own ID everywhere. No match attributes to the BSP
+/// slot (the pre-SMP behavior).
+#[cfg(target_os = "none")]
+fn slot_from_lapic(hhdm: u64) -> usize {
+    let Some(self_id) = lapic_self_id(hhdm) else {
+        return 0;
+    };
+    let mut ids = [0u32; gdt::MAX_AP_BANKS];
+    for (slot, id) in ids.iter_mut().enumerate() {
+        *id = SLOT_LAPIC_ID[slot].load(Ordering::Relaxed);
+    }
+    match_slot_ids(&ids, self_id)
+}
+
+/// The pure half of [`slot_from_lapic`]: the first slot whose recorded
+/// LAPIC id matches, else the BSP slot. The host lib target shows it
+/// unused (its production caller is target-gated) — the vocabulary test
+/// pins it there.
+#[must_use]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+fn match_slot_ids(ids: &[u32], self_id: u32) -> usize {
+    for (slot, &id) in ids.iter().enumerate() {
+        if id == self_id {
+            return slot;
+        }
+    }
+    0
+}
+
+/// Reads THIS cpu's own LAPIC id through the shared MMIO window (each
+/// CPU's LAPIC answers at the same address). The host test build has no
+/// MMIO: `None` attributes to the BSP slot, same as a window failure.
+#[cfg(target_os = "none")]
+fn lapic_self_id(hhdm: u64) -> Option<u32> {
+    let Some(virt) = LAPIC_MMIO_PHYS_BASE.checked_add(hhdm) else {
+        return None;
+    };
+    // SAFETY: the window wraps the LAPIC MMIO page the BSP mapped; this
+    // CPU reads its own banked register file.
+    let Some(window) = (unsafe { MmioWindow::new((virt as usize) as *mut u8, LAPIC_MMIO_BYTES) })
+    else {
+        return None;
+    };
+    use crate::apic::LapicMmio as _;
+    let mut mmio = VolatileLapicMmio::new(window);
+    Some(mmio.read32(crate::apic::REG_ID) >> 24)
+}
+
+#[cfg(not(target_os = "none"))]
+#[allow(dead_code)] // the production caller is target-gated; the stub keeps slot_from_lapic compilable on both targets
+fn lapic_self_id(_hhdm: u64) -> Option<u32> {
+    None
 }
 
 /// Volatile field reader for Limine-owned memory.
@@ -662,7 +716,7 @@ extern "sysv64" fn ap_main(slot: usize, top: u64, info: &'static MpInfo) -> ! {
     //
     // SAFETY: ring 0, this AP's own banks, IF clear.
     unsafe {
-        gdt::arm_ap_tables(slot);
+        gdt::arm_ap_tables(slot, top);
         gdt::lgdt_base(
             &raw const gdt::AP_GLOBAL_DESCRIPTOR_TABLE[slot] as *const gdt::KernelGdt as u64,
         );
@@ -688,6 +742,24 @@ extern "sysv64" fn ap_main(slot: usize, top: u64, info: &'static MpInfo) -> ! {
         percpu::write_kernel_gs_base(0);
     }
     record_stage(slot, stage::GS_BANK);
+
+    // This CPU's own syscall interface: STAR/LSTAR/FMASK/EFER.SCE are
+    // PER-CPU MSRs and the BSP's enable covered only itself — without
+    // this, the first `syscall` from a guest running here is an invalid
+    // opcode (SCE clear). SMEP/SMAP ride the same CR4 write, gated by
+    // THIS CPU's own CPUID (a heterogenous board can disagree with the
+    // BSP). KERNEL_GS_BASE is already parked at 0 above.
+    {
+        let mut cpu = crate::cpuid::NativeCpuId;
+        let features = crate::cpuid::detect_features(&mut cpu);
+        // SAFETY: ring 0, IF clear, this CPU's own MSRs.
+        unsafe {
+            crate::syscall_entry::enable_syscall_interface(
+                features.has_smep(),
+                features.has_smap(),
+            );
+        }
+    }
 
     // This CPU's LAPIC: enable, then arm the periodic timer whose ticks are
     // the bring-up evidence.
@@ -806,6 +878,21 @@ mod tests {
     /// so a wording change must be deliberate. (This test also keeps the
     /// host build's dead-code lint quiet: the vocabulary is shared with
     /// the IPI counter, but only the kernel target calls `name`.)
+    /// The GS-free attribution matcher: first recorded id wins, a miss
+    /// attributes to the BSP slot, and an unstarted slot's zero does not
+    /// shadow a real match elsewhere.
+    #[test]
+    fn lapic_id_attribution_matches_first_and_falls_back_to_bsp() {
+        use super::match_slot_ids;
+        let ids = [0u32, 2, 5, 0, 0, 0, 0, 0];
+        assert_eq!(match_slot_ids(&ids, 2), 1);
+        assert_eq!(match_slot_ids(&ids, 5), 2);
+        assert_eq!(match_slot_ids(&ids, 0), 0, "the BSP's id matches slot 0");
+        assert_eq!(match_slot_ids(&ids, 9), 0, "no match attributes to slot 0");
+        let unset = [0u32; 8];
+        assert_eq!(match_slot_ids(&unset, 3), 0);
+    }
+
     #[test]
     fn stage_vocabulary_is_total_and_worded_for_the_gate() {
         use super::stage;
