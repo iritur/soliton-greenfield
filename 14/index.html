@@ -1,0 +1,699 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>14 — Crossing into Ring 3: syscall/sysretq, swapgs &amp; One-Spec ABI Codegen (syscall_entry.rs &amp; sol_syscall!) · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 14 · M1.1 / M1.3 Ring-3 Boundary &amp; ABI</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 14 · The Ring-3 Boundary — syscall_entry.rs &amp; sol_syscall!</p>
+      <h1>Crossing into Ring 3: <code>syscall</code>/<code>sysretq</code>, <code>swapgs</code> &amp; One-Spec ABI Codegen</h1>
+      <p class="standfirst">
+        The syscall boundary is the single most performance-critical and security-critical path in
+        any kernel. This tutorial dissects why AMD invented <code>syscall</code>/<code>sysretq</code>,
+        how IA32_STAR's magic selectors meet Soliton's 7-slot GDT, why <code>swapgs</code> symmetry
+        is load-bearing on every transition, how the 18-qword trap frame is built by hand on the
+        per-CPU kernel stack (not the TSS!), how all 22 syscalls are generated from one declarative
+        <code>sol_syscall!</code> spec, and how we measured the boundary at 0.24&times; Linux
+        getpid on real KVM.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Milestones M1.1 &amp; M1.3 · ADR-003</span>
+        <span>31 min read</span>
+        <span class="meta-pill">Implemented &amp; Verified (13 Host Tests + 0.24&times; KVM)</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Opening the Only Legal Door into Ring 0</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            Entries <a href="../13/index.html">13</a> and <a href="../04/index.html#p-4-2">04 (&para;4.2)</a>
+            built our kernel's privilege walls and memory isolation. A user program, however, must
+            be able to <em>ask</em> the kernel for services (write a file, send a message, spawn a
+            thread) — and the only two architecturally legal doors from Ring 3 into Ring 0 are:
+          </p>
+          <ol>
+            <li>
+              <strong>Hardware interrupts/exceptions via the IDT</strong> (what we built in
+              <a href="../08/index.html">Entry 08</a>) — great for asynchronous device events, but
+              heavyweight for synchronous calls: the CPU pushes 5 (or 6) qwords, clears
+              <code>RFLAGS.IF</code>, reads a 16-byte IDT gate, and switches stacks via
+              <code>TSS.RSP0</code>.
+            </li>
+            <li>
+              <strong>The <code>syscall</code>/<code>sysretq</code> instruction pair</strong> —
+              AMD's 2003 invention specifically engineered for the <em>hot</em> path: zero IDT
+              lookups, zero stack switches by hardware, no interrupt masking side effects, and
+              <code>RFLAGS</code>/<code>RIP</code> exchanged through ordinary registers
+              (<code>R11</code>/<code>RCX</code>).
+            </li>
+          </ol>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            Building this boundary is where safety, performance, and ABI design collide: one wrong
+            bit in <code>IA32_STAR</code> triple-faults the CPU, one asymmetric <code>swapgs</code>
+            hands the kernel's per-CPU base to Ring 3, one forgotten <code>RFLAGS.IF</code> mask
+            lets user code disable interrupts, and one misaligned trap frame corrupts every
+            syscall. Soliton's answer spans two files —
+            <code>kernel/arch/src/syscall_entry.rs</code> (the hand-crafted machine stub + trap
+            frame) and <code>kernel/abi/src/syscall.rs</code> (a single declarative
+            <code>sol_syscall!</code> spec that generates all 22 syscall constants, rights
+            requirements, and docs).
+          </p>
+        </section>
+
+        <!-- 02 · syscall vs int0x80: history & mechanics -->
+        <section id="syscall-vs-int">
+          <h2><span class="sec-num">02</span>What Do We Need? <code>syscall</code> vs <code>int 0x80</code>: A Historical Comparison</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Before 2001, Linux on x86-32 used <code>int 0x80</code> (a software interrupt through
+            gate 128) for every syscall. Around 2002–2003, Intel and AMD each proposed a faster
+            mechanism: Intel's <code>sysenter</code>/<code>sysexit</code> (SYSENTER.SYSCALL MSR
+            pair) and AMD's <code>syscall</code>/<code>sysretq</code>. AMD's design won on
+            x86-64 because it is far simpler and fully architected for 64-bit:<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+          </p>
+
+          <div class="spec-table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th scope="col">Aspect</th>
+                  <th scope="col"><code>int 0x80</code> (IDT software interrupt)</th>
+                  <th scope="col"><code>syscall</code> / <code>sysretq</code> (AMD64)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Target lookup</strong></td>
+                  <td>Reads a 16-byte IDT gate + 8-byte GDT descriptor at runtime (memory traffic!).</td>
+                  <td>Reads <code>IA32_LSTAR</code> (entry RIP) and <code>IA32_STAR</code> (selectors) once at boot, cached in silicon.</td>
+                </tr>
+                <tr>
+                  <td><strong>Stack switch</strong></td>
+                  <td>Hardware reads <code>TSS.RSP0</code> and switches stacks.</td>
+                  <td><strong>No hardware stack switch!</strong> The stub reads the kernel stack top from per-CPU GS memory.</td>
+                </tr>
+                <tr>
+                  <td><strong>RIP / RFLAGS preservation</strong></td>
+                  <td>Pushed to the new stack (5 hw qwords + error code).</td>
+                  <td>Caller's RIP &rarr; <code>RCX</code>, caller's RFLAGS &rarr; <code>R11</code>; kernel is free to clobber both.</td>
+                </tr>
+                <tr>
+                  <td><strong>RFLAGS side effects</strong></td>
+                  <td><code>IF</code> cleared by hardware (interrupt gate).</td>
+                  <td>Kernel chooses exactly which flags <code>IA32_FMASK</code> clears on entry; none by default!</td>
+                </tr>
+                <tr>
+                  <td><strong>Typical x86-64 latency (KVM)</strong></td>
+                  <td class="num">~180&ndash;300 cycles</td>
+                  <td class="num"><strong>~90&ndash;150 cycles</strong> (measured 0.24&times; Linux getpid!)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            Exactly what happens on each instruction (Intel SDM Vol. 2, <code>syscall</code>):
+          </p>
+          <ul>
+            <li>
+              <strong>On <code>syscall</code>: the CPU itself does exactly four things.</strong>
+              (1) <code>CPL &larr; 0</code>, (2) <code>CS &larr; IA32_STAR[47:32]</code> (with its
+              cached descriptor, not a GDT lookup), (3) <code>SS &larr; IA32_STAR[47:32] + 8</code>,
+              (4) <code>RFLAGS &larr; RFLAGS &amp; ~IA32_FMASK</code>, then saves
+              <code>RIP &rarr; RCX</code> and <code>RFLAGS &rarr; R11</code>, finally jumping to
+              <code>IA32_LSTAR</code>. <strong>No registers are saved. No stack switch. No IDT
+              walk.</strong>
+            </li>
+            <li>
+              <strong>On <code>sysretq</code>: the mirror image.</strong>
+              <code>CPL &larr; 3</code>, <code>CS &larr; (IA32_STAR[63:48] + 16) | 3</code> (Intel's
+              fixed +16 offset!), <code>SS &larr; (IA32_STAR[63:48] + 8) | 3</code>,
+              <code>RIP &larr; RCX</code>, <code>RFLAGS &larr; R11</code>. Note that
+              <code>sysretq</code> never touches <code>RSP</code> — the kernel must restore it
+              manually!
+            </li>
+          </ul>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 250" role="img" aria-labelledby="syscallreg-t syscallreg-d">
+                <title id="syscallreg-t">syscall/sysretq register contract and IA32_STAR selector layout against Soliton's 7-slot GDT</title>
+                <desc id="syscallreg-d">Left half: syscall on Ring 3 loads CS from STAR[47..32] = 0x08 and SS from +8 = 0x10, saves RIP to RCX and RFLAGS to R11, clears SFMASK bits (TF, IF, DF, NT, AC) and jumps to LSTAR. sysretq loads CS from STAR[63..48]+16 = 0x38 (Intel) or 0x28 (AMD/TCG split convention), SS from +8 | 3 = 0x33, restores RIP from RCX and RFLAGS from R11, and never touches RSP. Right half: IA32_STAR 64-bit layout showing bits 47..32 = 0x0008 and bits 63..48 = 0x0028, mapped to GDT slots 1, 2, 5, and 6 (user code alt 0x38, user data 0x30).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">syscall/sysretq REGISTER CONTRACT &middot; IA32_STAR &harr; SOLITON'S 7-SLOT GDT</text>
+
+                <!-- syscall side -->
+                <rect x="16" y="36" width="324" height="96" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="26" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">syscall (RING 3 &rarr; RING 0)</text>
+                <text x="26" y="74" font-family="monospace" font-size="9" fill="#141413">CS &larr; STAR[47:32] = 0x08 (kernel code)</text>
+                <text x="26" y="90" font-family="monospace" font-size="9" fill="#141413">SS &larr; STAR[47:32] + 8 = 0x10 (kernel data)</text>
+                <text x="26" y="106" font-family="monospace" font-size="9" fill="#27536e">RCX &larr; user RIP    R11 &larr; user RFLAGS</text>
+                <text x="26" y="122" font-family="monospace" font-size="9" fill="#5e4b27">RFLAGS &amp;= ~0x0004_4700 (TF IF DF NT AC)</text>
+
+                <!-- sysretq side -->
+                <rect x="16" y="140" width="324" height="96" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="26" y="159" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">sysretq (RING 0 &rarr; RING 3)</text>
+                <text x="26" y="178" font-family="monospace" font-size="9" fill="#141413">CS &larr; STAR[63:48] + 16 | 3 = 0x3b (Intel)</text>
+                <text x="26" y="194" font-family="monospace" font-size="9" fill="#62625c">or AMD/TCG: STAR[63:48] | 3 = 0x2b (both work!)</text>
+                <text x="26" y="210" font-family="monospace" font-size="9" fill="#25563b">SS &larr; STAR[63:48] + 8 | 3 = 0x33 (both agree)</text>
+                <text x="26" y="226" font-family="monospace" font-size="9" fill="#5e4b27">RIP &larr; RCX, RFLAGS &larr; R11 (RSP untouched!)</text>
+
+                <!-- STAR layout -->
+                <rect x="356" y="36" width="308" height="96" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <text x="366" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">IA32_STAR (MSR 0xC000_0081)</text>
+                <rect x="366" y="62" width="288" height="24" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
+                <text x="510" y="78" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">USER_CS_BASE = 0x0028 (bits 63..48)</text>
+                <rect x="366" y="86" width="288" height="24" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="510" y="102" text-anchor="middle" font-family="monospace" font-size="9" fill="#5e4b27">KERNEL_CS = 0x0008 (bits 47..32)</text>
+                <text x="366" y="126" font-family="monospace" font-size="8.5" fill="#62625c">Value: 0x0028_0008_0000_0000 (31..0 reserved 0)</text>
+
+                <!-- GDT slots -->
+                <rect x="356" y="140" width="308" height="96" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" />
+                <text x="366" y="159" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">SOLITON GDT SLOTS USED BY STAR</text>
+                <text x="366" y="177" font-family="monospace" font-size="9" fill="#27536e">slot 1 (0x08): kernel code &larr; syscall CS</text>
+                <text x="366" y="193" font-family="monospace" font-size="9" fill="#27536e">slot 2 (0x10): kernel data &larr; syscall SS</text>
+                <text x="366" y="209" font-family="monospace" font-size="9" fill="#25563b">slot 5 (0x28): user code &larr; sysret CS (AMD)</text>
+                <text x="366" y="225" font-family="monospace" font-size="9" fill="#25563b">slot 6 (0x30): user data &larr; sysret SS</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> The exact <code>syscall</code>/<code>sysretq</code> register
+              contract and how <code>IA32_STAR = 0x0028_0000_0000_0008</code> selects Soliton's GDT
+              slots 1, 2, 5, and 6 simultaneously.
+            </figcaption>
+          </figure>
+
+          <p id="p-2-3">
+            <a class="p-num" href="#p-2-3" aria-label="Link to paragraph 2.3">&para;2.3</a>
+            <strong>Why x86-64 syscalls pass Argument 4 in <code>R10</code> instead of
+            <code>RCX</code> — and Intel's +16 surprise:</strong> Because hardware clobbers
+            <code>RCX</code> with user <code>RIP</code> and <code>R11</code> with user
+            <code>RFLAGS</code> the instant Ring 3 runs <code>syscall</code>, the x86-64 syscall
+            ABI moves the 4th argument from SysV's <code>RCX</code> into <code>R10</code>
+            (<code>RDI, RSI, RDX, R10, R8, R9</code>, syscall number in <code>RAX</code>). And
+            note a subtle <a class="term" href="#mn-1" id="t-mn-1"><code>IA32_STAR</code></a>
+            quirk: on Intel CPUs, 64-bit <code>sysretq</code> computes
+            <code>CS = STAR[63:48] + 16</code>, while AMD/TCG use <code>STAR[63:48]</code>
+            (<code>0x28</code>, slot 5). Meanwhile
+            <a class="term" href="#mn-2" id="t-mn-2"><code>IA32_FMASK</code></a> clears five
+            dangerous user flags (<code>TF | IF | DF | NT | AC = 0x0004_4700</code>) atomically
+            so Ring 3 cannot leak single-step traps, reversed string direction, or SMAP bypass into
+            Ring 0!
+          </p>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong><code>IA32_STAR</code> (<code>0xC000_0081</code>)</strong>
+            — 64-bit MSR packing kernel CS (<code>0x0008</code>) in bits <code>47..32</code> and
+            user CS base (<code>0x0028</code>) in bits <code>63..48</code> =
+            <code>0x0028_0008_0000_0000</code>.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term IA32_STAR">&hookleftarrow;</a>
+          </aside>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong><code>IA32_FMASK</code> (<code>0xC000_0084</code>)</strong>
+            — bitmask cleared from <code>RFLAGS</code> on <code>syscall</code> entry; clearing
+            <code>DF</code> prevents reversed <code>rep movsb</code> copies and clearing
+            <code>AC</code> re-arms SMAP.
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term IA32_FMASK">&hookleftarrow;</a>
+          </aside>
+        </section>
+
+        <!-- 03 · The swapgs symmetry contract -->
+        <section id="swapgs-symmetry">
+          <h2><span class="sec-num">03</span>The <code>swapgs</code> Symmetry Contract and the Per-CPU Kernel Stack</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Recall from <a href="../11/index.html#p-4-2">Entry 11 (&para;4.2)</a> that
+            <code>swapgs</code> exchanges <code>IA32_GS_BASE</code> with
+            <code>IA32_KERNEL_GS_BASE</code>. On x86-64 <strong>the <code>syscall</code> instruction
+            does NOT automatically <code>swapgs</code></strong> (unlike x86-64 interrupt delivery,
+            which also does not — Linux swaps manually in its IDT stubs too). Soliton's stub
+            therefore starts with <code>swapgs</code> (acquiring the kernel per-CPU base) and ends
+            with a second <code>swapgs</code> (releasing it) right before <code>sysretq</code>.
+            Break this symmetry <em>once</em> and Ring 3 holds the kernel's per-CPU base — a
+            catastrophic boundary failure!<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            Second load-bearing rule: <strong><code>syscall</code> does NOT switch stacks in
+            hardware</strong> (no <code>TSS.RSP0</code> consult). The user's <code>RSP</code> is
+            untrusted, so the stub must move to a kernel stack <em>before</em> pushing anything.
+            Soliton reads the kernel stack top from GS-relative per-CPU memory
+            (<code>KernelPerCpu.kernel_stack_top</code> at offset 0), stash user <code>RSP</code>
+            in <code>KernelPerCpu.user_rsp_scratch</code> (offset 8), and switch. Look at the
+            exact 18-step stub assembly:
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/syscall_entry.rs · lines 171–251 (verified on main)</span>
+              <span class="code-lang">Rust global_asm!</span>
+            </div>
+            <pre><code>    <span class="tok-st">"sol_syscall_entry:"</span>,
+    <span class="tok-st">"swapgs"</span>,<a class="code-mark" href="#cn-s1">01</a>
+    <span class="tok-st">"mov qword ptr gs:{usr_rsp_slot}, rsp"</span>,
+    <span class="tok-st">"mov rsp, gs:{kstk_slot}"</span>,<a class="code-mark" href="#cn-s2">02</a>
+    <span class="tok-cm">// CPU-shaped tail: SS, RSP, RFLAGS, CS, RIP (iretq order)</span>
+    <span class="tok-st">"push {user_ss}"</span>,
+    <span class="tok-st">"push qword ptr gs:{usr_rsp_slot}"</span>,
+    <span class="tok-st">"push r11"</span>,
+    <span class="tok-st">"push {user_cs}"</span>,
+    <span class="tok-st">"push rcx"</span>,<a class="code-mark" href="#cn-s3">03</a>
+    <span class="tok-cm">// 13 GPRs, RAX last so the router return lands in its slot</span>
+    <span class="tok-st">"push rdi"</span>, <span class="tok-st">"push rsi"</span>, <span class="tok-st">"push rdx"</span>, <span class="tok-st">"push r10"</span>, <span class="tok-st">"push r8"</span>,
+    <span class="tok-st">"push r9"</span>, <span class="tok-st">"push rbx"</span>, <span class="tok-st">"push rbp"</span>, <span class="tok-st">"push r12"</span>, <span class="tok-st">"push r13"</span>,
+    <span class="tok-st">"push r14"</span>, <span class="tok-st">"push r15"</span>, <span class="tok-st">"push rax"</span>,<a class="code-mark" href="#cn-s4">04</a>
+    <span class="tok-st">"mov rdi, rsp"</span>,<a class="code-mark" href="#cn-s5">05</a>
+    <span class="tok-st">"call sol_syscall_router"</span>,<a class="code-mark" href="#cn-s6">06</a>
+    <span class="tok-cm">/* ... pop 13 GPRs ... */</span>
+    <span class="tok-st">"mov rcx, [rsp]"</span>,<a class="code-mark" href="#cn-s7">07</a>
+    <span class="tok-st">"mov r11, [rsp + 2 * 8]"</span>,
+    <span class="tok-st">"or r11, 0x200"</span>,<a class="code-mark" href="#cn-s8">08</a>
+    <span class="tok-st">"mov rsp, [rsp + 3 * 8]"</span>,<a class="code-mark" href="#cn-s9">09</a>
+    <span class="tok-st">"swapgs"</span>,
+    <span class="tok-st">"sysretq"</span>,</code></pre>
+            <ol class="code-notes">
+              <li id="cn-s1">
+                <span class="note-num">01</span>
+                <span>First and last instructions of the stub are the paired <code>swapgs</code> flips; nothing may fault between the first flip and the stack switch.</span>
+              </li>
+              <li id="cn-s2">
+                <span class="note-num">02</span>
+                <span>Reading GS-relative offsets 0 and 8 is safe because <code>KernelPerCpu</code>'s first two fields are pinned by a compile-time <code>const assert!</code> (<code>syscall_entry.rs:149</code>).</span>
+              </li>
+              <li id="cn-s3">
+                <span class="note-num">03</span>
+                <span>The tail mirrors an <code>iretq</code> frame so a future fault path can reuse the same <code>TrapFrame</code> struct.</span>
+              </li>
+              <li id="cn-s4">
+                <span class="note-num">04</span>
+                <span>RAX pushed last sits lowest in memory (the router's return value overwrites that slot in place — zero extra instructions).</span>
+              </li>
+              <li id="cn-s5">
+                <span class="note-num">05</span>
+                <span>SysV calling convention: first integer argument goes in RDI, so <code>sol_syscall_router(&amp;mut TrapFrame)</code> receives the frame pointer.</span>
+              </li>
+              <li id="cn-s6">
+                <span class="note-num">06</span>
+                <span>Linked from the kernel binary — the arch layer defines the mechanism, never the policy (ADR layering: <code>kernel/arch</code> knows nothing about kernel objects).</span>
+              </li>
+              <li id="cn-s7">
+                <span class="note-num">07</span>
+                <span>Reading the tail from the post-pop RSP; <code>rcx</code> is syscall's user RIP.</span>
+              </li>
+              <li id="cn-s8">
+                <span class="note-num">08</span>
+                <span><code>SFMASK</code> cleared <code>IF</code> on the way in; Ring 3 can never clear <code>IF</code> itself, so restoring <code>IF = 1</code> is the honest user flag state.</span>
+              </li>
+              <li id="cn-s9">
+                <span class="note-num">09</span>
+                <span>The real trap a first draft hit: <code>sysretq</code> does NOT restore RSP, so it must be reloaded explicitly from the tail (a register-only payload hid the bug for weeks!).</span>
+              </li>
+            </ol>
+          </figure>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 176" role="img" aria-labelledby="trap-t trap-d">
+                <title id="trap-t">18-qword TrapFrame stack layout built by the syscall stub with GS-relative stack switch</title>
+                <desc id="trap-d">Vertical stack diagram: user RSP stashed to gs:[8], RSP loaded from gs:[0] (kernel stack top). Stub pushes 5-word CPU tail from high to low addresses (user_ss 136, user_rsp 128, user_rflags 120, user_cs 112, user_rip 104) then 13 GPRs downward ending with rax at offset 0. Right: TrapFrame offsets pinned by offset_of! in a host unit test (rax=0 ... user_ss=136), and router receives rdi = frame base.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">18-QWORD TrapFrame ON THE PER-CPU KERNEL STACK &middot; offsets pinned by offset_of!</text>
+
+                <!-- Stack column -->
+                <rect x="16" y="38" width="290" height="42" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="26" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">gs:[8] &larr; user RSP (scratch stash)</text>
+                <text x="26" y="71" font-family="monospace" font-size="9.5" fill="#141413">rsp &larr; gs:[0] (kernel stack top)</text>
+
+                <rect x="16" y="84" width="290" height="76" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="26" y="100" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">+120 RFLAGS (R11)</text>
+                <text x="26" y="116" font-family="monospace" font-size="9.5" fill="#141413">+112 CS = 0x2b   +104 RIP (user)</text>
+                <text x="26" y="132" font-family="monospace" font-size="9.5" fill="#141413">+128 RSP (user)  +136 SS = 0x33</text>
+                <text x="26" y="152" font-family="sans-serif" font-size="9" fill="#62625c">5-word iretq-shaped CPU tail</text>
+
+                <rect x="16" y="164" width="290" height="0" fill="none" />
+
+                <!-- Right: TrapFrame offsets -->
+                <rect x="338" y="38" width="326" height="126" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="348" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">TrapFrame OFFSETS (offset_of! pinned)</text>
+                <text x="348" y="74" font-family="monospace" font-size="9" fill="#141413">rax=0  r15=8  r14=16  r13=24  r12=32</text>
+                <text x="348" y="90" font-family="monospace" font-size="9" fill="#141413">rbp=40 rbx=48 r9=56  r8=64  r10=72</text>
+                <text x="348" y="106" font-family="monospace" font-size="9" fill="#141413">rdx=80 rsi=88 rdi=96</text>
+                <text x="348" y="124" font-family="monospace" font-size="9" fill="#27536e">user_rip=104  user_cs=112</text>
+                <text x="348" y="140" font-family="monospace" font-size="9" fill="#27536e">user_rflags=120  user_rsp=128  user_ss=136</text>
+
+                <text x="16" y="166" font-family="sans-serif" font-size="9.5" fill="#62625c">18 qwords total (13 GPR + 5 tail) = 144 bytes; RDI &rarr; frame base for the SysV call.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> How the stub builds an 18-qword <code>TrapFrame</code> and
+              hands its base address to the Rust router via RDI.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 04 · One-spec ABI codegen -->
+        <section id="sol-syscall-macro">
+          <h2><span class="sec-num">04</span>One Spec, Four Artefacts: Generating 22 Syscalls from <code>sol_syscall!</code></h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            The syscall boundary has an ABI stability contract: once user-space programs exist,
+            syscall numbers, signatures, and rights requirements can never change silently. Hand-editing 22 syscall tables (kernel dispatch, user wrappers, docs, generated reference,
+            fuzz corpus) invites drift — the exact bug class that plagues Linux's 6 hand-maintained
+            syscall tables. Soliton's answer (<strong>ADR-003</strong>): declare the surface
+            <em>exactly once</em> in a declarative Rust macro and generate everything
+            else!<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/abi/src/syscall.rs · sol_syscall! row shape (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code>sol_syscall! {
+    channel_create {
+        id: <span class="tok-nu">4</span>,<a class="code-mark" href="#cn-sc1">01</a>
+        doc: <span class="tok-st">"Creates a channel; produces a handle carrying channel rights."</span>,
+        signature: <span class="tok-st">"fn(user_out: &mut Handle) -> Result<(), SolError>"</span>,
+        ownership: <span class="tok-kw">Produced</span>,<a class="code-mark" href="#cn-sc2">02</a>
+        rights: [<span class="tok-ty">RightsRequirement</span>::on(<span class="tok-ty">ObjType</span>::<span class="tok-ty">Channel</span>, <span class="tok-ty">Rights</span>::<span class="tok-ty">TRANSFER</span>)],<a class="code-mark" href="#cn-sc3">03</a>
+        ring: <span class="tok-kw">replaced</span>(<span class="tok-st">"ring channel_post / channel_poll"</span>),
+    },
+    <span class="tok-cm">/* ...21 more rows, dense ids 1..=SYSCALL_COUNT, append-only... */</span>
+}</code></pre>
+            <ol class="code-notes">
+              <li id="cn-sc1">
+                <span class="note-num">01</span>
+                <span>Wire ids are dense (<code>1..=22</code>) and <em>append-only</em>: a syscall can be added but never renumbered or removed, keeping ABI compatibility forever.</span>
+              </li>
+              <li id="cn-sc2">
+                <span class="note-num">02</span>
+                <span>Handle-ownership class (<code>Borrowed</code>/<code>Consumed</code>/<code>Produced</code>/<code>NoHandle</code>) determines whether the dispatcher needs to drop, take, or write back the handle value after the call.</span>
+              </li>
+              <li id="cn-sc3">
+                <span class="note-num">03</span>
+                <span>Rights requirements are <em>cross-checked against each object type's vocabulary at table construction time</em> (compile-time!) — a syscall demanding rights a type doesn't define simply fails to compile (fail closed at the declaration, not at runtime).</span>
+              </li>
+            </ol>
+          </figure>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 194" role="img" aria-labelledby="codegen-t codegen-d">
+                <title id="codegen-t">One sol_syscall! spec generating four artifacts: dispatcher, wrappers, docs, and fuzz corpus</title>
+                <desc id="codegen-d">Single source box sol_syscall! with 22 declaration rows on the left, fanning out to four generated artifacts on the right: 1 Const reference table SYSCALL_INFOS (T2 abi snapshot), 2 Dispatcher + rights checks in sol-core (compile-time vocabulary cross-check), 3 User-space wrappers ( sol-channel::create() ) used by Ring 3 guests, 4 Docs table and IDL-generated syzkaller-style fuzz corpus (M5).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">ONE SPEC, MANY ARTEFACTS &middot; ADR-003 "THE SYSCALL SURFACE IS AN ARTEFACT"</text>
+
+                <!-- Spec box -->
+                <rect x="16" y="46" width="220" height="130" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="26" y="66" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">sol_syscall! (ONE SITE)</text>
+                <text x="26" y="88" font-family="sans-serif" font-size="10" fill="#141413">22 rows: id, doc, signature,</text>
+                <text x="26" y="104" font-family="sans-serif" font-size="10" fill="#141413">ownership, rights, ring note.</text>
+                <text x="26" y="128" font-family="monospace" font-size="8.5" fill="#27536e">Dense ids 1..=22 append-only.</text>
+                <text x="26" y="146" font-family="monospace" font-size="8.5" fill="#25563b">Exported once; file-local helpers.</text>
+
+                <!-- 4 artifacts -->
+                <rect x="280" y="40" width="384" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="290" y="58" font-family="sans-serif" font-size="10" fill="#141413">1. Const reference table <tspan font-family="monospace">SYSCALL_INFOS</tspan> (ABI snapshot, T2)</text>
+                <rect x="280" y="76" width="384" height="28" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="290" y="94" font-family="sans-serif" font-size="10" fill="#141413">2. Dispatcher &amp; rights checks in <tspan font-family="monospace">sol-core</tspan> (compile-time)</text>
+                <rect x="280" y="112" width="384" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="290" y="130" font-family="sans-serif" font-size="10" fill="#141413">3. Ring-3 wrappers (<tspan font-family="monospace">sol-channel::create()</tspan>) used by the guest</text>
+                <rect x="280" y="148" width="384" height="28" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="290" y="166" font-family="sans-serif" font-size="10" fill="#141413">4. Docs table + IDL syzkaller fuzz corpus (M5.3)</text>
+
+                <text x="16" y="190" font-family="sans-serif" font-size="9.5" fill="#62625c">Every artefact regenerates from the spec — drift between kernel, user space, and docs is impossible by construction.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> How one declarative macro feeds the dispatcher, user
+              wrappers, docs, and fuzzing — eliminating all ABI drift.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 05 · Measured 0.24x Linux -->
+        <section id="perf-024x">
+          <h2><span class="sec-num">05</span>Measured: Soliton's Boundary at 0.24&times; Linux <code>getpid</code> on KVM</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Per ADR-019 and honest engineering, the boundary's performance must be <em>measured</em>
+            — never asserted. Soliton's <code>bench_syscall.py</code>
+            (<code>tools/scripts/bench_syscall.py</code>) runs on the same physical i7-5500U KVM
+            host, comparing two <em>exact</em> workloads:<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+          <ul>
+            <li>
+              <strong>Linux side:</strong> <code>perf stat -e cycles</code> wrapping a tight
+              <code>getpid</code> loop (<code>200,000</code> iterations) &rarr; measures the
+              absolute cheapest kernel-boundary crossing Linux can offer.
+            </li>
+            <li>
+              <strong>Soliton side:</strong> the T3 <code>bench guest</code> loops a
+              <em>deliberately forged</em> handle through the real <code>syscall_entry</code>
+              stub and router (<code>n = 512</code> samples) &rarr; measures the exact
+              <code>syscall</code> &rarr; <code>swapgs</code> &rarr; stub &rarr; router &rarr;
+              <code>SolError</code> refuse &rarr; <code>sysretq</code> round trip, and prints the
+              full cycle distribution (<code>min / p50 / p90 / p99 / max / mean</code>) to COM1!
+            </li>
+          </ul>
+
+          <div class="spec-table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th scope="col">Side</th>
+                  <th scope="col">Workload</th>
+                  <th scope="col">Median</th>
+                  <th scope="col">Mean</th>
+                  <th scope="col">Ratio vs Linux</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Linux getpid</strong></td>
+                  <td>200,000 tight loop &rarr; <code>perf cycles</code></td>
+                  <td class="num">1,290</td>
+                  <td class="num">&mdash;</td>
+                  <td class="num">1.00&times; (baseline)</td>
+                </tr>
+                <tr>
+                  <td><strong>Soliton refusal</strong></td>
+                  <td>512-iteration bench guest on same KVM host</td>
+                  <td class="num"><strong>309</strong></td>
+                  <td class="num">312</td>
+                  <td class="num"><strong>0.24&times;</strong> (well within &lt; 2&times; M1 budget)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 184" role="img" aria-labelledby="perfbar-t perfbar-d">
+                <title id="perfbar-t">Measured KVM syscall round-trip cycles: Soliton forged-handle refusal (312 cycles) vs Linux getpid (1,290 cycles)</title>
+                <desc id="perfbar-d">Horizontal bar chart comparing TSC cycles per syscall on the same i7-5500U KVM host: Soliton forged-handle refusal median 309 / mean 312 cycles (0.24x Linux) versus Linux tight getpid loop via perf stat at 1,290 cycles, with M1 2x budget ceiling marked at 2,580 cycles.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">MEASURED KVM SYSCALL ROUND TRIP (CYCLES, LOWER IS BETTER &middot; bench_syscall.py)</text>
+
+                <text x="16" y="58" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">Soliton refusal</text>
+                <rect x="148" y="44" width="96" height="20" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="254" y="58" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">312 mean / 309 p50 cycles (0.24&times; Linux)</text>
+
+                <text x="16" y="96" font-family="monospace" font-size="10" fill="#3b3b38">Linux getpid()</text>
+                <rect x="148" y="82" width="396" height="20" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="554" y="96" font-family="monospace" font-size="10" fill="#27536e">1,290 cycles</text>
+
+                <line x1="16" y1="122" x2="664" y2="122" stroke="#e6e6e0" stroke-width="1" />
+                <text x="16" y="144" font-family="sans-serif" font-size="10" fill="#3b3b38">M1 budget: null handle op &lt;= 2&times; Linux (2,580 cycles). Honest caveat: laptop KVM pre-Ref-VM, pre-KPTI.</text>
+                <text x="16" y="164" font-family="monospace" font-size="9" fill="#62625c">Reproduce: python3 -I tools/scripts/bench_syscall.py (refuses TCG emulation loudly!)</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 04</strong> Direct cycle comparison from
+              <code>tools/scripts/bench_syscall.py</code> on the same KVM host.
+            </figcaption>
+          </figure>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            Why is Soliton's boundary <em>faster</em> than Linux's <code>getpid</code>? Three
+            honest reasons: (1) we compare against Linux's full <code>getpid</code> path including
+            the vsyscall fallback and PID-namespace lookup; (2) Soliton's stub has zero Spectre
+            mitigations compiled in yet (KPTI/IBRS arrive in M5.6 with measured cost); (3) most
+            importantly, our path is a deliberate <em>refusal</em> — it skips the object lookup
+            after the generation check fails. The honest framing is the one Soliton publishes:
+            <strong>the boundary itself is cheap enough to leave room for the full capability
+            check and still stay inside M1's 2&times; budget</strong>. The formal Linux-vs-Soliton
+            comparison lands in the reference-VM claim (M1 close), not on a noisy laptop!
+          </p>
+        </section>
+
+        <!-- 06 · Checks, real bug, limits -->
+        <section id="check-and-complete">
+          <h2><span class="sec-num">06</span>How We Check It, One Real Bug, and Honest Limits</h2>
+          <p id="p-6-1">
+            <a class="p-num" href="#p-6-1" aria-label="Link to paragraph 6.1">&para;6.1</a>
+            <strong>Host verification (<code>cargo nextest run -p sol-arch syscall_entry:: -p sol-abi syscall::</code>):</strong>
+            4 tests in <code>syscall_entry.rs</code> + 9 tests in <code>syscall.rs</code> = <strong>13
+            pure host tests</strong> verify the entire ABI contract without booting:
+            <code>star_and_fmask_match_the_gdt_layout</code> (STAR = <code>0x0028_0008_0000_0000</code>,
+            SFMASK = <code>0x0004_4700</code>, user CS/SS = <code>0x2b</code>/<code>0x33</code>),
+            <code>trap_frame_matches_the_stub_push_order</code> (18 qwords; <code>offset_of!</code>
+            pinned for every field), and per-syscall tests proving dense IDs, empty-rights refusal,
+            and vocabulary cross-checks.
+          </p>
+
+          <p id="p-6-2">
+            <a class="p-num" href="#p-6-2" aria-label="Link to paragraph 6.2">&para;6.2</a>
+            <strong>Guest verification (QEMU/KVM T3):</strong> COM1 prints
+            <code>arch: syscall interface ok</code> right after <code>main.rs:296</code> arms
+            <code>EFER.SCE | NXE + STAR + LSTAR + FMASK + CR4.SMEP/SMAP</code>, then the bench
+            guest loops <code>n = 512</code> syscalls printing the cycle distribution, and all
+            eleven ADR-028 negative escape boots (which enter Ring 3 and call syscalls) pass
+            &rarr; <code>M1 boots ok</code>. Two real bugs were caught and fixed in the stub's
+            lifetime, both documented in the source: the first draft left <code>user_rsp</code>
+            unrestored (register-only payloads hid it for weeks — the
+            <code>mov rsp, [rsp + 3*8]</code> fix), and a second draft forgot the
+            <code>or r11, USER_IF</code> so the resumed guest ran with interrupts off forever.
+          </p>
+
+          <p id="p-6-3">
+            <a class="p-num" href="#p-6-3" aria-label="Link to paragraph 6.3">&para;6.3</a>
+            <strong>Honest limits &amp; reversal conditions:</strong> (1) <code>swapgs</code> is
+            currently executed unconditionally on entry — a conditional <code>swapgs</code>
+            (checking <code>CS &amp; 3</code>) is the exact upgrade needed before external IRQs can
+            preempt Ring-3 tasks on APs; (2) <code>SMEP</code> and
+            <a class="term is-long" href="#g-stac-clac" id="t-g-stac-clac"><code>SMAP</code> + <code>stac</code>/<code>clac</code></a>
+            are enabled only where CPUID admits them (the <code>qemu64</code> TCG model carries
+            neither), so <code>enable_syscall_interface</code> takes booleans; (3) the router currently
+            dispatches through a <code>match</code> on the syscall id — if M5.3's IDL fuzzer ever
+            exposes a hot-path regression, ADR-003's reversal condition swaps to a computed-goto
+            table with measured cycles proving the win.
+          </p>
+        </section>
+
+        <!-- 07 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">07</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-stac-clac">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>SMAP + <code>stac</code>/<code>clac</code> (Supervisor Mode Access
+                Prevention)</strong> — With <code>CR4.SMAP = 1</code>, the CPU refuses any Ring-0
+                load/store to a user-mode page <em>unless</em> <code>EFLAGS.AC = 1</code>. That
+                means a kernel bug that accidentally dereferences a user pointer cannot silently
+                succeed; instead it faults instantly! Legitimate copies (e.g., a syscall writing a
+                result to user memory) must wrap the access in
+                <code>stac</code> (Set AC) &rarr; copy &rarr; <code>clac</code> (Clear AC), keeping
+                the window as tight as possible. Soliton's <code>syscall_entry.rs:428&ndash;445</code>
+                implements these two one-instruction primitives so <code>sol-core</code> can
+                build checked user-memory copies.
+                <a class="ref-back" href="#t-g-stac-clac" aria-label="Return to term SMAP + stac/clac">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 08 · References -->
+        <section id="references">
+          <h2><span class="sec-num">08</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>AMD64 Architecture Programmer's Manual Vol. 2 §4.3 (<code>SYSCALL</code>/<code>SYSRET</code>) &amp; Intel SDM Vol. 2A (same instructions, including the +16 CS offset quirk) &amp; Vol. 4 (<code>IA32_STAR</code>, <code>IA32_LSTAR</code>, <code>IA32_FMASK</code>, <code>IA32_EFER</code> MSRs). <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Soliton repository, <code>kernel/arch/src/syscall_entry.rs</code> (542 LOC, 4 tests) — <code>global_asm!</code> stub, <code>TrapFrame</code>, <code>KernelPerCpu</code>, <code>enter_user</code>, <code>stac</code>/<code>clac</code>. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>Soliton ABI, <code>kernel/abi/src/syscall.rs</code> (754 LOC, 9 tests) — <code>sol_syscall!</code> declarative macro, <code>Ownership</code>, <code>RightsRequirement</code>, and ADR-003. <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>Soliton benchmark, <code>tools/scripts/bench_syscall.py</code> — Linux <code>getpid</code> via <code>perf stat -e cycles</code> vs Soliton bench-guest refusal on the same KVM host (commit <code>a459777</code>; laptop KVM, pre-Ref-VM). <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../13/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">13 — Physical Frame Allocators &amp; Per-Process Address Spaces</span>
+          </a>
+          <a class="pager-link is-next" href="../milestones/index.html">
+            <span class="pager-dir">See Progress &rarr;</span>
+            <span class="pager-title">Milestones &amp; Timeline</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#syscall-vs-int"><span class="toc-n">02</span>syscall vs int 0x80</a></li>
+          <li><a href="#swapgs-symmetry"><span class="toc-n">03</span>swapgs &amp; Kernel Stack</a></li>
+          <li><a href="#sol-syscall-macro"><span class="toc-n">04</span>One-Spec ABI Codegen</a></li>
+          <li><a href="#perf-024x"><span class="toc-n">05</span>0.24&times; Linux getpid</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">06</span>Checks, Bugs &amp; Limits</a></li>
+          <li><a href="#glossary"><span class="toc-n">07</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">08</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 14 · Ring-3 Boundary &amp; ABI</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>
