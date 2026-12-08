@@ -373,7 +373,10 @@ def _encode_pci_bindings(bind: dict) -> list[str]:
             out.append(f"pci:{vendor:04x}:{device:04x}")
         elif "class" in entry:
             klass = _require_uint(entry, "class", "[bind].pci", _U16_MAX)
-            out.append(f"pci:{vendor:04x}:class:{klass:02x}")
+            # Fixed 4-digit hex like vendor/device: a u16 class is a 4-hex-digit
+            # token (0x0108 -> "0108"); a variable-width :02x would emit the
+            # non-canonical "108" and hash a different identity.
+            out.append(f"pci:{vendor:04x}:class:{klass:04x}")
         else:
             out.append(f"pci:{vendor:04x}")
     return out
@@ -790,6 +793,17 @@ def _selftest_golden(work: Path) -> None:
     assert fields["state_schema"] == "soliton.init.v1"
     assert fields["endpoints"] == ["init.lifecycle"]
     assert fields["bindings"] == []
+
+    # A u16 PCI class formats as fixed 4-digit hex even below 0x1000: the
+    # NVMe base class 0x0108 hashes as "pci:1af4:class:0108", never "108".
+    class_manifest = work / "class-bind.toml"
+    class_manifest.write_text(
+        GOLDEN_TOML + '\n[bind]\npci = [{ vendor = 0x1af4, class = 0x0108 }]\n', encoding="utf-8",
+    )
+    class_blob = compile_file(class_manifest)
+    assert decompile(class_blob)["bindings"] == ["pci:1af4:class:0108"], (
+        f"non-canonical class token: {decompile(class_blob)['bindings']}"
+    )
 
 
 def _selftest_negative_fixtures(work: Path) -> None:
