@@ -16,8 +16,7 @@
 
 use sol_abi::{
     ADMISSION_BUDGET_REFUSED, ARGUMENT_INVALID_FIELD, AUTHORITY_MISSING_CAPABILITY,
-    CompiledManifest, ObjType, PEER_CLOSED, PEER_RESTARTED, RESOURCE_QUOTA_EXHAUSTED,
-    RestartPolicy, Rights, SolError,
+    CompiledManifest, ObjType, PEER_CLOSED, PEER_RESTARTED, RestartPolicy, Rights, SolError,
 };
 use sol_runtime::{AnyHandle, Backend, Channel, Env, Event, Handle, RawHandle};
 
@@ -387,9 +386,12 @@ impl<'m> Component<'m> {
         // The channel is already allocated: if the event refuses (quota),
         // close the occupant end on the way out or the slot leaks and the
         // table wedges for the re-spawn this contract promises.
-        let event_raw = backend.event_create().map_err(|e| {
+        let event_raw = backend.event_create().inspect_err(|_e| {
+            // The channel is already allocated: if the event refuses
+            // (quota), close the occupant end on the way out or the
+            // slot leaks and the table wedges for the re-spawn this
+            // contract promises.
             let _ = backend.handle_close(occupant_end);
-            e
         })?;
         let event = Handle::<Event>::new(event_raw, ObjType::EVENT.default_rights())?;
 
@@ -556,7 +558,7 @@ impl<'m> Component<'m> {
 mod tests {
     use super::*;
     use crate::manifest::ManifestBuf;
-    use sol_abi::{IsolationProfile, MANIFEST_MAGIC, MANIFEST_VERSION};
+    use sol_abi::{IsolationProfile, MANIFEST_MAGIC, MANIFEST_VERSION, RESOURCE_QUOTA_EXHAUSTED};
     use sol_runtime::{DeterministicEnv, HostBackend};
 
     /// Encode a minimal valid record for the component under test (fixture;
