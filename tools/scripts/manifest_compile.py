@@ -574,7 +574,12 @@ def compile_manifest(doc: dict) -> bytes:
 
 
 def decompile(blob: bytes) -> dict:
-    """Decode wire bytes back to canonical fields (fixpoint verifier)."""
+    """Decode wire bytes back to canonical fields (fixpoint verifier).
+
+    Mirrors every check of CompiledManifest::decode (kernel/abi/src/manifest.rs)
+    so the fixpoint in compile_file() cannot bless a record the kernel decoder
+    would refuse, and a host tool calling decompile() directly cannot be fed a
+    malformed wire blob without it naming the refusal."""
     if len(blob) < HEADER_SIZE:
         raise _err(ERR_ARGUMENT_INVALID_FIELD, f"record shorter than the {HEADER_SIZE}-byte header")
     magic, version, isolation, restart_policy, max_restarts, budget_window_ms, backoff_ms, memory_bytes, threads, payload_len, identity = (
@@ -623,16 +628,58 @@ def decompile(blob: bytes) -> dict:
             except struct.error as exc:
                 raise _err(ERR_ARGUMENT_INVALID_FIELD, "truncated table count") from exc
             self.pos += 2
-            return [self.take_str() for _ in range(count)]
+            if count > MAX_TABLE_ENTRIES:
+                raise _err(
+                    ERR_ARGUMENT_INVALID_FIELD,
+                    f"table count {count} above MAX_TABLE_ENTRIES ({MAX_TABLE_ENTRIES})",
+                )
+            entries: list[str] = []
+            seen: set[str] = set()
+            for _ in range(count):
+                entry = self.take_str()
+                if not is_valid_identifier(entry):
+                    raise _err(ERR_ARGUMENT_INVALID_FIELD, f"table entry {entry!r} is not a valid identifier")
+                if entry in seen:
+                    raise _err(ERR_ARGUMENT_INVALID_FIELD, f"table entry {entry!r} is duplicated")
+                seen.add(entry)
+                entries.append(entry)
+            return entries
 
     cursor = Cursor(payload)
+    # Field order and check order mirror kernel/abi/src/manifest.rs:386-418:
+    # a record that fails any of these is malformed, and only a well-formed
+    # record can earn the ADMISSION refusal below.
+    name = cursor.take_str()
+    if not is_valid_identifier(name):
+        raise _err(ERR_ARGUMENT_INVALID_FIELD, f"decoded name {name!r} is not a valid identifier")
+    program = cursor.take_str()
+    if not is_valid_program(program):
+        raise _err(ERR_ARGUMENT_INVALID_FIELD, f"decoded program {program!r} violates ADR-021 naming (soliton-*)")
+    endpoints = cursor.take_table()
+    resources = cursor.take_table()
+    bindings = cursor.take_table()
+    state_schema = cursor.take_str()
+    # The final field must end the payload exactly: trailing bytes would
+    # otherwise ride through under a valid identity_hash.
+    if cursor.pos != len(payload):
+        raise _err(
+            ERR_ARGUMENT_INVALID_FIELD,
+            f"{len(payload) - cursor.pos} trailing payload bytes after state_schema",
+        )
+    # Sandboxed components have no IOMMU domain (ADR-002, ADR-009).
+    if isolation == ISOLATION_PROFILES["sandboxed"] and bindings:
+        raise _err(ERR_ARGUMENT_INVALID_FIELD, 'isolation = "sandboxed" forbids [bind] device bindings')
+    if state_schema and not is_valid_identifier(state_schema):
+        raise _err(ERR_ARGUMENT_INVALID_FIELD, f"decoded state_schema {state_schema!r} is not a valid identifier")
+    if not state_schema:
+        raise _err(ERR_ADMISSION_NO_STATE_TREE, "decoded manifest declares no state tree")
     return {
-        "name": cursor.take_str(),
-        "program": cursor.take_str(),
-        "endpoints": cursor.take_table(),
-        "resources": cursor.take_table(),
-        "bindings": cursor.take_table(),
-        "state_schema": cursor.take_str(),
+        "name": name,
+        "program": program,
+        "endpoints": endpoints,
+        "resources": resources,
+        "bindings": bindings,
+        "state_schema": state_schema,
         "isolation": next(k for k, v in ISOLATION_PROFILES.items() if v == isolation),
         "restart_policy": next(k for k, v in RESTART_POLICIES.items() if v == restart_policy),
         "max_restarts": max_restarts,
@@ -930,6 +977,110 @@ def _selftest_negative_fixtures(work: Path) -> None:
     assert ManifestError(ERR_ARGUMENT_INVALID_FIELD, "").wire_bytes == bytes.fromhex("0500010000000000")
 
 
+def _selftest_decode_fixtures() -> None:
+    """Negative wire fixtures for decompile(): every check of the kernel
+    decoder (kernel/abi/src/manifest.rs:386-418) must fire here too, so a
+    malformed record cannot ride through under a valid identity_hash."""
+
+    def raw_str(s: str) -> bytes:
+        raw = s.encode("utf-8")
+        return struct.pack("<H", len(raw)) + raw
+
+    def raw_table(items: list[str]) -> bytes:
+        return struct.pack("<H", len(items)) + b"".join(raw_str(item) for item in items)
+
+    ok_fields = {
+        "name": "c", "program": "soliton-c", "isolation": "isolated",
+        "restart_policy": "never", "max_restarts": 0, "budget_window_ms": 0,
+        "backoff_ms": 0, "memory_bytes": 1_048_576, "threads": 1,
+    }
+
+    def payload_of(
+        name: str = "c", program: str = "soliton-c", endpoints: list[str] | None = None,
+        resources: list[str] | None = None, bindings: list[str] | None = None,
+        state_schema: str = "soliton.c.v1",
+    ) -> bytes:
+        return (
+            raw_str(name) + raw_str(program)
+            + raw_table(endpoints or []) + raw_table(resources or []) + raw_table(bindings or [])
+            + raw_str(state_schema)
+        )
+
+    def expect_decode_refusal(payload: bytes, fields: dict, code: tuple[int, int], label: str) -> None:
+        blob = build_header(payload, fields) + payload
+        try:
+            decompile(blob)
+        except ManifestError as exc:
+            assert exc.code == code, f"{label}: expected {_CODE_NAMES[code]}, got [{exc.code_name}] {exc}"
+        else:
+            raise AssertionError(f"{label}: malformed wire record must be refused")
+
+    # Positive control: the well-formed twin of every fixture below decodes.
+    ok = decompile(build_header(payload_of(), ok_fields) + payload_of())
+    assert ok["name"] == "c" and ok["state_schema"] == "soliton.c.v1"
+
+    # Trailing bytes after the final field, under a recomputed valid hash.
+    trailing = payload_of() + b"\xde\xad\xbe\xef"
+    expect_decode_refusal(trailing, ok_fields, ERR_ARGUMENT_INVALID_FIELD, "decode-trailing-bytes")
+
+    # Path traversal / NUL in the decoded name.
+    expect_decode_refusal(
+        payload_of(name="../evil\x00"), ok_fields,
+        ERR_ARGUMENT_INVALID_FIELD, "decode-bad-name",
+    )
+
+    # Non-ADR-021 program name.
+    expect_decode_refusal(
+        payload_of(program="not-soliton"), ok_fields,
+        ERR_ARGUMENT_INVALID_FIELD, "decode-bad-program",
+    )
+
+    # Duplicate table entry.
+    expect_decode_refusal(
+        payload_of(endpoints=["ep", "ep"]), ok_fields,
+        ERR_ARGUMENT_INVALID_FIELD, "decode-duplicate-endpoint",
+    )
+
+    # Table count above MAX_TABLE_ENTRIES.
+    expect_decode_refusal(
+        payload_of(endpoints=[f"ep{i}" for i in range(MAX_TABLE_ENTRIES + 1)]),
+        ok_fields, ERR_ARGUMENT_INVALID_FIELD, "decode-table-bounds",
+    )
+
+    # Traversal entry inside a table.
+    expect_decode_refusal(
+        payload_of(endpoints=["../dup"]), ok_fields,
+        ERR_ARGUMENT_INVALID_FIELD, "decode-bad-entry",
+    )
+
+    # Sandboxed with device bindings: structural refusal (no IOMMU domain).
+    sandboxed = {**ok_fields, "isolation": "sandboxed"}
+    expect_decode_refusal(
+        payload_of(bindings=["pci:1af4:1000"]), sandboxed,
+        ERR_ARGUMENT_INVALID_FIELD, "decode-sandboxed-bind",
+    )
+
+    # Structural violation precedes admission: sandboxed + bind + empty
+    # state_schema is ARGUMENT_INVALID_FIELD, not ADMISSION_NO_STATE_TREE
+    # (kernel/abi/src/manifest.rs:2084-2103 pins the same order).
+    expect_decode_refusal(
+        payload_of(bindings=["pci:1af4:1000"], state_schema=""), sandboxed,
+        ERR_ARGUMENT_INVALID_FIELD, "decode-sandboxed-bind-before-admission",
+    )
+
+    # Whitespace-only state_schema is malformed, not merely absent.
+    expect_decode_refusal(
+        payload_of(state_schema="  "), ok_fields,
+        ERR_ARGUMENT_INVALID_FIELD, "decode-ws-state-schema",
+    )
+
+    # Empty state_schema on an otherwise well-formed record: the admission refusal.
+    expect_decode_refusal(
+        payload_of(state_schema=""), ok_fields,
+        ERR_ADMISSION_NO_STATE_TREE, "decode-empty-state-schema",
+    )
+
+
 def _selftest_discovery(work: Path) -> None:
     # Discovery finds real manifests, skips target/ and hidden trees, and
     # check-all's fail-closed rule (zero manifests = failure) holds.
@@ -949,6 +1100,7 @@ def cmd_selftest() -> int:
         work = Path(tmp)
         _selftest_golden(work)
         _selftest_negative_fixtures(work)
+        _selftest_decode_fixtures()
         _selftest_discovery(work / "disc")
     # The repo's own component manifest must compile (schema-drift canary).
     virtio = REPO_ROOT / "system" / "drivers" / "virtio" / "manifest.toml"
@@ -956,7 +1108,7 @@ def cmd_selftest() -> int:
     fields = decompile(blob)
     assert fields["program"] == "soliton-driver-virtio"
     assert fields["state_schema"]
-    print("manifest_compile selftest: OK (BLAKE3 vectors, golden wire parity, negative fixtures, discovery, virtio canary)")
+    print("manifest_compile selftest: OK (BLAKE3 vectors, golden wire parity, negative fixtures, decode fixtures, discovery, virtio canary)")
     return 0
 
 
