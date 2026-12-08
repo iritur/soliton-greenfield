@@ -16,7 +16,8 @@
 
 use sol_abi::{
     ADMISSION_BUDGET_REFUSED, ARGUMENT_INVALID_FIELD, AUTHORITY_MISSING_CAPABILITY,
-    CompiledManifest, ObjType, PEER_CLOSED, PEER_RESTARTED, RestartPolicy, Rights, SolError,
+    CompiledManifest, ObjType, PEER_CLOSED, PEER_RESTARTED, RESOURCE_QUOTA_EXHAUSTED,
+    RestartPolicy, Rights, SolError,
 };
 use sol_runtime::{AnyHandle, Backend, Channel, Env, Event, Handle, RawHandle};
 
@@ -376,18 +377,27 @@ impl<'m> Component<'m> {
                 let _ = backend.handle_close(master);
             }
         }
-        // The epoch bump is the place's own word, written by whoever holds
-        // `&mut Place` — there is no lock and no shared-memory epoch here.
-        place.epoch = place.epoch.saturating_add(1);
-        place.state = PlaceState::Occupied;
-
-        // Bootstrap handle table: control channel, self-signalling event, and
-        // the declared grants.
+        // The fallible backend calls run BEFORE the occupancy mutation: a
+        // quota refusal or any other failure here must leave the place
+        // Empty at its pre-epoch value (the contract above and the AGENTS.md
+        // occupancy model — a transient failure must not wedge the place).
         let (supervisor_end, occupant_end) = backend.channel_create()?;
         let _ = backend.handle_close(supervisor_end);
         let control = Handle::<Channel>::new(occupant_end, ObjType::CHANNEL.vocabulary())?;
-        let event_raw = backend.event_create()?;
+        // The channel is already allocated: if the event refuses (quota),
+        // close the occupant end on the way out or the slot leaks and the
+        // table wedges for the re-spawn this contract promises.
+        let event_raw = backend.event_create().map_err(|e| {
+            let _ = backend.handle_close(occupant_end);
+            e
+        })?;
         let event = Handle::<Event>::new(event_raw, ObjType::EVENT.default_rights())?;
+
+        // The epoch bump is the place's own word, written by whoever holds
+        // `&mut Place` — there is no lock and no shared-memory epoch here.
+        // Every fallible call above has succeeded: the place commits.
+        place.epoch = place.epoch.saturating_add(1);
+        place.state = PlaceState::Occupied;
 
         Ok(Self {
             handles: Handles {
@@ -655,6 +665,49 @@ mod tests {
         let err = Component::bootstrap(&mut place, &backend, manifest, &mut env, grants)
             .expect_err("place already occupied");
         assert_eq!(err, ARGUMENT_INVALID_FIELD.with_detail(0));
+    }
+
+    /// A bootstrap whose backend calls fail mid-way (quota-gated
+    /// channel_create) must leave the place Empty at its PRE-EPOCH value —
+    /// the occupancy mutation happens only after every fallible call
+    /// succeeds. A wedged Occupied place with no occupant would be
+    /// permanent loss from a transient quota condition (the one-way
+    /// recovery was Place::retire).
+    #[test]
+    fn quota_refused_bootstrap_leaves_the_place_empty_and_spawnable() {
+        let buf = ManifestBuf::from_bytes(encode(
+            "svc",
+            "soliton-svc",
+            &["svc.ep"],
+            &["cap.a", "cap.b"],
+        ))
+        .expect("valid");
+        let manifest = buf.decode();
+        // 3-slot table: two grants leave only one free slot, and the
+        // bootstrap's channel_create needs TWO free slots (its + the
+        // event's) — it refuses mid-bootstrap.
+        let backend = HostBackend::with_limits(3, 8, 8, 8).expect("limits");
+        let mut env = DeterministicEnv::new(11, "quota-test");
+        let mut place = Place::new(buf.identity(), &manifest);
+
+        let grants = vec![make_grant(&backend), make_grant(&backend)];
+        let err = Component::bootstrap(&mut place, &backend, manifest, &mut env, grants)
+            .expect_err("the table cannot fit 2 grants + channel + event");
+        assert_eq!(err, RESOURCE_QUOTA_EXHAUSTED.with_detail(3));
+
+        // The contract: the place is Empty at its PRE-EPOCH value — not
+        // Occupied with no occupant, which only retire could undo.
+        assert_eq!(place.state(), PlaceState::Empty);
+        assert_eq!(place.epoch(), 0);
+
+        // The place must be spawnable again — on a fresh backend table
+        // (the saturated 3-slot table cannot fit another needs=2 spawn;
+        // the contract under test is the PLACE's survival, not the table's).
+        let fresh = HostBackend::new();
+        let grants = vec![make_grant(&fresh), make_grant(&fresh)];
+        let _ = Component::bootstrap(&mut place, &fresh, manifest, &mut env, grants)
+            .expect("the place survives a failed bootstrap");
+        assert_eq!(place.state(), PlaceState::Occupied);
     }
 
     #[test]
