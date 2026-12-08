@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Workflow · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="index.html" aria-current="page">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>workflow/index.html</span>
+    </div>
+
+    <header class="article-header is-wide">
+      <p class="eyebrow">Engineering Apparatus · ADR-020 · ADR-024 · ADR-025</p>
+      <h1>Development Workflow</h1>
+      <p class="standfirst">
+        How every change reaches Soliton: isolated worktrees, fail-closed Python hooks, a strict
+        two-language host stack with zero shell scripts, and six tiered verification gates (T0–T5).
+      </p>
+      <div class="article-meta">
+        <span><span class="status-tag is-done">T0–T4 Live · 40-Check T3 KVM Gate</span></span>
+        <span>Source: docs/plan/22-dev-workflow.md</span>
+        <span><a href="../03/index.html">Read Entry 03 &rarr;</a></span>
+      </div>
+    </header>
+
+    <div class="article-grid is-wide">
+      <article class="prose">
+        <!-- 01 · Change Flow -->
+        <section id="flow">
+          <h2><span class="sec-num">01</span>How Work Reaches Main</h2>
+          <p>
+            Every non-trivial change moves through six explicit steps in an isolated git worktree
+            (<code>../soliton-wt/&lt;id&gt;</code>), keeping <code>main</code> clean while
+            parallel agent or human sessions work without colliding.
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 760 154" role="img" aria-labelledby="wf-flow-t wf-flow-d">
+                <title id="wf-flow-t">Soliton six-step change workflow diagram</title>
+                <desc id="wf-flow-d">Six horizontal boxes connected by straight arrows: Intent, Spec or ADR, Plan, Worktree Diff with T0-T2, Independent Review and T3 Merge Gate, and Claimed Result.</desc>
+
+                <!-- Step 1 -->
+                <rect x="14" y="34" width="104" height="62" fill="#fafaf8" stroke="#141413" stroke-width="1.1" />
+                <text x="24" y="54" font-family="monospace" font-size="9.5" fill="#62625c">01</text>
+                <text x="24" y="72" font-family="sans-serif" font-size="12.5" font-weight="600" fill="#141413">Intent</text>
+                <text x="24" y="88" font-family="monospace" font-size="9.5" fill="#62625c">scope &amp; goal</text>
+
+                <!-- Step 2 -->
+                <rect x="139" y="34" width="104" height="62" fill="#fafaf8" stroke="#141413" stroke-width="1.1" />
+                <text x="149" y="54" font-family="monospace" font-size="9.5" fill="#62625c">02</text>
+                <text x="149" y="72" font-family="sans-serif" font-size="12.5" font-weight="600" fill="#141413">Spec / ADR</text>
+                <text x="149" y="88" font-family="monospace" font-size="9.5" fill="#62625c">reversal rule</text>
+
+                <!-- Step 3 -->
+                <rect x="264" y="34" width="104" height="62" fill="#fafaf8" stroke="#141413" stroke-width="1.1" />
+                <text x="274" y="54" font-family="monospace" font-size="9.5" fill="#62625c">03</text>
+                <text x="274" y="72" font-family="sans-serif" font-size="12.5" font-weight="600" fill="#141413">Plan</text>
+                <text x="274" y="88" font-family="monospace" font-size="9.5" fill="#62625c">DAG &amp; gates</text>
+
+                <!-- Step 4 (Active build) -->
+                <rect x="389" y="34" width="108" height="62" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="399" y="54" font-family="monospace" font-size="9.5" fill="#27536e">04 · WORKTREE</text>
+                <text x="399" y="72" font-family="sans-serif" font-size="12.5" font-weight="600" fill="#141413">Diff &amp; T0–T2</text>
+                <text x="399" y="88" font-family="monospace" font-size="9.5" fill="#27536e">commit on T1</text>
+
+                <!-- Step 5 (Review + T3) -->
+                <rect x="518" y="34" width="108" height="62" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="528" y="54" font-family="monospace" font-size="9.5" fill="#25563b">05 · GATE</text>
+                <text x="528" y="72" font-family="sans-serif" font-size="12.5" font-weight="600" fill="#141413">Review + T3</text>
+                <text x="528" y="88" font-family="monospace" font-size="9.5" fill="#25563b">merged tree</text>
+
+                <!-- Step 6 -->
+                <rect x="647" y="34" width="99" height="62" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="657" y="54" font-family="monospace" font-size="9.5" fill="#5e4b27">06</text>
+                <text x="657" y="72" font-family="sans-serif" font-size="12.5" font-weight="600" fill="#141413">Claim</text>
+                <text x="657" y="88" font-family="monospace" font-size="9.5" fill="#5e4b27">reproducible</text>
+
+                <!-- Connectors -->
+                <line x1="118" y1="65" x2="134" y2="65" stroke="#141413" stroke-width="1.1" />
+                <polyline points="130,61 136,65 130,69" fill="none" stroke="#141413" stroke-width="1.1" />
+                <line x1="243" y1="65" x2="259" y2="65" stroke="#141413" stroke-width="1.1" />
+                <polyline points="255,61 261,65 255,69" fill="none" stroke="#141413" stroke-width="1.1" />
+                <line x1="368" y1="65" x2="384" y2="65" stroke="#141413" stroke-width="1.1" />
+                <polyline points="380,61 386,65 380,69" fill="none" stroke="#141413" stroke-width="1.1" />
+                <line x1="497" y1="65" x2="513" y2="65" stroke="#141413" stroke-width="1.1" />
+                <polyline points="509,61 515,65 509,69" fill="none" stroke="#141413" stroke-width="1.1" />
+                <line x1="626" y1="65" x2="642" y2="65" stroke="#141413" stroke-width="1.1" />
+                <polyline points="638,61 644,65 638,69" fill="none" stroke="#141413" stroke-width="1.1" />
+
+                <!-- Bottom rule -->
+                <line x1="14" y1="120" x2="746" y2="120" stroke="#e6e6e0" stroke-width="1" />
+                <text x="14" y="139" font-family="monospace" font-size="10" fill="#62625c">PreToolUse hooks guard every edit &amp; command at 0 s latency; agents propose, never push unapproved.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Workflow 01</strong> Six-stage change path enforced by fail-closed Python hooks
+              and <code>tools/scripts/verify.py</code>.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 02 · T0-T5 Tiers -->
+        <section id="tiers">
+          <h2><span class="sec-num">02</span>Six Verification Tiers (T0–T5)</h2>
+          <p>
+            Cheapest signal runs first and fails fast. <code>verify.py</code> classifies
+            <code>git diff</code> by blast radius so docs edits finish in seconds while kernel or
+            ABI changes automatically trigger full QEMU/KVM and memory-model checks.
+          </p>
+
+          <div class="spec-table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th scope="col">Tier</th>
+                  <th scope="col">Budget</th>
+                  <th scope="col">Trigger</th>
+                  <th scope="col">What Runs</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="num"><strong>T0</strong> · Inner Loop</td>
+                  <td class="num">&le; 5 s</td>
+                  <td>Every edit</td>
+                  <td>Touched <code>fmt</code>/<code>ruff</code>, crate <code>cargo check</code>, focused <code>nextest</code>.</td>
+                </tr>
+                <tr>
+                  <td class="num"><strong>T1</strong> · Pre-Commit</td>
+                  <td class="num">&le; 30 s</td>
+                  <td>Logical commit</td>
+                  <td>Workspace <code>fmt</code>, fast policy lints, affected <code>clippy -D warnings</code> + tests, <code>xtask size</code>.</td>
+                </tr>
+                <tr>
+                  <td class="num"><strong>T2</strong> · PR Fast Gate</td>
+                  <td class="num">1–3 min</td>
+                  <td>PR / handoff</td>
+                  <td>Active policy lints with negative fixtures (<code>xtask lint</code>, <code>lint_no_shell</code>, <code>ci_yaml</code>; expands to all 9 as M1 lands), <code>cargo-deny</code>, workspace tests, and blast-radius <code>Miri</code> / <code>herd7</code> / <code>gungraun</code> / <code>sim</code>.</td>
+                </tr>
+                <tr>
+                  <td class="num"><strong>T3</strong> · Merge KVM</td>
+                  <td class="num">3–10 min</td>
+                  <td>Merged tree</td>
+                  <td>Full T2 + 3 kernel profiles + invalid-profile reject + 11 cap escapes + VT-d + <code>no_skip.txt</code> + mutations.</td>
+                </tr>
+                <tr>
+                  <td class="num"><strong>T4</strong> · Nightly</td>
+                  <td class="num">1–6 h</td>
+                  <td>Scheduled + alarm</td>
+                  <td>Kani/Verus proofs, 10k DST seeds, RedoxFS 1,000 power cuts, <code>debug-kasan</code>, fuzzing, Linux A/B bench.</td>
+                </tr>
+                <tr>
+                  <td class="num"><strong>T5</strong> · Release HIL</td>
+                  <td class="num">4–24 h</td>
+                  <td>Milestone / tag</td>
+                  <td><code>Labgrid</code> bare-metal HIL on Ref A &amp; B, byte-identical images, CTF compat, signed-boot bit-flip check.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 03 · Languages & VM split -->
+        <section id="rules">
+          <h2><span class="sec-num">03</span>Scripting &amp; VM Boundaries</h2>
+          <div class="done-grid">
+            <div class="done-card">
+              <div class="done-card-head">
+                <h3>Python 3 + Thin Rust</h3>
+                <span class="status-tag is-done">ADR-025</span>
+              </div>
+              <ul>
+                <li><strong>Zero <code>.sh</code> scripts</strong> anywhere (enforced by <code>lint_no_shell.py</code>)</li>
+                <li><code>tools/scripts/</code>: isolated <code>python3 -I</code> for QEMU/QMP, GDB, images, hooks, CI</li>
+                <li><code>tools/xtask</code> (&le; 3,100 LOC): profiles, AST lints, ELF <code>size</code>, doctor</li>
+              </ul>
+            </div>
+
+            <div class="done-card">
+              <div class="done-card-head">
+                <h3>QEMU/KVM vs VMware</h3>
+                <span class="status-tag is-now">Binding</span>
+              </div>
+              <ul>
+                <li><strong>QEMU/KVM</strong> (OVMF + QMP + <code>flock</code>): 100% of automated &amp; AI tests</li>
+                <li><strong>VMware</strong> (UEFI <code>.vmdk</code>/<code>.iso</code>): owner's human interactive tests only</li>
+                <li>Parallel worktrees never contend on shared VM slots</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- 04 · Commands -->
+        <section id="commands">
+          <h2><span class="sec-num">04</span>Daily Entry Points</h2>
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>Authoritative host commands</span>
+              <span class="code-lang">CLI</span>
+            </div>
+            <pre><code>python3 -I tools/scripts/verify.py --tier 2       <span class="tok-cm"># full T2 gate (27–30 checks) + no_skip</span>
+python3 -I tools/scripts/setup.py --check         <span class="tok-cm"># host readiness (43 doctor probes)</span>
+cargo xtask lint --selftest                       <span class="tok-cm"># 6 lint families + 14 negative fixtures</span></code></pre>
+          </figure>
+        </section>
+
+        <nav class="post-pager" aria-label="Section navigation">
+          <a class="pager-link" href="../index.html">
+            <span class="pager-dir">&larr; Index</span>
+            <span class="pager-title">Journal Home</span>
+          </a>
+          <a class="pager-link is-next" href="../milestones/index.html">
+            <span class="pager-dir">Milestones &rarr;</span>
+            <span class="pager-title">Visual Progress &amp; Timeline</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Page contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#flow"><span class="toc-n">01</span><span>Change Flow</span></a></li>
+          <li><a href="#tiers"><span class="toc-n">02</span><span>T0–T5 Tiers</span></a></li>
+          <li><a href="#rules"><span class="toc-n">03</span><span>Scripting &amp; VMs</span></a></li>
+          <li><a href="#commands"><span class="toc-n">04</span><span>Commands</span></a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="#main">&uarr; Top of page</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Workflow</span>
+      <span><a href="../index.html">Index</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>

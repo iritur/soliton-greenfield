@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>08 — Interrupts, Exceptions, and Naked Entry Stubs (idt.rs) · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 08 · kernel/arch — Part 3 of 4</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 08 · kernel/arch — Part 3 of 4</p>
+      <h1>Interrupts, Exceptions, and Naked Entry Stubs (<code>idt.rs</code>)</h1>
+      <p class="standfirst">
+        Every CPU fault and hardware event needs somewhere safe to land. Starting from why an
+        ordinary Rust function cannot serve as a raw interrupt target, this tutorial proves the
+        exact 176-byte stack alignment math, walks Soliton's 256 zero-hole IDT gates and stable
+        <code>#[unsafe(naked)]</code> trampoline, and explains why loading the IDT <em>before</em>
+        the GDT makes bring-up triple-fault-proof.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Milestone M1.2 · kernel/arch</span>
+        <span>25 min read</span>
+        <span class="meta-pill">Implemented &amp; Verified</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Catching Every CPU Fault and Hardware Event</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            An operating system cannot run smoothly if it ignores unexpected events. On x86-64,
+            two fundamentally different events abruptly divert the CPU from its current
+            instruction:<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+          </p>
+          <ul>
+            <li>
+              <strong>Synchronous CPU Exceptions (vectors <code>0..=31</code>):</strong> caused
+              directly by the instruction executing right now — dividing by zero (<code>#DE</code>,
+              0), invalid opcode (<code>#UD</code>, 6), double fault (<code>#DF</code>, 8), general
+              protection violation (<code>#GP</code>, 13), or page fault (<code>#PF</code>, 14).
+            </li>
+            <li>
+              <strong>Asynchronous Hardware Interrupts / IRQs (vectors <code>32..=255</code>, i.e.
+              <code>0x20..=0xff</code>):</strong> raised externally by timers, keyboards, disks,
+              network cards, or another CPU core sending an
+              <a class="term" href="#mn-1" id="t-mn-1">Inter-Processor Interrupt (IPI)</a> — arriving
+              between any two instructions whenever <code>RFLAGS.IF = 1</code>.
+            </li>
+          </ul>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>IPI (Inter-Processor Interrupt)</strong> — a
+            message one CPU core sends through its Local APIC to wake, reschedule, or shoot down
+            the TLB of another core. Soliton uses vector <code>0x50</code>.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term IPI">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            When any vector <code>0..=255</code> fires, the CPU indexes the 256-entry
+            <strong>Interrupt Descriptor Table (IDT)</strong> pointed to by <code>IDTR</code>,
+            reads a 16-byte gate descriptor, and jumps to its handler address. As we proved in
+            <a href="../05/index.html#p-4-2">Entry 05 (&para;4.2)</a>, leaving a vector unpopulated
+            is deadly: any fault without a present gate escalates into <code>#DF</code> and then a
+            silent triple-fault reboot. Our job in <code>kernel/arch/src/idt.rs</code> is to build
+            a <strong>zero-hole 256-gate table</strong>, save all CPU state cleanly into one shared
+            Rust dispatcher, acknowledge timer and IPI vectors, and turn fatal exceptions into a
+            readable COM1 crash dump plus QEMU exit code <code>35</code>.
+          </p>
+        </section>
+
+        <!-- 02 · Why an ordinary Rust function CANNOT be an IDT target -->
+        <section id="why-stubs">
+          <h2><span class="sec-num">02</span>What Do We Need? Why You Cannot Point the IDT Straight at a Normal Rust Function</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Beginners always ask: <em>"Why can't I just write <code>extern "C" fn on_timer()</code>
+            and put its function address straight into IDT slot <code>0x20</code>?"</em> Try tracing
+            what would happen on silicon — four separate disasters happen simultaneously:
+          </p>
+          <ol>
+            <li>
+              <strong>Wrong return instruction:</strong> A normal function ends with
+              <code>ret</code> (which pops only <code>RIP</code>). An interrupt MUST end with
+              <code>iretq</code> (which atomically restores all five qwords: <code>RIP</code>,
+              <code>CS</code>, <code>RFLAGS</code>, <code>RSP</code>, and <code>SS</code>!).
+            </li>
+            <li>
+              <strong>Silent register corruption:</strong> Under the System V x86-64 calling
+              convention, a normal function is allowed to overwrite 9 caller-saved registers
+              (<code>RAX, RCX, RDX, RSI, RDI, R8..R11</code>). Because a hardware interrupt can
+              arrive right in the middle of a math calculation, clobbering <code>RAX</code>
+              silently corrupts whatever program was interrupted!
+            </li>
+            <li>
+              <strong>Hardware error-code asymmetry:</strong> Out of the 32 CPU exceptions,
+              <strong>11 push an extra 8-byte error code</strong> on top of the 5-qword frame
+              (<code>{8, 10, 11, 12, 13, 14, 17, 20, 21, 29, 30}</code>), while the other 21 —
+              and all 224 external IRQs — push <em>no</em> error code!
+            </li>
+            <li>
+              <strong>Lost vector identity:</strong> Once the CPU jumps into a handler, it does
+              <em>not</em> tell you in a register which vector number fired!
+            </li>
+          </ol>
+
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            That four-part mismatch explains the classic, universal solution used by Linux
+            (<code>entry_64.S</code>), FreeBSD, xv6 (<code>vectors.pl</code> +
+            <code>alltraps</code>), and Soliton: place a tiny <strong>per-vector assembly
+            stub</strong> at each IDT slot that (a) pushes a dummy <code>0</code> if hardware did
+            not push an error code, (b) pushes its own vector number, and (c) jumps into
+            <strong>one shared trampoline</strong> (<code>isr_common</code>) that saves all 15
+            general-purpose registers, calls one ordinary Rust function
+            <code>isr_dispatcher(&amp;mut IsrFrame)</code>, restores all 15 registers, drops the
+            vector and error code, and executes <code>iretq</code>!<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 286" role="img" aria-labelledby="frame-t frame-d">
+                <title id="frame-t">Exact 176-byte IsrFrame stack layout and 16-byte SysV alignment proof</title>
+                <desc id="frame-d">Step-by-step stack growth from high addresses to low addresses: CPU aligns RSP to 16 bytes then pushes 5 qwords (SS, RSP, RFLAGS, CS, RIP = 40 B); hardware error code or stub dummy 0 (8 B) plus stub vector (8 B) adds 16 B (total 7 qwords = 56 B, RSP mod 16 = 8); isr_common pushes 15 GPRs from RAX down to R15 (120 B), bringing total frame size to 22 qwords = 176 bytes = 11 times 16, landing RSP 16-byte aligned right before calling isr_dispatcher(rdi = rsp).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">EXACT STACK ALIGNMENT PROOF · 176-BYTE IsrFrame AT call isr_dispatcher</text>
+
+                <!-- Stack column (left) -->
+                <rect x="20" y="38" width="240" height="58" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="32" y="57" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">1 · CPU HARDWARE (5 qwords = 40 B)</text>
+                <text x="32" y="74" font-family="monospace" font-size="9.5" fill="#141413">SS, RSP, RFLAGS, CS, RIP</text>
+                <text x="32" y="88" font-family="sans-serif" font-size="9.5" fill="#5e4b27">High addr (CPU aligns RSP first)</text>
+
+                <rect x="20" y="96" width="240" height="46" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="32" y="114" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">2 · STUB NORMALIZES (2 qwords = 16 B)</text>
+                <text x="32" y="131" font-family="monospace" font-size="9.5" fill="#141413">error_code (hw or 0), vector</text>
+
+                <rect x="20" y="142" width="240" height="74" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="32" y="161" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">3 · isr_common (15 GPRs = 120 B)</text>
+                <text x="32" y="178" font-family="monospace" font-size="9.5" fill="#141413">RAX, RCX, RDX, RBX, RBP, RSI, RDI,</text>
+                <text x="32" y="194" font-family="monospace" font-size="9.5" fill="#141413">R8..R14, R15  &larr; RSP / RDI points here</text>
+                <text x="32" y="209" font-family="sans-serif" font-size="9.5" fill="#25563b">Low addr = &amp;mut IsrFrame (0..176)</text>
+
+                <!-- Arrow down showing stack growth -->
+                <line x1="274" y1="44" x2="274" y2="210" stroke="#141413" stroke-width="1.1" />
+                <polygon points="274,216 270,208 278,208" fill="#141413" />
+                <text x="282" y="132" font-family="monospace" font-size="9" fill="#62625c">stack</text>
+                <text x="282" y="144" font-family="monospace" font-size="9" fill="#62625c">grows</text>
+                <text x="282" y="156" font-family="monospace" font-size="9" fill="#62625c">down</text>
+
+                <!-- Right proof panel -->
+                <rect x="332" y="38" width="332" height="178" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="346" y="58" font-family="monospace" font-size="10" font-weight="600" fill="#141413">ARITHMETIC PROOF (SysV x86-64 ABI)</text>
+                <line x1="346" y1="66" x2="650" y2="66" stroke="#e6e6e0" stroke-width="1" />
+                <text x="346" y="86" font-family="sans-serif" font-size="11" fill="#141413">CPU guarantees RSP is 16-B aligned before push:</text>
+                <text x="346" y="106" font-family="monospace" font-size="10" fill="#5e4b27">After 5 hw qwords (40 B): RSP &equiv; 8 (mod 16)</text>
+                <text x="346" y="126" font-family="monospace" font-size="10" fill="#27536e">After err + vec (+16 B):  RSP &equiv; 8 (mod 16)</text>
+                <text x="346" y="146" font-family="monospace" font-size="10" fill="#25563b">After 15 GPRs (+120 B):   RSP &equiv; 0 (mod 16)!</text>
+                <line x1="346" y1="158" x2="650" y2="158" stroke="#e6e6e0" stroke-width="1" />
+                <text x="346" y="178" font-family="monospace" font-size="10" font-weight="600" fill="#141413">Total: 5 + 2 + 15 = 22 qwords = 176 bytes</text>
+                <text x="346" y="196" font-family="monospace" font-size="10" fill="#25563b">176 = 11 &times; 16 &rarr; exact SysV alignment at call!</text>
+
+                <text x="16" y="246" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Why stubs use jmp isr_common (never call): call pushes an extra 8-B return address, breaking offsets &amp; alignment.</text>
+                <text x="16" y="266" font-family="monospace" font-size="9" fill="#62625c">On return: pop 15 GPRs, add rsp, 16 (drop vector + error_code), iretq (pops 5 hw qwords cleanly).</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> Exact stack arithmetic proving why 17 software pushes (2
+              stub + 15 trampoline) land <code>RSP</code> cleanly on a 16-byte boundary before
+              calling Rust's <code>isr_dispatcher</code>.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · Why Soliton owns naked stubs instead of x86-interrupt -->
+        <section id="why-naked">
+          <h2><span class="sec-num">03</span>Why Owned <code>#[unsafe(naked)]</code> Stubs Instead of <code>extern "x86-interrupt"</code>?</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            In the Rust ecosystem, the popular <code>x86_64</code> crate, Redox, and Theseus rely
+            on RFC 2203's <code>extern "x86-interrupt"</code> calling convention, where the
+            compiler emits the register saves and <code>iretq</code> automatically.<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+            That convenience is genuinely appealing for teaching demos — so why does Soliton write
+            its own <a class="term" href="#mn-2" id="t-mn-2">naked trampoline</a> instead? Three
+            decisive engineering reasons:
+          </p>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>Naked function (<code>#[unsafe(naked)]</code>)</strong>
+            — a Rust function (stabilized in Rust 1.88) emitted with zero compiler prologue or
+            epilogue, containing strictly one <code>naked_asm!</code> block.
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term naked trampoline">&hookleftarrow;</a>
+          </aside>
+          <ol>
+            <li>
+              <strong>100% Stable Rust source (ADR-006):</strong> <code>abi_x86_interrupt</code>
+              requires a nightly feature gate, whereas <code>#[unsafe(naked)]</code> +
+              <code>naked_asm!</code> has been <strong>stable Rust since 1.88</strong>!
+            </li>
+            <li>
+              <strong>One unified dispatcher:</strong> All 256 vectors funnel through one Rust
+              function (<code>isr_dispatcher</code>), keeping fatal serial logging, CR2 inspection,
+              and LAPIC acknowledgement in a single audited place.
+            </li>
+            <li>
+              <strong>Explicit, host-tested frame layout:</strong> Our 176-byte
+              <code>#[repr(C)] IsrFrame</code> matches the 15 push instructions byte for byte and
+              is pinned by <code>offset_of!</code> host unit tests rather than trusting opaque
+              compiler prologues.
+            </li>
+          </ol>
+        </section>
+
+        <!-- 04 · Real Soliton realization: 16-byte gate + 256 zero-hole table + trampoline -->
+        <section id="real-code">
+          <h2><span class="sec-num">04</span>What Result We Build: 16-Byte Gates, 256 Zero-Hole Slots, and Real <code>idt.rs</code></h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Each of the 256 IDT entries is a 16-byte <strong>Interrupt Gate</strong>
+            (<code>256 &times; 16 = 4,096 bytes = one 4 KiB page</code>, <code>limit = 4095</code>).
+            Just like the 16-byte TSS descriptor in <a href="../06/index.html#p-2-2">Entry 06</a>,
+            x86-64 splits the 64-bit handler address across three fields (bits <code>0..15</code>,
+            <code>16..31</code>, and <code>32..63</code>), packs the kernel code selector
+            <code>0x08</code>, a 3-bit <code>IST</code> index (<code>1</code> for vector 8
+            <code>#DF</code>, <code>0</code> for all others), and attribute byte
+            <code>0x8E</code> (<a class="term is-long" href="#g-gate-types" id="t-g-gate-types">Present, DPL 0, 64-bit Interrupt Gate</a>
+            — which automatically clears <code>RFLAGS.IF</code> on entry so nested hardware IRQs
+            cannot re-enter the trampoline!):
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 232" role="img" aria-labelledby="gate-t gate-d">
+                <title id="gate-t">16-byte x86-64 IDT Gate Descriptor format and Soliton 256-vector allocation map</title>
+                <desc id="gate-d">Top: 16-byte IDT gate split into low 8 bytes (offset 0..15, selector 0x08, IST 0..7, type_attr 0x8E, offset 16..31) and high 8 bytes (offset 32..63 and reserved zero). Bottom: Soliton 256-vector map showing 0..31 exceptions (vector 8 armed with IST1), 0x20 LAPIC timer, 0x50 LAPIC IPI wake vector, and all remaining external slots mapped to external_stub for zero holes.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">16-BYTE IDT GATE DESCRIPTOR · INTEL SDM VOL. 3A §6.14.1</text>
+
+                <!-- Low 8 bytes -->
+                <rect x="16" y="36" width="110" height="44" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="71" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">addr[0..15]</text>
+                <text x="71" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">bytes 0..1</text>
+
+                <rect x="126" y="36" width="96" height="44" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="174" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">CS = 0x08</text>
+                <text x="174" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">bytes 2..3</text>
+
+                <rect x="222" y="36" width="60" height="44" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="252" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">IST</text>
+                <text x="252" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">byte 4</text>
+
+                <rect x="282" y="36" width="76" height="44" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="320" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">0x8E</text>
+                <text x="320" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">byte 5</text>
+
+                <rect x="358" y="36" width="104" height="44" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="410" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">addr[16..31]</text>
+                <text x="410" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">bytes 6..7</text>
+
+                <!-- High 8 bytes -->
+                <rect x="470" y="36" width="114" height="44" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="527" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">addr[32..63]</text>
+                <text x="527" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">bytes 8..11</text>
+
+                <rect x="584" y="36" width="80" height="44" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="624" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">zero</text>
+                <text x="624" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">bytes 12..15</text>
+
+                <!-- 256-vector map -->
+                <text x="16" y="116" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">SOLITON 256-VECTOR TABLE · ZERO UNPOPULATED HOLES (HEAD 324afb4)</text>
+
+                <rect x="16" y="130" width="210" height="58" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="26" y="149" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">0..=31 · CPU EXCEPTIONS</text>
+                <text x="26" y="166" font-family="sans-serif" font-size="10.5" fill="#141413">exc_de_0 .. exc_res_31</text>
+                <text x="26" y="180" font-family="monospace" font-size="9" fill="#5e4b27">Vector 8 (#DF) uses IST1!</text>
+
+                <rect x="236" y="130" width="136" height="58" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="246" y="149" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">0x20 · TIMER</text>
+                <text x="246" y="166" font-family="sans-serif" font-size="10.5" fill="#141413">lapic_timer_stub</text>
+                <text x="246" y="180" font-family="monospace" font-size="9" fill="#27536e">count + LAPIC EOI</text>
+
+                <rect x="382" y="130" width="132" height="58" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="392" y="149" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">0x50 · SMP IPI</text>
+                <text x="392" y="166" font-family="sans-serif" font-size="10.5" fill="#141413">lapic_ipi_stub</text>
+                <text x="392" y="180" font-family="monospace" font-size="9" fill="#25563b">cross-CPU wake</text>
+
+                <rect x="524" y="130" width="140" height="58" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="534" y="149" font-family="monospace" font-size="10" font-weight="600" fill="#141413">ALL OTHER 222</text>
+                <text x="534" y="166" font-family="sans-serif" font-size="10.5" fill="#141413">external_stub</text>
+                <text x="534" y="180" font-family="monospace" font-size="9" fill="#62625c">stray IRQ &rarr; EOI</text>
+
+                <text x="16" y="216" font-family="monospace" font-size="9" fill="#62625c">Count check: 32 exceptions + 1 timer (0x20) + 1 IPI (0x50) + 222 stray = 256 gates (4,096 B, limit = 4095).</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> The 16-byte gate encoding and Soliton's complete 256-gate
+              vector table (updated with vector <code>0x50</code> for 8-core SMP IPIs).
+            </figcaption>
+          </figure>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            Read the real stub macros and shared trampoline from <code>kernel/arch/src/idt.rs</code>
+            — notice how tiny and crystal-clear the naked assembly stays:<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/idt.rs · lines 288–316 &amp; 370–392 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code><span class="tok-kw">macro_rules!</span> entry_no_err {<a class="code-mark" href="#cn-a1">01</a>
+    ($name:ident, $vector:expr) =&gt; {
+        <span class="tok-kw">#[unsafe(naked)]</span>
+        <span class="tok-kw">extern</span> <span class="tok-st">"sysv64"</span> <span class="tok-kw">fn</span> $name() {
+            core::arch::naked_asm!(
+                <span class="tok-st">"push 0"</span>,
+                <span class="tok-st">"push {vec}"</span>,
+                <span class="tok-st">"jmp {common}"</span>,
+                vec = <span class="tok-kw">const</span> $vector,
+                common = <span class="tok-kw">sym</span> isr_common,
+            );
+        }
+    };
+}
+
+<span class="tok-kw">macro_rules!</span> entry_with_err {<a class="code-mark" href="#cn-a2">02</a>
+    ($name:ident, $vector:expr) =&gt; {
+        <span class="tok-kw">#[unsafe(naked)]</span>
+        <span class="tok-kw">extern</span> <span class="tok-st">"sysv64"</span> <span class="tok-kw">fn</span> $name() {
+            core::arch::naked_asm!(
+                <span class="tok-st">"push {vec}"</span>,
+                <span class="tok-st">"jmp {common}"</span>,
+                vec = <span class="tok-kw">const</span> $vector,
+                common = <span class="tok-kw">sym</span> isr_common,
+            );
+        }
+    };
+}
+
+<span class="tok-kw">#[unsafe(naked)]</span>
+<span class="tok-kw">extern</span> <span class="tok-st">"sysv64"</span> <span class="tok-kw">fn</span> isr_common() {<a class="code-mark" href="#cn-a3">03</a>
+    core::arch::naked_asm!(
+        <span class="tok-st">"push rax"</span>, <span class="tok-st">"push rcx"</span>, <span class="tok-st">"push rdx"</span>, <span class="tok-st">"push rbx"</span>, <span class="tok-st">"push rbp"</span>,
+        <span class="tok-st">"push rsi"</span>, <span class="tok-st">"push rdi"</span>, <span class="tok-st">"push r8"</span>,  <span class="tok-st">"push r9"</span>,  <span class="tok-st">"push r10"</span>,
+        <span class="tok-st">"push r11"</span>, <span class="tok-st">"push r12"</span>, <span class="tok-st">"push r13"</span>, <span class="tok-st">"push r14"</span>, <span class="tok-st">"push r15"</span>,
+        <span class="tok-st">"mov rdi, rsp"</span>,
+        <span class="tok-st">"call {dispatcher}"</span>,
+        <span class="tok-cm">/* ... pop r15..rax, add rsp, 16, iretq ... */</span></code></pre>
+            <ol class="code-notes">
+              <li id="cn-a1">
+                <span class="note-num">01</span>
+                <span>For the 21 exceptions without a hardware error code (plus timer, IPI, and stray IRQs), pushing a synthetic <code>0</code> equalizes stack depth with error-code exceptions before jumping to <code>isr_common</code>.</span>
+              </li>
+              <li id="cn-a2">
+                <span class="note-num">02</span>
+                <span>For the 11 exceptions where hardware already pushed an error code (<code>#DF</code>, <code>#GP</code>, <code>#PF</code>, etc.), the stub pushes only the vector number and jumps straight into the same trampoline.</span>
+              </li>
+              <li id="cn-a3">
+                <span class="note-num">03</span>
+                <span>Saving all 15 GPRs in reverse struct order builds a valid 176-byte <code>#[repr(C)] IsrFrame</code> right at <code>RSP</code>; <code>mov rdi, rsp</code> hands that exact pointer as the first SysV argument to <code>isr_dispatcher</code>.</span>
+              </li>
+            </ol>
+          </figure>
+
+          <p id="p-4-3">
+            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
+            What happens inside <code>isr_dispatcher</code>? If <code>vector &gt;= 0x20</code>, it
+            counts ticks (<code>0x20</code>) or IPIs (<code>0x50</code>), safely calls
+            <code>ack_timer_stub()</code> (which is a safe no-op if the LAPIC has not been mapped
+            yet during early boot!), and returns cleanly to <code>iretq</code>. If
+            <code>vector &lt; 32</code> (a fatal CPU exception), it reads <code>CR2</code> first on
+            <code>#PF</code>, prints the exact vector and error code on COM1, and writes
+            <code>0x11</code> to QEMU's <code>isa-debug-exit</code> port <code>0xf4</code> —
+            yielding process exit code <code>(0x11 &lt;&lt; 1) | 1 = 35</code> so automated CI sees
+            an immediate, named crash instead of hanging!
+          </p>
+        </section>
+
+        <!-- 05 · Verification & completeness -->
+        <section id="check-and-complete">
+          <h2><span class="sec-num">05</span>How We Check It &amp; How We Know It Is Complete</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Run <code>cargo nextest run -p sol-arch idt::</code> on your host: <strong>10 unit
+            tests</strong> verify the 16-byte gate bit packing and round-trip address reassembly
+            across canonical higher-half pointers, the 4,096-byte table size and <code>4095</code>
+            limit, the exact 11-vector error-code set, every field offset of the 176-byte
+            <code>IsrFrame</code> via <code>offset_of!</code>, and that vector 8 (<code>#DF</code>)
+            carries <code>IST = 1</code> while every other slot carries <code>IST = 0</code>.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
+            In QEMU/KVM, <code>arch: idt ok</code> confirms <code>lidt</code> succeeded before the
+            GDT swap, and all 8 cores share the read-only IDT via <code>load_idt_register()</code>
+            during SMP bring-up, receiving live timer (<code>0x20</code>) and IPI
+            (<code>0x50</code>) interrupts.
+          </p>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            <strong>Honest limits &amp; source transparency:</strong> Two details in
+            <code>idt.rs</code> are worth flagging candidly: (1) the top module doc comment
+            (<code>idt.rs:4–6</code>) and a comment inside <code>isr_dispatcher</code>
+            (<code>idt.rs:257–267</code>) still carry pre-SMP notes about <code>x86-interrupt</code>
+            and GS attribution (AP attribution has since moved GS-free via LAPIC ID in commit
+            <code>a216031</code>); and (2) conditional <code>swapgs</code> on interrupts arriving
+            from Ring 3 (checking <code>CS &amp; 3 == 3</code> in the hardware frame) is the exact
+            upgrade needed before external IRQs preempt Ring-3 user tasks on APs. With exceptions
+            and interrupts safe, <a href="../09/index.html">Entry 09</a> completes our
+            <code>kernel/arch</code> quartet with hardware timekeeping: TSC, CPUID Leaf 0x15, and
+            overflow-proof deadline math.
+          </p>
+        </section>
+
+        <!-- 06 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">06</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-gate-types">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Interrupt Gate (<code>0x8E</code>) vs Trap Gate (<code>0x8F</code>)</strong>
+                — In byte 5 of a 64-bit IDT descriptor, bit 7 is Present (<code>1</code>), bits
+                6..5 are DPL (<code>0</code> = Ring 0 only, stopping user software from calling
+                <code>int 0x20</code> to spoof a timer interrupt!), bit 4 is <code>0</code>
+                (system), and bits 3..0 select gate type: <code>0xE</code> (<code>0b1110</code>) is
+                an <strong>Interrupt Gate</strong> and <code>0xF</code> (<code>0b1111</code>) is a
+                <strong>Trap Gate</strong>. The single difference is crucial: an Interrupt Gate
+                atomically clears <code>RFLAGS.IF</code> when entering the handler (preventing a
+                second IRQ from nesting on top of our early trampoline), whereas a Trap Gate leaves
+                <code>IF</code> untouched. Soliton uses <code>0x8E</code> everywhere in early boot
+                so interrupt entry is strictly non-reentrant until kernel locks and per-CPU stacks
+                explicitly allow preemption.
+                <a class="ref-back" href="#t-g-gate-types" aria-label="Return to term interrupt gate">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 07 · References -->
+        <section id="references">
+          <h2><span class="sec-num">07</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Intel SDM Vol. 3A Ch. 6 "Interrupt and Exception Handling" (§6.13 error-code table, §6.14.1 64-bit IDT gates, §6.14.2 16-byte stack alignment). <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Linux <code>arch/x86/entry/entry_64.S</code> (<code>idtentry</code> macro), FreeBSD amd64 exception stubs, and MIT xv6 <code>vectors.pl</code> / <code>trapasm.S</code> — unified trampoline pattern. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>Rust RFC 2203 (<code>abi_x86_interrupt</code>) and Rust 1.88 release notes (stabilization of <code>#[unsafe(naked)]</code> and <code>naked_asm!</code>). <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>Soliton repository, <code>kernel/arch/src/idt.rs</code> (663 LOC, 10 host tests) and <code>kernel/arch/src/main.rs:203–212</code> (IDT-before-GDT boot order). <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../07/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">07 — Virtual Memory and Four-Level Paging (paging.rs)</span>
+          </a>
+          <a class="pager-link is-next" href="../09/index.html">
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">09 — Hardware Timekeeping: TSC, CPUID 0x15 &amp; Deadlines</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#why-stubs"><span class="toc-n">02</span>Why Stubs &amp; 176-B Frame</a></li>
+          <li><a href="#why-naked"><span class="toc-n">03</span>Why Owned Naked Stubs?</a></li>
+          <li><a href="#real-code"><span class="toc-n">04</span>256 Gates &amp; Real idt.rs</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">05</span>Checks &amp; Honest Limits</a></li>
+          <li><a href="#glossary"><span class="toc-n">06</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">07</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 08 · kernel/arch Part 3</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>

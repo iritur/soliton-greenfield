@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>05 — x86-64 Foundations, Part 2: Memory, Interrupts, Timers, and How Hardware Structures Connect · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 05 · x86-64 Foundations — Part 2 of 2</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 05 · Architecture Background — Part 2 of 2</p>
+      <h1>x86-64 Foundations, Part 2: Memory, Interrupts, Timers, and How Hardware Structures Connect</h1>
+      <p class="standfirst">
+        Does every operating system have to start with a Global Descriptor Table? No — and seeing
+        why separates universal OS physics from x86-64 hardware wiring. This lecture maps the exact
+        relationships between GDT, TSS, IDT, Page Tables, LAPIC, TSC, and syscalls, then walks
+        Soliton's real <code>main.rs</code> bring-up sequence so Entries 06–09 fit into one clear
+        mental blueprint.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Track · x86-64 Foundations · M1.2 Map</span>
+        <span>23 min read</span>
+        <span class="meta-pill">Architecture &amp; Boot Sequence</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="does-every-os-start-with-gdt">
+          <h2><span class="sec-num">01</span>Does Every OS Start With the GDT? Separating Universal Jobs from x86-64 Wiring</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            A sharp student looking at early kernel code asks: <em>"Does every operating system in
+            the world start by building a GDT? Or is there something more fundamental underneath?"</em>
+            The answer is liberating: <strong>no, the GDT is strictly an x86-64 historical
+            artifact</strong> — neither RISC-V nor ARM64 has a GDT or a TSS! What <em>is</em>
+            universal across every processor family is a set of five physical jobs a kernel must
+            establish in the first milliseconds after boot:<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+          </p>
+
+          <div class="spec-table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th scope="col">Universal Early-Boot Job</th>
+                  <th scope="col">x86-64 Mechanism (Soliton)</th>
+                  <th scope="col">RISC-V (Sv39/Sv48)</th>
+                  <th scope="col">ARM64 (AArch64)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>1. Early diagnostic output</strong> (don't boot blind)</td>
+                  <td>COM1 UART 16550 (<code>0x3f8</code>) + GOP framebuffer</td>
+                  <td>SBI console / 16550 MMIO UART</td>
+                  <td>PL011 MMIO UART + GOP</td>
+                </tr>
+                <tr>
+                  <td><strong>2. Catch CPU faults &amp; IRQs</strong></td>
+                  <td><strong>IDT</strong> (256 16-byte gates via <code>lidt</code>)</td>
+                  <td><code>stvec</code> CSR (single trap handler address)</td>
+                  <td><code>VBAR_EL1</code> (16-slot vector table)</td>
+                </tr>
+                <tr>
+                  <td><strong>3. Privilege state &amp; Ring-0 stack</strong></td>
+                  <td><strong>GDT</strong> (selectors) + <strong>TSS</strong> (<code>RSP0</code>, <code>IST1</code>)</td>
+                  <td><code>sstatus.SPP</code> + <code>sscratch</code> CSR</td>
+                  <td><code>SPSR_EL1</code> + banked <code>SP_EL1</code></td>
+                </tr>
+                <tr>
+                  <td><strong>4. Virtual memory &amp; isolation</strong></td>
+                  <td><strong>4-level page tables</strong> rooted in <code>CR3</code></td>
+                  <td>3- or 4-level tables rooted in <code>satp</code></td>
+                  <td><code>TTBR0_EL1</code> (user) &amp; <code>TTBR1_EL1</code> (kernel)</td>
+                </tr>
+                <tr>
+                  <td><strong>5. Monotonic time &amp; preemption</strong></td>
+                  <td><strong>TSC</strong> (<code>rdtsc</code>) + <strong>LAPIC</strong> timer (MSR <code>0x6E0</code>)</td>
+                  <td><code>time</code> CSR + <code>stimecmp</code> (Sstc)</td>
+                  <td>Generic Timer (<code>CNTVCT_EL0</code> / <code>CNTP_CVAL</code>)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            Seeing those three columns side by side dissolves half the mystery of OS development.
+            Every kernel — whether xv6 on RISC-V, Linux on ARM64, or Soliton on x86-64 — solves
+            the <strong>exact same five problems</strong> at bring-up. On x86-64, problem #3
+            (privilege levels and kernel trap stacks) happens to be wired through the GDT and TSS
+            because of the 80286→AMD64 lineage we traced in
+            <a href="../04/index.html#p-2-3">Entry 04 (&para;2.3–&para;2.4)</a>. And even on x86-64,
+            Soliton does <strong>not</strong> start with the GDT first! Before touching the GDT,
+            Soliton brings up serial output, checks CPU capabilities with <code>CPUID</code>, and
+            installs the <strong>IDT first</strong> — for a safety reason we will prove in
+            Section 04.
+          </p>
+        </section>
+
+        <!-- 02 · Master Hardware Structure Connection Map -->
+        <section id="connection-map">
+          <h2><span class="sec-num">02</span>The Master Connection Graph: How CPU &amp; Memory Structures Wire Together</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Students often study the GDT, IDT, TSS, page tables, and Local APIC as five separate
+            islands and get lost when they try to debug a real crash. In reality, the CPU chains
+            them together with direct hardware pointers. Study Figure 01 slowly — every arrow is a
+            real lookup performed automatically by silicon circuitry:<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 356" role="img" aria-labelledby="conn-t conn-d">
+                <title id="conn-t">Master hardware dependency graph connecting CR3/Paging, IDT, GDT, TSS/IST1, LAPIC, TSC, and Syscall MSRs</title>
+                <desc id="conn-d">Central CPU core register strip (IDTR, GDTR, TR, CR3, MSR 0x6E0, STAR/LSTAR) pointing to the exact memory tables they govern: IDTR points to 256-gate IDT, whose gates reference CS selector 0x08 in GDT and IST1 in TSS; GDTR points to 7-entry GDT, whose slot 3-4 points to the 104-byte TSS and slots 5-6 serve sysretq; TSS holds RSP0 and IST1 pointing to the 16 KiB DoubleFaultStack; CR3 points to the 4-level page-table tree translating every virtual address; LAPIC raises vector 0x20/0x50 into the IDT when TSC reaches MSR 0x6E0.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">THE LIVING x86-64 MACHINE · HOW EVERY STRUCTURE POINTS TO ITS NEIGHBOURS</text>
+
+                <!-- Top row: CPU Core Registers -->
+                <rect x="16" y="34" width="648" height="44" fill="#fafaf8" stroke="#141413" stroke-width="1.2" />
+                <text x="28" y="51" font-family="monospace" font-size="9.5" font-weight="600" fill="#62625c">CPU CORE REGISTERS:</text>
+                <text x="172" y="51" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">IDTR</text>
+                <text x="266" y="51" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">GDTR / TR</text>
+                <text x="394" y="51" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">CR3</text>
+                <text x="486" y="51" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">MSR 0x6E0 / STAR</text>
+                <text x="28" y="69" font-family="sans-serif" font-size="10" fill="#62625c">Every pointer lookup below goes through CR3 paging (except CR3 itself, which holds a physical frame address).</text>
+
+                <!-- Vertical arrows down from CPU regs -->
+                <line x1="110" y1="78" x2="110" y2="108" stroke="#27536e" stroke-width="1.2" />
+                <polygon points="110,112 106,105 114,105" fill="#27536e" />
+                <line x1="305" y1="78" x2="305" y2="108" stroke="#27536e" stroke-width="1.2" />
+                <polygon points="305,112 301,105 309,105" fill="#27536e" />
+                <line x1="556" y1="78" x2="556" y2="108" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="556,112 552,105 560,105" fill="#25563b" />
+
+                <!-- Box A: IDT (Entry 08) -->
+                <rect x="16" y="114" width="188" height="92" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="26" y="132" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">IDT (Entry 08)</text>
+                <text x="26" y="149" font-family="sans-serif" font-size="10.5" fill="#141413">256 gates (4,096 bytes)</text>
+                <text x="26" y="165" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Each gate names:</text>
+                <text x="26" y="180" font-family="monospace" font-size="9.5" fill="#27536e">&bull; CS selector (0x08)</text>
+                <text x="26" y="195" font-family="monospace" font-size="9.5" fill="#27536e">&bull; IST index (1 for #DF)</text>
+
+                <!-- Arrow IDT -> GDT (selector 0x08) -->
+                <line x1="204" y1="150" x2="222" y2="150" stroke="#141413" stroke-width="1.1" />
+                <polygon points="226,150 220,146 220,154" fill="#141413" />
+
+                <!-- Box B: GDT (Entry 06) -->
+                <rect x="228" y="114" width="196" height="92" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="238" y="132" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">GDT (Entry 06)</text>
+                <text x="238" y="149" font-family="sans-serif" font-size="10.5" fill="#141413">7 slots (64 bytes, per-CPU)</text>
+                <text x="238" y="165" font-family="monospace" font-size="9.5" fill="#141413">0x08/0x10: Ring 0 CS/DS</text>
+                <text x="238" y="180" font-family="monospace" font-size="9.5" fill="#25563b">0x18 (2 slots): TSS desc</text>
+                <text x="238" y="195" font-family="monospace" font-size="9.5" fill="#5e4b27">0x28/0x30: Ring 3 CS/SS</text>
+
+                <!-- Box C: 4-Level Page Tables (Entry 07) -->
+                <rect x="448" y="114" width="216" height="92" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="458" y="132" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">4-LEVEL PAGING (Entry 07)</text>
+                <text x="458" y="149" font-family="monospace" font-size="9.5" fill="#141413">PML4 &rarr; PDPT &rarr; PD &rarr; PT</text>
+                <text x="458" y="166" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Translates every VA to PA;</text>
+                <text x="458" y="182" font-family="sans-serif" font-size="10.5" fill="#3b3b38">enforces R/W, USER, NX;</text>
+                <text x="458" y="198" font-family="sans-serif" font-size="10.5" fill="#25563b">bad access raises #PF &rarr; IDT</text>
+
+                <!-- Arrow GDT -> TSS -->
+                <line x1="326" y1="206" x2="326" y2="236" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="326,240 322,233 330,233" fill="#25563b" />
+
+                <!-- Box D: LAPIC + TSC (Entry 09) -->
+                <rect x="16" y="242" width="188" height="86" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="26" y="260" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">TSC &amp; LAPIC (Entry 09)</text>
+                <text x="26" y="277" font-family="sans-serif" font-size="10.5" fill="#141413">TSC counts cycles; LAPIC</text>
+                <text x="26" y="292" font-family="sans-serif" font-size="10.5" fill="#141413">mapped via HHDM 0xfee00000.</text>
+                <text x="26" y="310" font-family="monospace" font-size="9.5" fill="#5e4b27">Fires vector 0x20 / 0x50 &uarr;</text>
+
+                <!-- Arrow LAPIC -> IDT -->
+                <line x1="110" y1="242" x2="110" y2="212" stroke="#5e4b27" stroke-width="1.2" />
+                <polygon points="110,208 106,215 114,215" fill="#5e4b27" />
+
+                <!-- Box E: TSS + IST1 Stack (Entry 06) -->
+                <rect x="228" y="242" width="204" height="86" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <text x="238" y="260" font-family="monospace" font-size="10" font-weight="600" fill="#141413">TSS (104 B) &amp; STACKS</text>
+                <text x="238" y="277" font-family="monospace" font-size="9.5" fill="#27536e">RSP0 &rarr; Ring 3&rarr;0 kernel stack</text>
+                <text x="238" y="294" font-family="monospace" font-size="9.5" fill="#25563b">IST1 &rarr; 16 KiB #DF stack</text>
+                <text x="238" y="312" font-family="sans-serif" font-size="10" fill="#62625c">Selected by TR + IDT gate IST</text>
+
+                <!-- Arrow IDT IST -> TSS -->
+                <line x1="204" y1="192" x2="226" y2="262" stroke="#27536e" stroke-width="1" stroke-dasharray="3 2" />
+
+                <!-- Box F: Syscall & Serial -->
+                <rect x="448" y="242" width="216" height="86" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="458" y="260" font-family="monospace" font-size="10" font-weight="600" fill="#141413">SYSCALL &amp; COM1 SERIAL</text>
+                <text x="458" y="277" font-family="sans-serif" font-size="10.5" fill="#141413"><tspan font-family="monospace">STAR</tspan> names GDT 0x08 &amp; 0x28.</text>
+                <text x="458" y="293" font-family="sans-serif" font-size="10.5" fill="#141413"><tspan font-family="monospace">LSTAR</tspan> jumps to Rust entry.</text>
+                <text x="458" y="311" font-family="sans-serif" font-size="10" fill="#62625c">COM1 (0x3f8) logs every step.</text>
+
+                <text x="16" y="348" font-family="sans-serif" font-size="10" fill="#62625c">Tight coupling: IDT gates depend on a valid GDT CS (0x08), and #DF depends on TSS.IST1 to avoid triple faults.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> The master connection map of x86-64 kernel architecture.
+              Entries 06, 07, 08, and 09 each build one boxed module in this diagram.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · Three concrete walkthroughs across the graph -->
+        <section id="three-walks">
+          <h2><span class="sec-num">03</span>Three Concrete Scenarios: Watching the Structures Work Together</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Static diagrams become unforgettable once you trace real events moving through them.
+            Follow three everyday hardware events step by step:
+          </p>
+
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            <strong>Scenario A — A Ring-3 program reads an unmapped pointer (Page Fault
+            <code>#PF</code>):</strong> (1) The CPU feeds the virtual address into the
+            <a class="term" href="#mn-1" id="t-mn-1">MMU</a>, starting at the physical table in
+            <code>CR3</code>; (2) the 4-level walk hits an entry with <code>PRESENT = 0</code>;
+            (3) hardware writes the offending virtual address into <code>CR2</code> and raises
+            exception vector <code>14</code>; (4) the CPU reads gate <code>14</code> out of the
+            <strong>IDT</strong>, validates its code selector <code>0x08</code> against the
+            <strong>GDT</strong> (switching CPL from 3 to 0!), reads the kernel stack pointer
+            <code>RSP0</code> out of the <strong>TSS</strong>, pushes the interrupted Ring-3
+            <code>SS, RSP, RFLAGS, CS, RIP</code> plus a hardware error code onto that kernel stack,
+            and jumps straight into Soliton's naked stub <code>exc_pf_14</code>!
+          </p>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>MMU (Memory Management Unit)</strong> — hardware
+            inside the CPU core (backed by the TLB cache) that translates every virtual address to
+            a physical RAM frame using <code>CR3</code>'s page tables.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term MMU">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-3-3">
+            <a class="p-num" href="#p-3-3" aria-label="Link to paragraph 3.3">&para;3.3</a>
+            <strong>Scenario B — A kernel stack overflows in Ring 0 (Double Fault
+            <code>#DF</code>):</strong> Suppose a buggy recursive Ring-0 function runs past the
+            bottom of its stack onto an unmapped guard page. The CPU tries to push a
+            <code>#PF</code> frame onto <code>RSP</code> — which itself faults because
+            <code>RSP</code> is unmapped! Fault-while-delivering-fault escalates to
+            <strong>Double Fault (<code>#DF</code>, vector 8)</strong>. Hardware reads IDT gate 8,
+            sees <code>IST = 1</code>, looks up slot <code>IST1</code> inside the
+            <strong>TSS</strong>, swaps <code>RSP</code> onto our pristine 16 KiB
+            <code>DOUBLE_FAULT_STACK</code>, and lands cleanly in our fatal reporter instead of
+            executing a silent
+            <a class="term is-long" href="#g-triple-fault" id="t-g-triple-fault">triple fault</a>
+            reboot!
+          </p>
+
+          <p id="p-3-4">
+            <a class="p-num" href="#p-3-4" aria-label="Link to paragraph 3.4">&para;3.4</a>
+            <strong>Scenario C — A timer deadline fires during scheduling:</strong> The kernel
+            converts a nanosecond slice into TSC ticks, writes the target tick to
+            <code>IA32_TSC_DEADLINE</code> (MSR <code>0x6E0</code>), and resumes user code. When the
+            CPU's 64-bit TSC reaches that deadline, the core's on-chip <strong>Local APIC</strong>
+            injects vector <code>0x20</code> into the <strong>IDT</strong>, enters Ring 0,
+            acknowledges the interrupt via the LAPIC's End-Of-Interrupt (EOI) MMIO register (mapped
+            through Limine's HHDM), and hands control to the scheduler.
+          </p>
+        </section>
+
+        <!-- 04 · Why exact initialization order matters (Soliton's main.rs) -->
+        <section id="boot-order">
+          <h2><span class="sec-num">04</span>Why Initialization Order Is Load-Bearing: Soliton's Real <code>main.rs</code></h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Because these structures point into one another, initializing them in the wrong order
+            causes silent resets or uncatchable bugs. Look at one subtle ordering decision that
+            catches almost every first-time OS writer: <strong>should you load the GDT first or the
+            IDT first?</strong>
+          </p>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            Many hobby tutorials load the GDT first. Soliton deliberately loads the
+            <strong>IDT BEFORE the GDT swap</strong>.<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+            Why does that work, and why is it strictly better? First, <code>lidt</code> only writes
+            a 10-byte base/limit pointer into <code>IDTR</code>; it does not reload any segment
+            registers. Second, Limine's temporary GDT already places 64-bit kernel code at selector
+            <code>0x08</code> (the exact same selector our IDT gates use!). Therefore, once our IDT
+            is installed in Step 2, <em>any</em> mistake inside Step 3's GDT/TSS/<code>retfq</code>
+            surgery immediately traps into our own exception handler, prints the exact vector number
+            and error code on COM1 serial, and exits QEMU with code <code>35</code> — instead of
+            vanishing into a silent triple fault!
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 236" role="img" aria-labelledby="bootseq-t bootseq-d">
+                <title id="bootseq-t">Soliton exact boot initialization order in kernel/arch/src/main.rs</title>
+                <desc id="bootseq-d">Seven ordered steps from kernel/arch/src/main.rs with their exact COM1 serial markers: 0 Serial + GOP banner (M0 ok); 1 CPUID check (arch: cpuid ok); 2 IDT loaded FIRST (arch: idt ok); 3 GDT + CS far-return + TSS (arch: gdt+cs+tr ok); 4 LAPIC via HHDM + 8-core SMP wake (arch: lapic ok); 5 Per-CPU GS + swapgs arming (arch: percpu gs ok); 6 TSC monotonicity + Syscall MSRs (arch: syscall interface ok -> M1 arch ok).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">EXACT BRING-UP ORDER · kernel/arch/src/main.rs (VERIFIED ON HEAD 324afb4)</text>
+
+                <!-- Step 0 -->
+                <rect x="16" y="36" width="150" height="72" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="24" y="53" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">0 · SERIAL + GOP</text>
+                <text x="24" y="69" font-family="sans-serif" font-size="10.5" fill="#141413">Eyes &amp; voice first</text>
+                <text x="24" y="84" font-family="sans-serif" font-size="10" fill="#62625c">UART 0x3f8 + FB</text>
+                <text x="24" y="99" font-family="monospace" font-size="9" fill="#5e4b27">"M0 ok"</text>
+
+                <line x1="166" y1="72" x2="180" y2="72" stroke="#141413" stroke-width="1.1" />
+                <polygon points="184,72 178,68 178,76" fill="#141413" />
+
+                <!-- Step 1 -->
+                <rect x="186" y="36" width="142" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="194" y="53" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">1 · CPUID CHECK</text>
+                <text x="194" y="69" font-family="sans-serif" font-size="10.5" fill="#141413">Verify APIC + LM</text>
+                <text x="194" y="84" font-family="sans-serif" font-size="10" fill="#62625c">Fail early if absent</text>
+                <text x="194" y="99" font-family="monospace" font-size="9" fill="#3b3b38">"arch: cpuid ok"</text>
+
+                <line x1="328" y1="72" x2="342" y2="72" stroke="#141413" stroke-width="1.1" />
+                <polygon points="346,72 340,68 340,76" fill="#141413" />
+
+                <!-- Step 2 (Highlighted: IDT BEFORE GDT) -->
+                <rect x="348" y="36" width="150" height="72" fill="#ebf2f6" stroke="#27536e" stroke-width="1.4" />
+                <text x="356" y="53" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">2 · IDT FIRST!</text>
+                <text x="356" y="69" font-family="sans-serif" font-size="10.5" fill="#141413">256 gates armed</text>
+                <text x="356" y="84" font-family="sans-serif" font-size="10" fill="#27536e">Catches GDT bugs</text>
+                <text x="356" y="99" font-family="monospace" font-size="9" fill="#27536e">"arch: idt ok"</text>
+
+                <line x1="498" y1="72" x2="512" y2="72" stroke="#141413" stroke-width="1.1" />
+                <polygon points="516,72 510,68 510,76" fill="#141413" />
+
+                <!-- Step 3 -->
+                <rect x="518" y="36" width="146" height="72" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="526" y="53" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">3 · GDT + TSS</text>
+                <text x="526" y="69" font-family="sans-serif" font-size="10.5" fill="#141413">lgdt, retfq, ltr</text>
+                <text x="526" y="84" font-family="sans-serif" font-size="10" fill="#27536e">IST1 #DF stack</text>
+                <text x="526" y="99" font-family="monospace" font-size="9" fill="#27536e">"arch: gdt+cs+tr ok"</text>
+
+                <!-- Connector down -->
+                <line x1="591" y1="108" x2="591" y2="132" stroke="#141413" stroke-width="1.1" />
+                <polygon points="591,136 587,129 595,129" fill="#141413" />
+
+                <!-- Row 2 right to left: Step 4, 5, 6, 7 -->
+                <rect x="464" y="138" width="200" height="72" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="474" y="155" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">4 · LAPIC + SMP APs</text>
+                <text x="474" y="171" font-family="sans-serif" font-size="10.5" fill="#141413">Map 0xfee00000 via HHDM,</text>
+                <text x="474" y="186" font-family="sans-serif" font-size="10.5" fill="#141413">wake parked APs (up to 8)</text>
+                <text x="474" y="201" font-family="monospace" font-size="9" fill="#25563b">"arch: lapic ok"</text>
+
+                <line x1="464" y1="174" x2="446" y2="174" stroke="#141413" stroke-width="1.1" />
+                <polygon points="442,174 448,170 448,178" fill="#141413" />
+
+                <rect x="240" y="138" width="200" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="250" y="155" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">5 · PER-CPU GS + TSC</text>
+                <text x="250" y="171" font-family="sans-serif" font-size="10.5" fill="#141413">GS_BASE &amp; swapgs pair,</text>
+                <text x="250" y="186" font-family="sans-serif" font-size="10.5" fill="#141413">check rdtsc + CPUID 0x15</text>
+                <text x="250" y="201" font-family="monospace" font-size="9" fill="#3b3b38">"arch: percpu gs ok"</text>
+
+                <line x1="240" y1="174" x2="222" y2="174" stroke="#141413" stroke-width="1.1" />
+                <polygon points="218,174 224,170 224,178" fill="#141413" />
+
+                <rect x="16" y="138" width="200" height="72" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="26" y="155" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">6 · SYSCALL + CORE + GUEST</text>
+                <text x="26" y="171" font-family="sans-serif" font-size="10.5" fill="#141413">STAR/LSTAR/NXE/SMEP/SMAP,</text>
+                <text x="26" y="186" font-family="sans-serif" font-size="10.5" fill="#141413">then abi, core &amp; Ring 3</text>
+                <text x="26" y="201" font-family="monospace" font-size="9" fill="#25563b">"M1 arch ok" &rarr; "M1 boots ok"</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> The exact dependency-respecting boot order in
+              <code>kernel/arch/src/main.rs</code>. Every milestone prints a deterministic COM1
+              marker so any failure immediately pinpoints which step broke.
+            </figcaption>
+          </figure>
+
+          <p id="p-4-3">
+            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
+            Here is the actual Rust code executing Steps 1 through 3 inside
+            <code>kernel/arch/src/main.rs</code> — notice how short, linear, and transparent the
+            real kernel entry becomes once every hardware mechanism is cleanly modularized:
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/main.rs · lines 191–236 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code>    <span class="tok-kw">fn</span> bring_up_m1_arch(serial: &amp;<span class="tok-kw">mut</span> <span class="tok-ty">Uart16550</span>&lt;<span class="tok-ty">X86PortRange</span>&gt;) -&gt; <span class="tok-ty">Result</span>&lt;<span class="tok-ty">u32</span>, &amp;<span class="tok-st">'static</span> <span class="tok-ty">str</span>&gt; {
+        <span class="tok-kw">let mut</span> cpu = <span class="tok-ty">NativeCpuId</span>;
+        <span class="tok-kw">let</span> features = detect_features(&amp;<span class="tok-kw">mut</span> cpu);<a class="code-mark" href="#cn-m1">01</a>
+        <span class="tok-kw">if</span> !features.has_apic() { <span class="tok-kw">return</span> <span class="tok-ty">Err</span>(<span class="tok-st">"no on-chip local APIC"</span>); }
+        <span class="tok-kw">if</span> !features.is_long_mode() { <span class="tok-kw">return</span> <span class="tok-ty">Err</span>(<span class="tok-st">"long mode unsupported"</span>); }
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: cpuid ok (apic, long mode)"</span>);
+
+        <span class="tok-cm">// 2. IDT FIRST: any fault during the GDT/TSS swap lands in our handler.</span>
+        <span class="tok-kw">unsafe</span> { idt::load_idt(); }<a class="code-mark" href="#cn-m2">02</a>
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: idt ok"</span>);
+
+        <span class="tok-cm">// 3. GDT/TSS: our own selectors and the IST1 #DF stack.</span>
+        <span class="tok-kw">unsafe</span> { gdt::arm_bsp_tables(); }<a class="code-mark" href="#cn-m3">03</a>
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: tables armed"</span>);
+        <span class="tok-kw">unsafe</span> { gdt::lgdt_kernel(); }
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: lgdt ok"</span>);
+        <span class="tok-kw">unsafe</span> { gdt::reload_cs_and_load_data_selectors(); }
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: cs+data ok"</span>);
+        <span class="tok-kw">unsafe</span> { gdt::load_task_register(); }
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: gdt+cs+tr ok"</span>);</code></pre>
+            <ol class="code-notes">
+              <li id="cn-m1">
+                <span class="note-num">01</span>
+                <span>Before poking any Local APIC register, ask the CPU via <code>CPUID</code> whether an on-chip APIC and long mode are actually present — failing cleanly with a readable message instead of faulting blindly.</span>
+              </li>
+              <li id="cn-m2">
+                <span class="note-num">02</span>
+                <span>Loading the IDT <em>before</em> touching the GDT means a malformed descriptor or broken far-return in Step 3 produces a named vector on serial and QEMU exit <code>35</code> instead of a silent reset.</span>
+              </li>
+              <li id="cn-m3">
+                <span class="note-num">03</span>
+                <span>Splitting the GDT bring-up into four tiny steps with a serial marker after each means even a catastrophic hardware bug immediately narrows down to a single 5-line function.</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 05 · Verification & readiness for Entries 06–09 -->
+        <section id="ready-for-arch">
+          <h2><span class="sec-num">05</span>How We Check This Architecture Map — and Entering the Real Code</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Notice how every single marker printed by <code>bring_up_m1_arch()</code> acts as a
+            live runtime proof of Figure 01: when QEMU boots Soliton, watching COM1 emit
+            <code>arch: cpuid ok</code> &rarr; <code>arch: idt ok</code> &rarr;
+            <code>arch: gdt+cs+tr ok</code> &rarr; <code>arch: lapic ok</code> &rarr;
+            <code>arch: percpu gs ok</code> &rarr; <code>arch: syscall interface ok</code> &rarr;
+            <code>M1 arch ok</code> confirms that every hardware structure is wired, mapped, and
+            live on real virtualized x86-64 silicon.<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            You now possess the complete conceptual blueprint that earlier tutorials skipped. From
+            this point forward, we build each of the four core <code>kernel/arch</code> structures
+            one focused entry at a time — moving gently from a toy mental model to real,
+            byte-verified Soliton Rust code:
+          </p>
+          <ul>
+            <li><a href="../06/index.html"><strong>Entry 06</strong></a> — GDT, TSS, and the IST1 double-fault safety net (<code>kernel/arch/src/gdt.rs</code>)</li>
+            <li><a href="../07/index.html"><strong>Entry 07</strong></a> — Virtual memory and four-level paging (<code>kernel/arch/src/paging.rs</code>)</li>
+            <li><a href="../08/index.html"><strong>Entry 08</strong></a> — Interrupts, exceptions, and naked entry stubs (<code>kernel/arch/src/idt.rs</code>)</li>
+            <li><a href="../09/index.html"><strong>Entry 09</strong></a> — Hardware timekeeping: TSC, CPUID Leaf 0x15, and deadline math (<code>tsc.rs</code> &amp; <code>cpuid.rs</code>)</li>
+          </ul>
+        </section>
+
+        <!-- 06 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">06</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-triple-fault">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Triple Fault</strong> — The x86-64 processor handles exceptions in a
+                three-stage escalation ladder. Stage 1: a normal exception fires (such as a Page
+                Fault <code>#PF</code> or General Protection Fault <code>#GP</code>). Stage 2: if
+                another contributory exception occurs <em>while the CPU is still trying to deliver
+                Stage 1</em> (for example, the <code>#PF</code> handler's IDT gate is invalid, or
+                the kernel stack pointer <code>RSP</code> points to unmapped RAM so the CPU cannot
+                push the exception frame), the CPU escalates to a <strong>Double Fault
+                (<code>#DF</code>, vector 8)</strong>. Stage 3: if delivering <code>#DF</code>
+                <em>also</em> faults, the CPU enters Shutdown state — which motherboard chipsets
+                and hypervisors immediately turn into a hard machine reset with zero log output.
+                Giving vector 8 its own dedicated, always-mapped <code>IST1</code> emergency stack
+                in the TSS breaks that escalation chain before Stage 3 can ever happen.
+                <a class="ref-back" href="#t-g-triple-fault" aria-label="Return to term triple fault">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 07 · References -->
+        <section id="references">
+          <h2><span class="sec-num">07</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Russ Cox, Frans Kaashoek &amp; Robert Morris (MIT PDOS), <em>xv6: a simple, Unix-like teaching operating system</em> (RISC-V book, Ch. 3–4) vs xv6-x86 — illustrating universal OS duties across CPU architectures. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Intel SDM Vol. 3A Ch. 3 (Segmentation), Ch. 4 (Paging), Ch. 6 (Interrupt and Exception Handling), Ch. 7 (Task Management), and Ch. 11 (APIC) — primary specification for Figure 01. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>Soliton kernel boot choreography, <code>kernel/arch/src/main.rs</code> (lines 191–302) — exact verified initialization sequence and IDT-before-GDT invariant. <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>Soliton guest boot runner, <code>tools/scripts/vm.py</code> and <code>tools/scripts/verify.py</code> — automated QEMU/KVM verification of the COM1 marker ladder through <code>M1 boots ok</code>. <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../04/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">04 — x86-64 Foundations, Part 1: Reset to Long Mode</span>
+          </a>
+          <a class="pager-link is-next" href="../06/index.html">
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">06 — The GDT, TSS, and Double-Fault Safety Net (gdt.rs)</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#does-every-os-start-with-gdt"><span class="toc-n">01</span>Why x86-64 vs RISC-V/ARM?</a></li>
+          <li><a href="#connection-map"><span class="toc-n">02</span>Master Connection Graph</a></li>
+          <li><a href="#three-walks"><span class="toc-n">03</span>Three Hardware Scenarios</a></li>
+          <li><a href="#boot-order"><span class="toc-n">04</span>Soliton's Boot Order</a></li>
+          <li><a href="#ready-for-arch"><span class="toc-n">05</span>Verification &amp; Next Steps</a></li>
+          <li><a href="#glossary"><span class="toc-n">06</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">07</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 05 · x86-64 Foundations Part 2</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>

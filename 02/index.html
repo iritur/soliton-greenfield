@@ -1,0 +1,724 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>02 — Why Rust for an Operating System? Comparing Rust, C, and C++ on Bare Metal · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 02 · Foundations — Language Choice</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 02 · Foundations — Systems Languages</p>
+      <h1>Why Rust for an Operating System? Comparing Rust, C, and C++ on Bare Metal</h1>
+      <p class="standfirst">
+        Choosing a kernel programming language is not a matter of fashion; it dictates which bugs
+        become compile errors, which become silent memory corruption, and how hardware traps you
+        when no operating system exists underneath. This lecture compares Rust against C and C++
+        honestly, lays out every bare-metal Rust rule you must respect, and answers whether Rust is
+        merely a good choice or the best one.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Track · Foundations · ADR-006</span>
+        <span>24 min read</span>
+        <span class="meta-pill">Foundations &amp; Policy</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="problem">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Picking a Language for Hostile Ground</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            In <a href="../01/index.html#p-1-1">Entry 01 (&para;1.1)</a> we saw that a kernel runs
+            directly on silicon with no operating system underneath it. That environment immediately
+            eliminates every language that requires a garbage collector, a runtime virtual machine,
+            or hidden background threads (such as Java, Go, Python, or JavaScript): you cannot run a
+            stop-the-world garbage collector inside an interrupt handler while hardware interrupts
+            are masked, and you cannot let a runtime silently allocate heap memory before your
+            physical memory allocator even exists.
+          </p>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            For fifty years, that left serious operating-system authors with a very short list:
+            small slices of assembly language paired with <strong>C</strong> (Unix, Linux, FreeBSD,
+            xv6, seL4), <strong>C++</strong> (Fuchsia's Zircon kernel, Windows drivers, macOS IOKit,
+            SerenityOS), and — over the last decade — <strong>Rust</strong> (Redox, Hubris,
+            Asterinas, Theseus, DragonOS, edos, and Soliton). Our task in this lesson is to evaluate
+            those three real contenders without hype, understand every subtle constraint Rust
+            introduces on bare metal, and see how Soliton enforces language discipline mechanically
+            on every commit.
+          </p>
+        </section>
+
+        <!-- 02 · What we need: bare-metal constraints -->
+        <section id="bare-metal-rules">
+          <h2><span class="sec-num">02</span>What Does Bare-Metal Kernel Code Actually Demand?</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Before comparing languages, look at the six physical realities a kernel language must
+            handle cleanly:
+          </p>
+          <ol>
+            <li>
+              <strong>Zero standard library at boot:</strong> there is no <code>printf</code>, no
+              file system, no heap, and no OS thread library. In C this is called a
+              <em>freestanding</em> environment (<code>-ffreestanding</code>); in Rust it is
+              <a class="term" href="#mn-1" id="t-mn-1"><code>#![no_std]</code></a>.
+            </li>
+            <li>
+              <strong>Bit-exact memory layouts:</strong> hardware tables such as the GDT, TSS, IDT,
+              and page-table entries require exact byte offsets and alignments specified by Intel
+              and AMD manuals. The compiler must never silently reorder fields inside those structs.
+            </li>
+            <li>
+              <strong>Direct hardware instructions and MMIO:</strong> kernels must execute
+              privileged CPU instructions (<code>lgdt</code>, <code>lidt</code>, <code>rdtsc</code>,
+              <code>wrmsr</code>) and read/write
+              <a class="term" href="#mn-2" id="t-mn-2">memory-mapped I/O (MMIO)</a> registers where
+              every read or write has hardware side effects and must never be optimized away.
+            </li>
+            <li>
+              <strong>Deterministic control over memory and stack:</strong> kernel stacks are tiny
+              (often 16 KiB) with no automatic growth, and heap allocations can fail (OOM) and must
+              return an error rather than aborting the entire machine.
+            </li>
+            <li>
+              <strong>True multicore &amp; interrupt concurrency:</strong> an interrupt can preempt
+              a CPU core between any two machine instructions, and eight cores mutate shared rings
+              and run queues simultaneously under hardware memory-ordering rules.
+            </li>
+            <li>
+              <strong>Long-term maintainability without rot:</strong> an operating system lives for
+              years; if the language toolchain breaks your kernel every six months, engineering time
+              drains into fighting the compiler instead of building the OS.
+            </li>
+          </ol>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong><code>#![no_std]</code></strong> — a Rust crate
+            attribute that disconnects the OS-dependent standard library (<code>std</code>) and
+            links only the platform-independent <code>core</code> library.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term no_std">&hookleftarrow;</a>
+          </aside>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>MMIO</strong> — hardware device control registers
+            assigned physical RAM addresses (like the Local APIC at <code>0xfee0_0000</code>), so
+            ordinary load/store instructions talk to chips instead of DRAM.
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term MMIO">&hookleftarrow;</a>
+          </aside>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 210" role="img" aria-labelledby="nostd-t nostd-d">
+                <title id="nostd-t">Rust's three-layer library stack showing what survives in a bare-metal kernel</title>
+                <desc id="nostd-d">Three stacked horizontal bars: top layer std (files, threads, networking — NOT available in kernel), middle layer alloc (Vec, Box, BTreeMap — available only after a kernel global allocator is initialized), bottom layer core (primitives, Option, Result, slices, atomics, inline asm — always available in #![no_std] with zero OS assumptions).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">RUST ON BARE METAL · WHAT EXISTS WHEN NO OS LIES UNDERNEATH</text>
+
+                <!-- Top: std (unavailable) -->
+                <rect x="20" y="38" width="430" height="44" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1.2" stroke-dasharray="4 3" />
+                <text x="34" y="57" font-family="monospace" font-size="11" font-weight="600" fill="#62625c">std (UNAVAILABLE IN KERNEL)</text>
+                <text x="34" y="73" font-family="sans-serif" font-size="11" fill="#62625c">Files, TCP sockets, OS threads, println!, Mutex (calls OS syscalls)</text>
+                <text x="466" y="64" font-family="monospace" font-size="10" fill="#62625c">&larr; Host tests &amp; M2+ userland</text>
+
+                <!-- Middle: alloc (optional) -->
+                <rect x="20" y="92" width="430" height="44" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="34" y="111" font-family="monospace" font-size="11" font-weight="600" fill="#5e4b27">alloc (OPT-IN AFTER HEAP INIT)</text>
+                <text x="34" y="127" font-family="sans-serif" font-size="11" fill="#141413">Box, Vec, Arc, BTreeMap — needs #[global_allocator] + try_reserve</text>
+                <text x="466" y="118" font-family="monospace" font-size="10" fill="#5e4b27">&larr; Kernel heap / sol-core</text>
+
+                <!-- Bottom: core (always present) -->
+                <rect x="20" y="146" width="430" height="48" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="34" y="166" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">core (ALWAYS AVAILABLE · #![no_std])</text>
+                <text x="34" y="183" font-family="sans-serif" font-size="11" fill="#141413">Option, Result, iterators, slices, atomics, core::arch::asm!, fmt::Write</text>
+                <text x="466" y="174" font-family="monospace" font-size="10" fill="#25563b">&larr; sol-abi &amp; early sol-arch</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> Unlike C's tiny freestanding headers, Rust's
+              <code>core</code> library gives a bare-metal kernel rich types, checked slices,
+              atomics, and formatting traits with zero OS dependencies and zero hidden allocations.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · History & head-to-head comparison: C vs C++ vs Rust -->
+        <section id="rust-vs-c-cpp">
+          <h2><span class="sec-num">03</span>Rust vs C vs C++: Historical Evidence, Pros, and Cons</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Why did Dennis Ritchie's <strong>C</strong> dominate operating systems for half a
+            century? Because C maps almost transparently to machine instructions, compiles rapidly
+            on every CPU ever built, and places no hidden machinery between your code and raw
+            memory. That transparency is still C's genuine superpower. Its historical cost, however,
+            has been measured repeatedly at industry scale: Microsoft Security Response Center
+            (2019), Chromium (2020), and Android (2022) independently reported that roughly
+            <strong>70% of all high-severity security vulnerabilities</strong> in large C and C++
+            codebases were memory-safety bugs — buffer overflows, use-after-free, double frees,
+            uninitialized reads, and data races.<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+          </p>
+
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            <strong>C++</strong> improved on C's expressiveness dramatically: templates eliminate
+            type-unsafe <code>void*</code> casts, <code>constexpr</code> evaluates tables at compile
+            time, and RAII destructors (like Fuchsia Zircon's lock guards and smart pointers) stop
+            many resource leaks. Yet C++ carries two severe kernel liabilities: (1) its safety
+            guarantees are <em>opt-in conventions</em>, never compiler-enforced invariants — a
+            dangling reference, invalidated iterator, or unsynchronized write across two CPU cores
+            still compiles silently as
+            <a class="term is-long" href="#g-ub" id="t-g-ub">undefined behavior (UB)</a>; and
+            (2) kernel C++ must carve out a fragile custom dialect ("no exceptions, no RTTI, no
+            global constructors with hidden init order, no STL allocations"), leaving every project
+            to police its own subset manually.
+          </p>
+
+          <p id="p-3-3">
+            <a class="p-num" href="#p-3-3" aria-label="Link to paragraph 3.3">&para;3.3</a>
+            <strong>Rust</strong> flips the default: memory safety and data-race freedom are checked
+            by the compiler everywhere <em>except</em> inside explicit <code>unsafe { ... }</code>
+            blocks. Every value has a single owner; you may have either many shared readers
+            (<code>&amp;T</code>) or one exclusive writer (<code>&amp;mut T</code>), never both at
+            once; and cross-thread sharing is gated by the <code>Send</code> and <code>Sync</code>
+            traits. Crucially for an OS, Rust achieves this with <strong>zero runtime garbage
+            collector</strong> and the same LLVM machine code quality as C/C++.<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+
+          <div class="spec-table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th scope="col">Engineering Dimension</th>
+                  <th scope="col">C (C11 / C23)</th>
+                  <th scope="col">C++ (Kernel Subset)</th>
+                  <th scope="col">Rust (<code>#![no_std]</code>)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Memory &amp; lifetime safety</strong></td>
+                  <td>None at compile time; relies on discipline, sanitizers, and audits.</td>
+                  <td>RAII reduces leaks, but dangling pointers/references still compile silently.</td>
+                  <td>Compile-time ownership &amp; borrow checking in all safe code; <code>unsafe</code> isolated.</td>
+                </tr>
+                <tr>
+                  <td><strong>Data-race prevention</strong></td>
+                  <td>None; any thread can mutate any global without a lock.</td>
+                  <td>None enforced by type system.</td>
+                  <td><code>Send</code> / <code>Sync</code> traits prevent unsynchronized sharing across CPUs/threads.</td>
+                </tr>
+                <tr>
+                  <td><strong>Error &amp; null handling</strong></td>
+                  <td>Sentinel integers (<code>-EINVAL</code>) and nullable pointers; easy to ignore.</td>
+                  <td>Exceptions disabled in kernels; ad-hoc <code>StatusOr</code> / error codes.</td>
+                  <td><code>Option&lt;T&gt;</code> &amp; <code>Result&lt;T, SolError&gt;</code> with <code>#[must_use]</code>; no null references.</td>
+                </tr>
+                <tr>
+                  <td><strong>Intrusive lists &amp; cyclic graphs</strong></td>
+                  <td>Trivial with raw pointers (e.g., Linux <code>list_head</code>).</td>
+                  <td>Straightforward with templated intrusive hooks.</td>
+                  <td><strong>Harder:</strong> requires indices/arenas or carefully audited <code>unsafe</code> intrusive crates.</td>
+                </tr>
+                <tr>
+                  <td><strong>Inline assembly &amp; bit layout</strong></td>
+                  <td>Mature GCC/Clang inline asm; bitfields are ABI/endian fragile.</td>
+                  <td>Same as C, plus <code>constexpr</code> helpers.</td>
+                  <td>First-class <code>core::arch::asm!</code> &amp; stable <code>#[unsafe(naked)]</code> (1.88); explicit <code>#[repr(C)]</code>.</td>
+                </tr>
+                <tr>
+                  <td><strong>Host testing &amp; UB checkers</strong></td>
+                  <td>C unit tests often coupled to kernel headers; UBSan/ASan runtime.</td>
+                  <td>Good host testing; ASan/UBSan/TSan.</td>
+                  <td><code>cargo test</code> runs <code>no_std</code> crates on host natively + Miri (UB interpreter) + <code>loom</code> + Kani.</td>
+                </tr>
+                <tr>
+                  <td><strong>Build speed &amp; ABI stability</strong></td>
+                  <td>Fastest compiles; universal stable C ABI.</td>
+                  <td>Slow template builds; complex ABI.</td>
+                  <td>Slower compiles (mitigated by <code>mold</code>/<code>sccache</code>); <code>"Rust"</code> ABI unstable (use <code>#[repr(C)]</code> at boundaries).</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p id="p-3-4">
+            <a class="p-num" href="#p-3-4" aria-label="Link to paragraph 3.4">&para;3.4</a>
+            <strong>Honest lessons from earlier Rust OS developers' faults and wins:</strong> Our
+            research dossier studied six real Rust operating systems and proved that simply picking
+            Rust does <em>not</em> automatically produce a great kernel:<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+          </p>
+          <ul>
+            <li>
+              <strong>Fault — "C written in Rust" (DragonOS):</strong> Mirroring Linux's tangled
+              global-state architecture inside one huge crate forced 155 <code>force_mut()</code>
+              bypasses and 158 <code>static mut</code> globals, throwing away Rust's ownership
+              benefits while keeping Rust's compile-time friction.
+            </li>
+            <li>
+              <strong>Fault — Nightly compiler lock-in (Theseus, Fomos):</strong> Depending on
+              unstable <code>#![feature(...)]</code> compiler flags froze Theseus on
+              <code>nightly-2023-10-27</code> and left Fomos failing to compile on modern toolchains.
+            </li>
+            <li>
+              <strong>Fault — Assuming "safe Rust" means "cannot crash" (Asterinas):</strong> Safe
+              Rust stops memory corruption, <em>not</em> integer-overflow panics, slice
+              out-of-bounds panics, or deadlocks — a 2026 fuzzer still triggered 70 kernel panics
+              across Rust kernels. Safe Rust must be paired with hardware fault containment
+              (Ring-3 restartable components) and panic-free hot paths.
+            </li>
+            <li>
+              <strong>Win — Confining <code>unsafe</code> to a tiny audited base (Asterinas OSTD &amp;
+              F):</strong> Enforcing <code>#![forbid(unsafe_code)]</code> across the entire
+              workspace outside a small kernel allow-list means 90%+ of the operating system —
+              every driver, filesystem, network stack, compositor, and app — gets mathematically
+              enforced memory safety.
+            </li>
+          </ul>
+        </section>
+
+        <!-- 04 · What you MUST take into account in bare-metal Rust -->
+        <section id="rust-pitfalls">
+          <h2><span class="sec-num">04</span>Six Things You Must Take Into Account When Writing a Rust OS</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Students coming from application Rust get surprised by six hardware-meets-compiler traps
+            the moment they enter Ring 0. Learn these six rules right now so they never bite you
+            later in the series:
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 236" role="img" aria-labelledby="unsafe-fw-t unsafe-fw-d">
+                <title id="unsafe-fw-t">Soliton unsafe-code firewall across workspace crates</title>
+                <desc id="unsafe-fw-d">Workspace lint forbid(unsafe_code) covers kernel/abi, kernel/sched, system/*, ui/*, apps/*, and tools/*. Exactly three kernel crates — kernel/arch, kernel/core, and kernel/mem — opt in, and every unsafe block requires a // SAFETY: comment verified by cargo xtask lint and PreToolUse hooks.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">SOLITON UNSAFE FIREWALL · ENFORCED BY WORKSPACE LINTS + XTASK + HOOKS</text>
+
+                <!-- Safe zone -->
+                <rect x="20" y="38" width="420" height="176" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="34" y="58" font-family="monospace" font-size="10.5" font-weight="600" fill="#25563b">100% SAFE RUST · workspace.lints: unsafe_code = "forbid"</text>
+                <rect x="34" y="72" width="184" height="58" fill="#ffffff" stroke="#bdd4c1" stroke-width="1" />
+                <text x="44" y="92" font-family="monospace" font-size="10" font-weight="600" fill="#141413">kernel/abi &amp; kernel/sched</text>
+                <text x="44" y="108" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Wire types, errors, EEVDF</text>
+                <text x="44" y="122" font-family="sans-serif" font-size="10.5" fill="#3b3b38">scheduler — zero unsafe!</text>
+
+                <rect x="232" y="72" width="194" height="58" fill="#ffffff" stroke="#bdd4c1" stroke-width="1" />
+                <text x="242" y="92" font-family="monospace" font-size="10" font-weight="600" fill="#141413">system/* (drivers, FS, net)</text>
+                <text x="242" y="108" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Talk to hardware through</text>
+                <text x="242" y="122" font-family="sans-serif" font-size="10.5" fill="#3b3b38">safe capability wrappers</text>
+
+                <rect x="34" y="142" width="392" height="56" fill="#ffffff" stroke="#bdd4c1" stroke-width="1" />
+                <text x="44" y="162" font-family="monospace" font-size="10" font-weight="600" fill="#141413">ui/*, apps/*, tools/*</text>
+                <text x="44" y="178" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Compositor, retained widgets, shell, apps, xtask — zero unsafe permitted</text>
+                <text x="44" y="192" font-family="monospace" font-size="9.5" fill="#25563b">Any Cargo.toml attempt to opt in is blocked by guard_edits.py &amp; xtask lint</text>
+
+                <!-- Trusted unsafe zone -->
+                <rect x="462" y="38" width="198" height="176" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="476" y="58" font-family="monospace" font-size="10.5" font-weight="600" fill="#27536e">ALLOW-LISTED (3 CRATES)</text>
+                <rect x="476" y="72" width="170" height="36" fill="#ffffff" stroke="#b9d0de" stroke-width="1" />
+                <text x="486" y="94" font-family="monospace" font-size="10.5" fill="#141413">kernel/arch</text>
+                <text x="636" y="94" text-anchor="end" font-family="sans-serif" font-size="9.5" fill="#62625c">asm, MMIO</text>
+                <rect x="476" y="114" width="170" height="36" fill="#ffffff" stroke="#b9d0de" stroke-width="1" />
+                <text x="486" y="136" font-family="monospace" font-size="10.5" fill="#141413">kernel/core</text>
+                <text x="636" y="136" text-anchor="end" font-family="sans-serif" font-size="9.5" fill="#62625c">rings, caps</text>
+                <rect x="476" y="156" width="170" height="36" fill="#ffffff" stroke="#b9d0de" stroke-width="1" />
+                <text x="486" y="178" font-family="monospace" font-size="10.5" fill="#141413">kernel/mem</text>
+                <text x="636" y="178" text-anchor="end" font-family="sans-serif" font-size="9.5" fill="#62625c">raw frames</text>
+                <text x="561" y="206" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">Every block needs // SAFETY:</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Soliton confines every <code>unsafe</code> block to three
+              audited crates. Even inside the kernel, <code>sol-abi</code> and
+              <code>sol-sched</code> remain 100% safe Rust.
+            </figcaption>
+          </figure>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            <strong>1. Never create a Rust reference (<code>&amp;T</code> or <code>&amp;mut T</code>)
+            to device MMIO or uninitialized RAM:</strong> In Rust's aliasing model, merely
+            <em>creating</em> an <code>&amp;mut u32</code> pointing at a hardware register tells
+            LLVM that nothing outside this thread can change that address and that the compiler may
+            speculatively read, merge, or elide accesses. As Theseus's own retrospective admitted,
+            safe references into DMA or MMIO memory are unsound.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
+            Always access MMIO through raw pointers and <code>read_volatile</code> /
+            <code>write_volatile</code> (or safe volatile wrappers), and wrap uninitialized buffers
+            in <code>MaybeUninit&lt;T&gt;</code>.
+          </p>
+
+          <p id="p-4-3">
+            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
+            <strong>2. Watch out for `.rodata` promotion on hardware-written statics:</strong> If
+            you declare a normal immutable <code>static DOUBLE_FAULT_STACK: [u8; 16384] = [0; 16384]</code>
+            because Rust code never writes to it directly, LLVM sees a constant zero array and puts
+            it in read-only memory (<code>.rodata</code>). When the CPU hardware later tries to push
+            an exception frame onto that stack during a double fault, it faults on the read-only
+            page and instantly triple-faults! In <a href="../06/index.html#p-5-2">Entry 06 (&para;5.2)</a>
+            you will see how Soliton wraps hardware-written statics in
+            <a class="term" href="#mn-3" id="t-mn-3"><code>SyncCell</code></a>
+            (<code>UnsafeCell</code>) so the linker always places them in writable RAM.
+          </p>
+          <aside class="margin-note" id="mn-3">
+            <span class="mn-num">M3</span><strong><code>UnsafeCell&lt;T&gt;</code></strong> — Rust's
+            sole primitive for interior mutability; tells the compiler that bytes inside may change
+            even through a shared pointer, blocking <code>.rodata</code> placement and unsafe caching.
+            <a class="ref-back" href="#t-mn-3" aria-label="Return to term SyncCell">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-4-4">
+            <a class="p-num" href="#p-4-4" aria-label="Link to paragraph 4.4">&para;4.4</a>
+            <strong>3. Understand <code>#[repr(C)]</code>, <code>packed</code>, and unaligned
+            references:</strong> By default, Rust is free to reorder struct fields to save padding.
+            Every hardware descriptor and ABI wire struct must declare <code>#[repr(C)]</code> (and
+            <code>#[repr(C, packed)]</code> where hardware puts 8-byte fields at 4-mod-8 offsets,
+            like the 104-byte TSS). Taking a direct Rust reference to a field of a
+            <code>packed</code> struct is instant undefined behavior because the pointer may be
+            misaligned — always copy the field out by value first!
+          </p>
+
+          <p id="p-4-5">
+            <a class="p-num" href="#p-4-5" aria-label="Link to paragraph 4.5">&para;4.5</a>
+            <strong>4. Design around indices, not cyclic pointers, and separate pure logic from
+            hardware:</strong> Instead of fighting the borrow checker with C-style doubly-linked
+            pointer spaghetti, idiomatic Rust kernels store handles, tasks, and ring entries in
+            fixed arrays or generation-tagged arenas indexed by integers — which also eliminates
+            pointer-dangling bugs across shared memory. Even better, wrap hardware instructions
+            behind tiny traits (such as Soliton's <code>CpuIdReader</code>, <code>PortIo</code>, and
+            <code>TscSource</code>) so 90% of your kernel logic compiles and runs under
+            <code>cargo test</code> on your Linux laptop in milliseconds!
+          </p>
+
+          <p id="p-4-6">
+            <a class="p-num" href="#p-4-6" aria-label="Link to paragraph 4.6">&para;4.6</a>
+            <strong>5. Disable stack unwinding and floating-point SSE in Ring 0, and supply a
+            <code>#[panic_handler]</code>:</strong> On bare metal, our kernel target disables SIMD
+            floating-point registers (<code>-mmx,-sse,+soft-float</code>) so every interrupt entry
+            does not have to waste hundreds of bytes saving and restoring user-space XMM/YMM
+            registers, sets <code>panic = "abort"</code>, and provides a deterministic
+            <code>#[panic_handler]</code> that prints diagnostics over COM1 serial and halts cleanly.
+          </p>
+
+          <p id="p-4-7">
+            <a class="p-num" href="#p-4-7" aria-label="Link to paragraph 4.7">&para;4.7</a>
+            <strong>6. Keep 100% of your source on stable Rust (ADR-006):</strong> Historically,
+            Rust OS tutorials demanded nightly Rust for inline assembly, naked functions, and custom
+            allocators. By <strong>Rust 1.100</strong>, all of those language features are stable:
+            <code>core::arch::asm!</code>, <code>#[unsafe(naked)]</code> (1.88),
+            <code>core::error::Error</code> (1.81), the <code>Allocator</code> trait (1.100), the
+            never type <code>!</code> (1.100), and built-in UB checks via
+            <code>debug-assertions</code>.<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+            Soliton therefore enforces <strong>zero <code>#![feature(...)]</code></strong> across
+            all source files, using one isolated nightly solely for Cargo's <code>-Z</code> flags
+            (<code>-Zbuild-std</code>, Miri, kernel sanitizers).
+          </p>
+
+          <!-- Toy-to-real code progression -->
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>Illustrative toy comparison — C pointer trap vs safe-by-default Rust boundary</span>
+              <span class="code-lang">C vs Rust (Toy Model)</span>
+            </div>
+            <pre><code><span class="tok-cm">/* C: compiles silently — misaligned address silently sets USER/WRITABLE bits! */</span>
+<span class="tok-ty">uint64_t</span> make_pte_c(<span class="tok-ty">uint64_t</span> phys_addr, <span class="tok-ty">uint64_t</span> flags) {
+    <span class="tok-kw">return</span> phys_addr | flags | <span class="tok-nu">1ULL</span>;
+}
+
+<span class="tok-cm">// Rust (Soliton style): refuses misaligned frames at the boundary via Option&lt;Pte&gt;</span>
+<span class="tok-kw">pub const fn</span> leaf_4k(frame: <span class="tok-ty">u64</span>, flags: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">Pte</span>&gt; {
+    <span class="tok-kw">if</span> frame &amp; (<span class="tok-nu">4096</span> - <span class="tok-nu">1</span>) != <span class="tok-nu">0</span> { <span class="tok-kw">return</span> <span class="tok-ty">None</span>; }
+    <span class="tok-ty">Some</span>(<span class="tok-ty">Pte</span>((frame &amp; <span class="tok-ty">FRAME_MASK_4K</span>) | flags | <span class="tok-ty">Pte</span>::<span class="tok-ty">PRESENT</span>))
+}</code></pre>
+            <ol class="code-notes">
+              <li id="cn-toy1">
+                <span class="note-num">01</span>
+                <span>In C, returning a bare integer lets a caller ignore alignment errors or silently OR low address bits into hardware privilege flags; in Rust, <code>Option&lt;Pte&gt;</code> forces every caller to handle rejection explicitly, and <code>const fn</code> lets both compile-time constants and host unit tests check it (real implementation in <code>kernel/arch/src/paging.rs:169–174</code>, <a href="../07/index.html">Entry 07</a>).</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 05 · Real Soliton realization: how our ABI crate looks -->
+        <section id="soliton-realization">
+          <h2><span class="sec-num">05</span>Real Soliton Realization: Safe, Zero-Alloc, Compile-Time Checked ABI</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Look at how these rules materialize in real Soliton code. Our shared wire crate
+            <code>kernel/abi</code> sits at the very bottom of the dependency graph: it inherits
+            <code>#![forbid(unsafe_code)]</code> from the workspace, runs <code>#![no_std]</code>
+            with zero allocations, shares one exact definition of capabilities, rings, and the
+            8-byte <code>SolError</code> between Ring 0 and Ring 3, and still runs full host unit
+            tests on Linux via <code>#[cfg(test)] extern crate std;</code>:<a class="cite" id="cite-5" href="#ref-5" aria-label="Reference 5">[5]</a>
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/abi/src/lib.rs · lines 23–46</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code><span class="tok-kw">#![no_std]</span><a class="code-mark" href="#cn-a1">01</a>
+
+<span class="tok-kw">#[cfg(test)]</span>
+<span class="tok-kw">extern crate</span> std;<a class="code-mark" href="#cn-a2">02</a>
+
+<span class="tok-kw">pub mod</span> diag;
+<span class="tok-kw">pub mod</span> error;
+<span class="tok-kw">pub mod</span> error_gen;
+<span class="tok-kw">pub mod</span> object;
+<span class="tok-kw">pub mod</span> reference;
+<span class="tok-kw">pub mod</span> syscall;
+<span class="tok-kw">pub mod</span> wire;
+
+<span class="tok-kw">#[cfg(kani)]</span><a class="code-mark" href="#cn-a3">03</a>
+<span class="tok-kw">#[path = <span class="tok-st">"kani_proofs.rs"</span>]</span>
+<span class="tok-kw">mod</span> kani_proofs;
+
+<span class="tok-kw">pub use</span> error::{<span class="tok-ty">FLAG_CANCELLED</span>, <span class="tok-ty">FLAG_PARTIAL</span>, <span class="tok-ty">INTERNAL</span>, <span class="tok-ty">MAX_WIRE_DOMAIN</span>, <span class="tok-ty">SolError</span>};</code></pre>
+            <ol class="code-notes">
+              <li id="cn-a1">
+                <span class="note-num">01</span>
+                <span>Zero OS dependencies and zero <code>unsafe</code>: the workspace lint enforces <code>unsafe_code = "forbid"</code> here, so the entire syscall/error/ring wire format compiles identically for Ring 0 bare metal and Ring 3 user space.</span>
+              </li>
+              <li id="cn-a2">
+                <span class="note-num">02</span>
+                <span>During <code>cargo nextest</code> on the development host, <code>std</code> attaches strictly to test harnesses — letting us verify wire layouts, bit packing, and error invariants in under a second without booting a VM.</span>
+              </li>
+              <li id="cn-a3">
+                <span class="note-num">03</span>
+                <span>Formal verification harnesses (Kani bounded model checking) compile against the <em>shipped</em> file itself rather than a separate textbook model that can drift out of sync (ADR-004).</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 06 · Verdict, how to check, and completeness -->
+        <section id="verdict">
+          <h2><span class="sec-num">06</span>Is Rust a Good Choice — or the Best Choice? How We Check &amp; Revisit It</h2>
+          <p id="p-6-1">
+            <a class="p-num" href="#p-6-1" aria-label="Link to paragraph 6.1">&para;6.1</a>
+            <strong>Honest verdict:</strong> Is Rust a good choice for a greenfield operating system
+            in 2026? Unquestionably yes. Is it the <em>best</em> choice for Soliton?
+            <strong>Yes — with eyes wide open about where C/C++ still have an edge.</strong>
+            For a new OS built from scratch with a small core team and AI-assisted workflows, Rust
+            wins decisively because the compiler acts as an tireless, zero-negotiation auditor:
+            spatial and temporal memory safety across 90%+ of the codebase, <code>Send</code>/<code>Sync</code>
+            concurrency guards, exhaustive pattern matching over hardware states, first-class
+            <code>no_std</code> host testing, and built-in tools like Miri, <code>loom</code>, and
+            Kani.
+          </p>
+
+          <p id="p-6-2">
+            <a class="p-num" href="#p-6-2" aria-label="Link to paragraph 6.2">&para;6.2</a>
+            Where do C and C++ still hold practical advantages? First, <strong>existing ecosystem
+            gravity</strong>: Linux, Mesa GPU drivers, and LLVM are C/C++ giants, which is why
+            Soliton plans a clean POSIX/C platform via <code>relibc</code> in M2/M5 rather than
+            pretending C does not exist.<a class="cite" id="cite-6" href="#ref-6" aria-label="Reference 6">[6]</a>
+            Second, <strong>compile latency</strong>: C compiles faster on tiny edits, so Soliton
+            invests heavily in fast linkers (<code>mold</code>), <code>sccache</code>, and small
+            crates (<a href="../03/index.html">Entry 03</a>). Third, <strong>intrusive data
+            structures</strong> take slightly more upfront design in Rust — a cost we gladly pay
+            once in exchange for catching decades of use-after-free bugs before a kernel ever boots.
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 186" role="img" aria-labelledby="bug-catch-t bug-catch-d">
+                <title id="bug-catch-t">When common OS bug classes are caught in C versus Rust</title>
+                <desc id="bug-catch-d">Comparison showing C catching use-after-free, data races, and ignored error codes mostly at runtime crashes or audits, whereas Rust catches use-after-free, data races, null dereferences, and unhandled Option/Result at compile time while runtime/Miri/Kani catch logic panics and unsafe invariants.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WHEN KERNEL BUGS ARE CAUGHT · COMPILE TIME VS SILENT RUNTIME CORRUPTION</text>
+
+                <!-- Headers -->
+                <text x="20" y="48" font-family="monospace" font-size="10" fill="#62625c">BUG CLASS</text>
+                <text x="235" y="48" font-family="monospace" font-size="10" fill="#5e4b27">C / C++</text>
+                <text x="455" y="48" font-family="monospace" font-size="10" fill="#25563b">RUST (SOLITON)</text>
+                <line x1="16" y1="56" x2="664" y2="56" stroke="#141413" stroke-width="1" />
+
+                <!-- Row 1 -->
+                <text x="20" y="78" font-family="sans-serif" font-size="11.5" fill="#141413">Use-after-free / dangling ptr</text>
+                <rect x="235" y="64" width="196" height="20" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="333" y="78" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">Runtime crash / KASAN</text>
+                <rect x="455" y="64" width="205" height="20" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="557" y="78" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">Compile error (safe code)</text>
+
+                <!-- Row 2 -->
+                <text x="20" y="106" font-family="sans-serif" font-size="11.5" fill="#141413">Unsynchronized cross-CPU write</text>
+                <rect x="235" y="92" width="196" height="20" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="333" y="106" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">Rare race in production</text>
+                <rect x="455" y="92" width="205" height="20" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="557" y="106" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">Compile error (Send/Sync)</text>
+
+                <!-- Row 3 -->
+                <text x="20" y="134" font-family="sans-serif" font-size="11.5" fill="#141413">Ignored error / null pointer</text>
+                <rect x="235" y="120" width="196" height="20" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="333" y="134" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">Page fault / silent corrupt</text>
+                <rect x="455" y="120" width="205" height="20" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="557" y="134" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">Compile error (Option/Result)</text>
+
+                <!-- Row 4 -->
+                <text x="20" y="162" font-family="sans-serif" font-size="11.5" fill="#141413">Unsafe asm / logic panic / deadlock</text>
+                <rect x="235" y="148" width="196" height="20" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" />
+                <text x="333" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">Tests, fuzzing, proofs</text>
+                <rect x="455" y="148" width="205" height="20" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="557" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">Tests, Miri, Kani, isolation</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Rust shifts three major kernel bug classes to compile time,
+              while honest verification (tests, Miri, Kani, and Ring-3 fault isolation) still guards
+              the remaining <code>unsafe</code> and logic-bug boundary.
+            </figcaption>
+          </figure>
+
+          <p id="p-6-3">
+            <a class="p-num" href="#p-6-3" aria-label="Link to paragraph 6.3">&para;6.3</a>
+            <strong>How do we check that our Rust discipline actually holds?</strong> Mechanically,
+            not by code-review goodwill: <code>cargo xtask lint --selftest</code> runs AST and
+            manifest checks proving that (1) zero crates outside <code>kernel/{arch,core,mem}</code>
+            allow <code>unsafe</code>, (2) every <code>unsafe</code> block carries a
+            <code>// SAFETY:</code> justification, (3) zero files contain <code>#![feature(...)]</code>
+            (stable Rust source), and (4) zero <code>static mut</code> globals leak past the
+            per-CPU rule — and proves the linter itself by failing on 14 negative fixtures.<a class="cite" id="cite-7" href="#ref-7" aria-label="Reference 7">[7]</a>
+          </p>
+
+          <p id="p-6-4">
+            <a class="p-num" href="#p-6-4" aria-label="Link to paragraph 6.4">&para;6.4</a>
+            <strong>Reversal condition (ADR-006):</strong> If a future kernel requirement cannot be
+            expressed on stable Rust (for instance, a mandatory new hardware instruction or
+            calling convention unavailable via <code>asm!</code>), Soliton would still never fork
+            <code>rustc</code> or split compiler versions across crates; it would document a narrow,
+            isolated feature gate with an explicit sunset date and removal test. With our language
+            choice grounded, <a href="../03/index.html">Entry 03</a> builds the development workshop
+            that compiles, links, boots, and tests our Rust kernel in seconds.
+          </p>
+        </section>
+
+        <!-- 07 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">07</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-ub">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Undefined Behavior (UB)</strong> — In C, C++, and <code>unsafe</code> Rust,
+                UB does <em>not</em> mean "the program crashes cleanly" or "it produces a random
+                number." It means the language specification imposes <em>zero</em> requirements on
+                the compiled binary. Modern optimizing compilers (GCC, Clang, LLVM) mathematically
+                assume UB never occurs and use that assumption to delete null checks, remove loops,
+                or reorder memory writes across entire functions. In a Ring 0 kernel, a single UB
+                violation (such as dereferencing a misaligned pointer or aliasing two
+                <code>&amp;mut</code> references) can silently bypass security checks or corrupt
+                unrelated page tables. That is why Soliton runs <code>Miri</code> (Tree Borrows) and
+                <code>debug-assertions</code> UB checks on host tests before code ever touches bare
+                metal.
+                <a class="ref-back" href="#t-g-ub" aria-label="Return to term undefined behavior">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 08 · References -->
+        <section id="references">
+          <h2><span class="sec-num">08</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Matt Miller (Microsoft MSRC, BlueHat IL 2019), Chromium Security Memory Safety Report (2020), and Google Android Security Blog "Memory Safe Languages in Android 13" (2022) — empirical ~70% memory-safety vulnerability share in large C/C++ codebases. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span><em>The Rustonomicon: The Dark Arts of Unsafe Rust</em> (open Rust documentation) — aliasing rules, <code>#[repr(C)]</code>/<code>packed</code>, <code>UnsafeCell</code>, <code>MaybeUninit</code>, and FFI/MMIO soundness. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>Soliton OS comparison dossier, <code>docs/research/15-comparison.md</code> and <code>docs/research/04-theseus.md</code> — measured lessons from Asterinas, Theseus, DragonOS, edos, Fomos, and Redox. <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>Soliton ADR-006 (<code>docs/plan/18-decisions.md</code>) and <code>docs/research/18-dev-environment-and-testing.md</code> — direct source audit of <code>rust-lang/rust</code> (<code>75a3786a</code>) on stable Rust 1.100 kernel capabilities and sanitizers. <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-5">
+              <span class="ref-id">[5]</span>
+              <span>Soliton repository, <code>kernel/abi/src/lib.rs</code> (lines 23–46) and <code>kernel/abi/src/kani_proofs.rs</code> — <code>#![no_std]</code>, <code>#![forbid(unsafe_code)]</code> ABI crate with host tests and Kani proofs. <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-6">
+              <span class="ref-id">[6]</span>
+              <span>Soliton ADR-005 (<code>docs/plan/18-decisions.md</code>) — Redox-template <code>std</code> target and <code>relibc</code> POSIX/C platform strategy. <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-7">
+              <span class="ref-id">[7]</span>
+              <span>Soliton policy linter, <code>tools/xtask/src/lint.rs</code> — 6 lint families and 14 negative fixtures enforcing unsafe allow-list, zero <code>#![feature]</code>, layering, and per-CPU rules. <a class="ref-back" href="#cite-7" aria-label="Return to citation 7">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../01/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">01 — The Soliton Master Plan &amp; Curriculum</span>
+          </a>
+          <a class="pager-link is-next" href="../03/index.html">
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">03 — Building the Workshop: Toolchain, QEMU &amp; T0–T5</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#problem"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#bare-metal-rules"><span class="toc-n">02</span>Bare-Metal Demands</a></li>
+          <li><a href="#rust-vs-c-cpp"><span class="toc-n">03</span>Rust vs C vs C++</a></li>
+          <li><a href="#rust-pitfalls"><span class="toc-n">04</span>Six Bare-Metal Rust Rules</a></li>
+          <li><a href="#soliton-realization"><span class="toc-n">05</span>Real Soliton ABI Code</a></li>
+          <li><a href="#verdict"><span class="toc-n">06</span>Verdict, Checks &amp; Limits</a></li>
+          <li><a href="#glossary"><span class="toc-n">07</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">08</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 02 · Foundations</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>

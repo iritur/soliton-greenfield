@@ -1,0 +1,522 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Milestones &amp; Progress · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="index.html" aria-current="page">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>milestones/index.html</span>
+    </div>
+
+    <header class="article-header is-wide">
+      <p class="eyebrow">Work Progress · Snapshot 2026-12-08</p>
+      <h1>Milestones &amp; Progress</h1>
+      <p class="standfirst">
+        A quiet, single-glance map of what is built and verified, where development stands today,
+        and every milestone remaining between M0 and a self-hosting Soliton release.
+      </p>
+      <div class="article-meta">
+        <span><span class="status-tag is-now">Now · M1 Kernel &amp; Components</span></span>
+        <span>Source: docs/plan/21-roadmap.md</span>
+        <span>Baseline rule: Linux on the same hardware</span>
+      </div>
+    </header>
+
+    <!-- Top snapshot KPI strip -->
+    <section class="stat-strip" aria-label="Current progress metrics">
+      <div class="stat-cell">
+        <span class="stat-label">Where We Are</span>
+        <span class="stat-value is-accent">M1 · Kernel</span>
+        <span class="stat-sub">M0 5/6 done · M1.1–1.4 + 8-CPU SMP + 11 escapes landed</span>
+      </div>
+      <div class="stat-cell">
+        <span class="stat-label">Research &amp; Plan</span>
+        <span class="stat-value">28 ADRs</span>
+        <span class="stat-sub">22 studies · ~385 verified claims</span>
+      </div>
+      <div class="stat-cell">
+        <span class="stat-label">Dev &amp; Gate Suite</span>
+        <span class="stat-value">T3 · 40 / 40</span>
+        <span class="stat-sub">T2 27–30 · T4 43 · 15 no_skip · doctor 43/43</span>
+      </div>
+      <div class="stat-cell">
+        <span class="stat-label">Early Laptop Ratios</span>
+        <span class="stat-value">0.24&times; / 0.40&times;</span>
+        <span class="stat-sub">Syscall / IPC vs Linux (pre-Ref-VM, &lt; 2&times; gate)</span>
+      </div>
+    </section>
+
+    <div class="article-grid is-wide">
+      <article class="prose">
+        <!-- 01 · Visual Progress & Timeline -->
+        <section id="timeline">
+          <h2><span class="sec-num">01</span>Visual Timeline &amp; Progress</h2>
+          <p>
+            Each milestone ends with a system that boots and is measured against Linux on the same
+            hardware. Solid sage marks completed stages; Asagi mist blue marks active work; hollow
+            nodes mark milestones ahead.
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 760 372" role="img" aria-labelledby="tl-title tl-desc">
+                <title id="tl-title">Soliton development progress timeline from Research through M5</title>
+                <desc id="tl-desc">Horizontal milestone timeline showing Pre-M0 Research and Plan complete, M0 Foundations complete with five of six work packages done and skill evals pending, and M1 Kernel currently active with packages 1.1, 1.2, 1.4 and both M1.3 waves merged while efficiency gates remain open, followed by M2 through M5.</desc>
+
+                <!-- Legend strip -->
+                <rect x="20" y="14" width="10" height="10" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="36" y="23" font-family="monospace" font-size="10.5" fill="#25563b">DONE</text>
+                <rect x="92" y="14" width="10" height="10" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="108" y="23" font-family="monospace" font-size="10.5" fill="#27536e">WHERE WE ARE NOW</text>
+                <rect x="266" y="14" width="10" height="10" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" stroke-dasharray="3 2" />
+                <text x="282" y="23" font-family="monospace" font-size="10.5" fill="#27536e">LANDED · GATE OPEN</text>
+                <rect x="452" y="14" width="10" height="10" fill="#ffffff" stroke="#b6b6ae" stroke-width="1.2" />
+                <text x="468" y="23" font-family="monospace" font-size="10.5" fill="#62625c">TO DO</text>
+                <text x="740" y="23" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">ACTIVE DAYS ESTIMATE</text>
+
+                <!-- "WE ARE HERE" indicator above M1 (x = 274) -->
+                <rect x="224" y="44" width="100" height="22" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="274" y="59" text-anchor="middle" font-family="monospace" font-size="10" font-weight="600" fill="#27536e" letter-spacing="0.06em">WE ARE HERE</text>
+                <line x1="274" y1="66" x2="274" y2="90" stroke="#27536e" stroke-width="1.2" />
+
+                <!-- Base straight timeline track -->
+                <line x1="58" y1="102" x2="702" y2="102" stroke="#dcdcd5" stroke-width="2" />
+                <!-- Completed segment (Research -> M0 -> into M1) -->
+                <line x1="58" y1="102" x2="274" y2="102" stroke="#25563b" stroke-width="2.5" />
+                <!-- Active partial progress inside M1 -->
+                <line x1="274" y1="102" x2="312" y2="102" stroke="#27536e" stroke-width="2.5" />
+
+                <!-- Node 0: Research & Plan (Done) -->
+                <circle cx="58" cy="102" r="8" fill="#edf4ee" stroke="#25563b" stroke-width="1.6" />
+                <polyline points="54,102 57,105 62,99" fill="none" stroke="#25563b" stroke-width="1.5" />
+                <text x="58" y="130" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">PLAN</text>
+                <text x="58" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#141413">Research</text>
+                <text x="58" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">28 ADRs</text>
+
+                <!-- Node 1: M0 Foundations (Done, 5/6) -->
+                <circle cx="166" cy="102" r="8" fill="#edf4ee" stroke="#25563b" stroke-width="1.6" />
+                <polyline points="162,102 165,105 170,99" fill="none" stroke="#25563b" stroke-width="1.5" />
+                <text x="166" y="130" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">M0</text>
+                <text x="166" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#141413">Foundations</text>
+                <text x="166" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">10–15 d</text>
+
+                <!-- Node 2: M1 Kernel (NOW) -->
+                <circle cx="274" cy="102" r="11" fill="#ebf2f6" stroke="#27536e" stroke-width="1.4" />
+                <circle cx="274" cy="102" r="5" fill="#27536e" />
+                <text x="274" y="130" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#27536e">M1</text>
+                <text x="274" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">Kernel</text>
+                <text x="274" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">40–70 d</text>
+
+                <!-- Node 3: M2 Platform -->
+                <circle cx="382" cy="102" r="7" fill="#ffffff" stroke="#9e9e96" stroke-width="1.4" />
+                <text x="382" y="130" text-anchor="middle" font-family="monospace" font-size="11" fill="#62625c">M2</text>
+                <text x="382" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">Platform</text>
+                <text x="382" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">50–80 d</text>
+
+                <!-- Node 4: M3 Display -->
+                <circle cx="490" cy="102" r="7" fill="#ffffff" stroke="#9e9e96" stroke-width="1.4" />
+                <text x="490" y="130" text-anchor="middle" font-family="monospace" font-size="11" fill="#62625c">M3</text>
+                <text x="490" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">Display</text>
+                <text x="490" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">60–90 d</text>
+
+                <!-- Node 5: M4 Desktop -->
+                <circle cx="598" cy="102" r="7" fill="#ffffff" stroke="#9e9e96" stroke-width="1.4" />
+                <text x="598" y="130" text-anchor="middle" font-family="monospace" font-size="11" fill="#62625c">M4</text>
+                <text x="598" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">Desktop</text>
+                <text x="598" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">70–110 d</text>
+
+                <!-- Node 6: M5 Release -->
+                <circle cx="702" cy="102" r="7" fill="#ffffff" stroke="#9e9e96" stroke-width="1.4" />
+                <text x="702" y="130" text-anchor="middle" font-family="monospace" font-size="11" fill="#62625c">M5</text>
+                <text x="702" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">Self-Host</text>
+                <text x="702" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">60–100 d</text>
+
+                <!-- Divider + M0 6-segment detail bar -->
+                <line x1="20" y1="190" x2="740" y2="190" stroke="#e6e6e0" stroke-width="1" />
+                <text x="20" y="212" font-family="monospace" font-size="10.5" fill="#25563b" letter-spacing="0.06em">M0 FOUNDATIONS DETAIL (6 WORK PACKAGES)</text>
+                <text x="740" y="212" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">5 DONE · 1 EVAL PENDING</text>
+
+                <rect x="20" y="224" width="114" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="77" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">0.1 Harness</text>
+
+                <rect x="141" y="224" width="114" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="198" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#27536e">0.6 .zcode</text>
+
+                <rect x="262" y="224" width="114" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="319" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">0.2 Baselines</text>
+
+                <rect x="383" y="224" width="114" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="440" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">0.3 Renderer</text>
+
+                <rect x="504" y="224" width="114" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="561" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">0.4 UEFI Boot*</text>
+
+                <rect x="625" y="224" width="115" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="682" y="242" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">0.5 Profiles CI</text>
+
+                <!-- Divider + M1 8-segment detail bar -->
+                <line x1="20" y1="272" x2="740" y2="272" stroke="#e6e6e0" stroke-width="1" />
+                <text x="20" y="294" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">M1 KERNEL &amp; FIRST COMPONENTS DETAIL (8 WORK PACKAGES)</text>
+                <text x="740" y="294" text-anchor="end" font-family="monospace" font-size="10.5" fill="#62625c">WAVES LANDED · GATES OPEN</text>
+
+                <rect x="20" y="306" width="86" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="63" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">1.1 ABI+Diag</text>
+
+                <rect x="110" y="306" width="86" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="153" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">1.2 Arch</text>
+
+                <rect x="200" y="306" width="86" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="243" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">1.3 Core</text>
+
+                <rect x="290" y="306" width="86" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="333" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">1.4 Sched+Mem</text>
+
+                <rect x="380" y="306" width="86" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="423" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">1.5 Runtime</text>
+
+                <rect x="470" y="306" width="86" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="513" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">1.6 Drivers</text>
+
+                <rect x="560" y="306" width="86" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="603" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">1.7 Sim+Litmus</text>
+
+                <rect x="650" y="306" width="86" height="28" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="693" y="324" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">1.8 Counters</text>
+
+                <text x="20" y="348" font-family="monospace" font-size="10" fill="#62625c">Note: M1.3 wave 2 merged 2026-12-05 — IPC kinds + dispatcher arms; 1.3 residual: threads, processes, jobs,</text>
+                <text x="20" y="364" font-family="monospace" font-size="10" fill="#62625c">guest negative boots. *VMware + reference-hardware boot checks are human gates. M0 residual: skill eval Round 1.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Timeline 01</strong> Full path from completed architecture studies through the
+              realized M0 Foundations to M5 Self-Hosting, with M0's six and M1's eight work packages
+              broken out below.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 02 · Where We Are Now -->
+        <section id="now">
+          <h2><span class="sec-num">02</span>Where We Are Now</h2>
+          <div class="now-panel">
+            <div class="now-panel-head">
+              <h3 class="now-panel-title">M1 — Kernel &amp; First Components</h3>
+              <span class="status-tag is-now">Active · 4 of 8 packages landed</span>
+            </div>
+            <div class="now-panel-body">
+              <p>
+                M0 is realized: harness, Linux baselines, the CPU renderer decision
+                (<code>vello_cpu</code> behind a command-stream trait), the <code>M0 ok</code>
+                UEFI boot gate, and three-profile boots on every T3 run. The one open M0 gate is
+                skill eval Round 1 (M0.6); the VMware and reference-hardware boot checks are
+                human gates. On <code>main</code> (<code>324afb4</code>), M1.1–M1.4 core bring-up
+                is live in QEMU/KVM: all 22 declared syscalls dispatch, all 11 ADR-028 Ring-3
+                negative escape boots pass (<code>M1 boots ok</code>), 8-vCPU SMP boots with
+                per-AP timers/IPIs and AP guest preconditions (<code>RSP0</code>, syscall MSRs),
+                multi-task Ring-3 EEVDF/BORE scheduling runs on buddy-backed frames, and early
+                laptop-host comparisons record syscall refusal at 0.24&times; Linux
+                <code>getpid</code> and crossed-port IPC ping-pong at 0.40&times; a pinned Linux
+                pipe (sanctioned reference-VM claim and scheduler p99 tail still ahead).
+                Foundations &amp; kernel tutorials:
+                <a href="../01/index.html">Entries 01–05</a> and
+                <a href="../06/index.html">Entries 06–09</a>.
+              </p>
+
+              <ol class="wp-list">
+                <li class="wp-row is-done">
+                  <span class="wp-id">1.3</span>
+                  <span>
+                    <span class="wp-title">Core Objects, Handles, IPC &amp; 11 Ring-3 Escape Boots — Exited</span>
+                    <span class="wp-desc">All 22 declared syscalls live (empty stub ledger), per-process address spaces, <code>syscall</code>/<code>sysretq</code> + SMEP/SMAP/NXE, all 11 ADR-028 negative boots T3-gated (<code>M1 boots ok</code>).</span>
+                  </span>
+                  <span class="status-tag is-done">Exited</span>
+                </li>
+                <li class="wp-row is-done">
+                  <span class="wp-id">1.1</span>
+                  <span>
+                    <span class="wp-title">ABI &amp; Diagnostics Core — Exited</span>
+                    <span class="wp-desc">Wire/syscall/rights tables generated and boot-asserted (<code>M1 abi ok</code>, T3), 8-byte <code>SolError</code> const-pinned, 4 Kani universal proofs in <code>kernel/abi/src/kani_proofs.rs</code>.</span>
+                  </span>
+                  <span class="status-tag is-done">Exited</span>
+                </li>
+                <li class="wp-row is-now">
+                  <span class="wp-id">1.2</span>
+                  <span>
+                    <span class="wp-title">Arch Bring-Up &amp; 8-Core SMP — Landed</span>
+                    <span class="wp-desc">7-entry GDT/TSS + 8 AP banks, 256-gate IDT (incl. <code>0x50</code> IPI), paging, LAPIC, 8-vCPU SMP boot (<code>arch: smp ok</code>), AP guest preconditions (<a href="../06/index.html">Entries 06–09</a>). Open: AP guest execution polish.</span>
+                  </span>
+                  <span class="status-tag is-now">Active</span>
+                </li>
+                <li class="wp-row is-now">
+                  <span class="wp-id">1.4</span>
+                  <span>
+                    <span class="wp-title">Scheduler &amp; Memory — Ring-3 Integrated</span>
+                    <span class="wp-desc">Multi-task Ring-3 EEVDF + BORE burst + buddy-backed <code>MemArena</code> live in guest wave; laptop IPC 0.40&times; Linux pipe. Gate open: scheduler p99 tail on reference VM.</span>
+                  </span>
+                  <span class="status-tag is-now">Gate Open</span>
+                </li>
+                <li class="wp-row">
+                  <span class="wp-id">1.5</span>
+                  <span>
+                    <span class="wp-title">Runtime &amp; Component (User-Space Half)</span>
+                    <span class="wp-desc"><code>sol-runtime</code>, <code>sol-component</code>, <code>Env</code>, the manifest compiler; a "hello" component starts from a manifest and publishes a state tree.</span>
+                  </span>
+                  <span class="status-tag is-todo">To Do</span>
+                </li>
+                <li class="wp-row">
+                  <span class="wp-id">1.6</span>
+                  <span>
+                    <span class="wp-title">Boot, DevMgr &amp; First Drivers</span>
+                    <span class="wp-desc"><code>soliton-boot</code>, <code>soliton-devmgr</code>, PCI bus, <code>virtio</code> console/block/net/input; a driver killed 100 times under load goes unnoticed.</span>
+                  </span>
+                  <span class="status-tag is-todo">To Do</span>
+                </li>
+                <li class="wp-row">
+                  <span class="wp-id">1.7</span>
+                  <span>
+                    <span class="wp-title">Sim &amp; Verification Instruments</span>
+                    <span class="wp-desc">Deterministic EEVDF simulator, <code>herd7</code>/shuttle litmus, Miri, first Kani harnesses, ranked <code>lockdep</code>, <code>no_skip.txt</code> (15 guards already live).</span>
+                  </span>
+                  <span class="status-tag is-todo">To Do</span>
+                </li>
+                <li class="wp-row">
+                  <span class="wp-id">1.8</span>
+                  <span>
+                    <span class="wp-title">Kernel-Entry &amp; Copy Counters</span>
+                    <span class="wp-desc">A block request and a network packet in flight cross no boundary and copy no data.</span>
+                  </span>
+                  <span class="status-tag is-todo">To Do</span>
+                </li>
+              </ol>
+            </div>
+          </div>
+        </section>
+
+        <!-- 03 · What Has Been Done -->
+        <section id="done">
+          <h2><span class="sec-num">03</span>What Has Been Done</h2>
+          <p>
+            Every completed foundation artifact below is committed and verified on <code>main</code>.
+          </p>
+
+          <div class="done-grid">
+            <div class="done-card">
+              <div class="done-card-head">
+                <h3>Research &amp; Audits</h3>
+                <span class="status-tag is-done">Done</span>
+              </div>
+              <ul>
+                <li>22 primary-source studies (<code>00</code>–<code>20</code> + <code>15b</code> companion repos)</li>
+                <li>~385 claims across Studies 01–14 independently verified</li>
+                <li>Host benchmarks for TOML vs KDL, Python vs Lua, HiDPI area filter</li>
+                <li>Elpe package-manager audit folded into ADR-023</li>
+              </ul>
+            </div>
+
+            <div class="done-card">
+              <div class="done-card-head">
+                <h3>Architecture &amp; 28 ADRs</h3>
+                <span class="status-tag is-done">Done</span>
+              </div>
+              <ul>
+                <li><code>ADR-001</code>..<code>ADR-028</code> with C1–C7 scores &amp; reversal triggers</li>
+                <li>Capability kernel + declared isolation profiles + SPSC rings</li>
+                <li>Retained-scene UI + HiDPI supersampling (ADR-027)</li>
+                <li>8-byte <code>SolError</code> + lockless per-CPU <code>sol-diag</code> (ADR-026)</li>
+                <li>Capability escape suite: ten named escapes pinned by mutations (ADR-028)</li>
+              </ul>
+            </div>
+
+            <div class="done-card">
+              <div class="done-card-head">
+                <h3>32-Crate Workspace</h3>
+                <span class="status-tag is-done">Done</span>
+              </div>
+              <ul>
+                <li>Clean 6-directory root (<code>kernel</code>, <code>system</code>, <code>ui</code>, <code>apps</code>, <code>tools</code>, <code>docs</code>)</li>
+                <li><code>unsafe</code> forbidden workspace-wide outside <code>kernel/{arch,core,mem}</code></li>
+                <li>Downward layer graph &amp; zero <code>#![feature]</code> machine-checked</li>
+                <li>Stable Rust 1.100.1 + isolated nightly pin in <code>toolchain-pins.toml</code></li>
+                <li>M1 wave 1 + M1.3 waves 1–2 merged: handle table, dispatcher, IPC kinds (<code>402b50a</code>, <code>777099b</code>, <code>ca7cb4a</code>)</li>
+              </ul>
+            </div>
+
+            <div class="done-card">
+              <div class="done-card-head">
+                <h3>Tooling, CI &amp; Harness</h3>
+                <span class="status-tag is-done">Done</span>
+              </div>
+              <ul>
+                <li><code>verify.py</code> (T0–T3 + diff classifier + 15 <code>no_skip.txt</code> guards; 24 T2 checks green)</li>
+                <li>Developer CLIs: <code>build.py</code> / <code>run.py</code> / <code>test.py</code> / <code>bench.py</code> on a shared TUI</li>
+                <li><code>setup.py</code> Arch TUI + KVM &amp; sysctl tuning (<code>doctor 43/43</code>)</li>
+                <li><code>lock.py</code>, <code>vm.py</code> (QEMU/KVM+QMP), <code>image.py</code> (`.img`/`.vmdk`/`.iso`)</li>
+                <li>GitHub CI (PR T2, main T3, nightly T4 + loud alarm) &amp; <code>.zcode/</code></li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- 04 · What Has To Be Done -->
+        <section id="todo">
+          <h2><span class="sec-num">04</span>What Has To Be Done</h2>
+          <p>
+            M0 is realized and M1 is underway; five milestones carry Soliton from the first kernel
+            frame to a self-hosting desktop. Click any milestone in the timeline or scan each gate below.
+          </p>
+
+          <div class="milestone-stack">
+            <article id="m1" class="milestone-card is-now">
+              <div class="milestone-top">
+                <h3 class="milestone-title"><span class="milestone-code">M1</span>Kernel &amp; First Components</h3>
+                <span class="milestone-meta"><span>40–70 active days</span><span class="status-tag is-now">In Progress · 4/8 landed</span></span>
+              </div>
+              <p>
+                Capability kernel (<code>sol-abi</code>, <code>sol-arch</code>, <code>sol-core</code>,
+                <code>sol-sched</code> EEVDF, <code>sol-mem</code>), 8-byte <code>SolError</code> &amp;
+                <code>sol-diag</code> per-CPU rings, component manager, first <code>virtio</code>
+                drivers, deterministic simulator (<code>tools/sim</code>), and 11 negative escape boots.
+                Landed so far: M1 wave 1 (ABI tables, arch BSP bring-up, EEVDF scheduler and memory)
+                and both M1.3 waves (object model, dispatcher, IPC kinds, ADR-028 escape suite);
+                efficiency gates wait on the first Linux-on-reference-VM measurement run.
+              </p>
+              <div class="milestone-gate">
+                <strong>Efficiency Gate</strong> IPC round trip, context switch, and null handle op within 2× Linux on Ref VM; scheduler p99 within 3×.
+              </div>
+            </article>
+
+            <article id="m2" class="milestone-card is-todo">
+              <div class="milestone-top">
+                <h3 class="milestone-title"><span class="milestone-code">M2</span>Platform &amp; Hardware Drivers</h3>
+                <span class="milestone-meta"><span>50–80 active days</span><span class="status-tag is-todo">To Do</span></span>
+              </div>
+              <p>
+                <code>relibc</code> + <code>x86_64-unknown-soliton</code> Rust <code>std</code> target
+                with <code>dlopen</code>, NVMe / xHCI / AHCI / e1000e drivers, RedoxFS with 1,000-cut
+                power-loss verification, <code>smoltcp</code> networking, VT-d/AMD-Vi IOMMU domains,
+                <code>Labgrid</code> bare-metal HIL on Ref A, and <code>soliton-forge</code> cross-builds.
+              </p>
+              <div class="milestone-gate">
+                <strong>Efficiency Gate</strong> Block I/O, file copy, and TCP throughput/p99 at &ge; 90% of Linux on the same hardware (evaluates ADR-001).
+              </div>
+            </article>
+
+            <article id="m3" class="milestone-card is-todo">
+              <div class="milestone-top">
+                <h3 class="milestone-title"><span class="milestone-code">M3</span>Display &amp; Shell</h3>
+                <span class="milestone-meta"><span>60–90 active days</span><span class="status-tag is-todo">To Do</span></span>
+              </div>
+              <p>
+                Display service over virtio-gpu, Wayland-wire <code>sol-compositor</code> / <code>soliton-graphics</code>, input
+                service, first-party UI stack (<code>sol-render</code>, <code>sol-text</code>,
+                <code>sol-layout</code>, <code>sol-widgets</code>), <code>soliton-shell</code>,
+                terminal / files / editor apps, <code>soliton-logs</code> FXT journal, and
+                byte-identical image builds.
+              </p>
+              <div class="milestone-gate">
+                <strong>Efficiency Gate</strong> CPU compositor within frame budgets; zero frames rendered at idle; input-to-photon within budget.
+              </div>
+            </article>
+
+            <article id="m4" class="milestone-card is-todo">
+              <div class="milestone-top">
+                <h3 class="milestone-title"><span class="milestone-code">M4</span>Desktop Completeness</h3>
+                <span class="milestone-meta"><span>70–110 active days</span><span class="status-tag is-todo">To Do</span></span>
+              </div>
+              <p>
+                Tier 2 Wayland protocols + IME, retained-scene protocol, native bare-metal 120 Hz
+                display + per-monitor fractional HiDPI supersampling (ADR-027), HDR/P3 colour
+                pipeline, HDA audio, <code>soliton-pkg</code> zero-blit <code>Pager</code> updates,
+                signed boot, Wasm/WIT extensions, accessibility, and the Venus GPU spike.
+              </p>
+              <div class="milestone-gate">
+                <strong>Exit Gate</strong> 120 Hz vblank jitter &le; 0.5 ms; 50-point interrupted update survival; HDR &Delta;E &lt; 2; Wasm escape tests green.
+              </div>
+            </article>
+
+            <article id="m5" class="milestone-card is-todo">
+              <div class="milestone-top">
+                <h3 class="milestone-title"><span class="milestone-code">M5</span>Self-Hosting &amp; Release</h3>
+                <span class="milestone-meta"><span>60–100 active days</span><span class="status-tag is-todo">To Do</span></span>
+              </div>
+              <p>
+                Native clang/Rust/<code>soliton-forge</code> building on Soliton, Git + code editor,
+                continuous ABI &amp; parser fuzzing, Kani + Verus verification pipeline with per-line
+                verified stats, laptop power management &amp; suspend/resume, KCFI/CET hardening cost
+                table, symbolised crash dumps, and T5 release gate.
+              </p>
+              <div class="milestone-gate">
+                <strong>Release Gate</strong> Every requirement in <code>16-principles-and-requirements.md</code> demonstrated by command; byte-identical release image.
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- 05 · Cross-links -->
+        <nav class="post-pager" aria-label="Section navigation">
+          <a class="pager-link" href="../workflow/index.html">
+            <span class="pager-dir">&larr; Workflow</span>
+            <span class="pager-title">How Changes Move (T0–T5)</span>
+          </a>
+          <a class="pager-link is-next" href="../phases/index.html">
+            <span class="pager-dir">Phases &rarr;</span>
+            <span class="pager-title">Five Build Phases &amp; Gate Schedule</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Page contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#timeline"><span class="toc-n">01</span><span>Visual Timeline</span></a></li>
+          <li><a href="#now"><span class="toc-n">02</span><span>Where We Are Now</span></a></li>
+          <li><a href="#done"><span class="toc-n">03</span><span>What Is Done</span></a></li>
+          <li><a href="#todo"><span class="toc-n">04</span><span>What Is Ahead</span></a></li>
+          <li><a href="#m1"><span class="toc-n">M1</span><span>Kernel</span></a></li>
+          <li><a href="#m2"><span class="toc-n">M2</span><span>Platform</span></a></li>
+          <li><a href="#m3"><span class="toc-n">M3</span><span>Display &amp; Shell</span></a></li>
+          <li><a href="#m4"><span class="toc-n">M4</span><span>Desktop</span></a></li>
+          <li><a href="#m5"><span class="toc-n">M5</span><span>Self-Hosting</span></a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="#main">&uarr; Top of page</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Milestones &amp; Progress</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>
