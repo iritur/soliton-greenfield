@@ -15,3 +15,5 @@ Score table (each prompt `/10`, PASS ≥ `7.0`). Run `soliton-skill-tester` → 
 | `soliton-committer` | `prompt-1` | — | pending | — | — | — |
 | `soliton-security-review` | `prompt-1` | — | pending | — | — | — |
 | `soliton-documentation` | `prompt-1` | — | pending | — | — | — |
+| `soliton-blog-plan` | `prompt-1` | — | pending | — | — | — |
+| `soliton-blog-write` | `prompt-1` | — | pending | — | — | — |
