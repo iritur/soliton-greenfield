@@ -1,0 +1,856 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>13 — Physical Frame Allocators and Per-Process Address Spaces (frames.rs, address_space.rs &amp; sol-mem) · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 13 · M1.2 / M1.4 Physical Memory &amp; Address Spaces</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 13 · Living Virtual Memory — frames.rs, address_space.rs &amp; sol-mem</p>
+      <h1>Physical Frame Allocators and Per-Process Address Spaces</h1>
+      <p class="standfirst">
+        Entry 07 proved the bit format of x86-64 four-level page tables as pure host logic. Now we
+        bring virtual memory to life on real RAM: parsing Limine's memory map without handing out
+        the kernel's own live page tables, splitting and coalescing frames with Kenneth Knowlton's
+        buddy algorithm and per-CPU caches, sanitizing cloned Ring-3 PML4s, and dissecting two real
+        silent-wedge bugs Soliton caught and hardened permanently.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Milestones M1.2 &amp; M1.4 · ADR-008</span>
+        <span>34 min read</span>
+        <span class="meta-pill">Implemented &amp; Verified (46 Host Tests + KVM)</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Turning Pure Page-Table Math into Living Process Isolation</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            In <a href="../07/index.html">Entry 07</a> we mastered the static rules of x86-64
+            four-level paging: how a canonical virtual address splits into four 9-bit indices
+            (<code>PML4 &rarr; PDPT &rarr; PD &rarr; PT</code>) and how a 64-bit <code>Pte</code>
+            encodes a physical frame address plus permission bits. Up to that point, however, our
+            kernel never actually <em>allocated</em> a single byte of physical RAM or constructed a
+            live page table of its own — it simply rode on the temporary tables Limine handed us at
+            boot (<a href="../04/index.html#p-5-2">Entry 04, &para;5.2</a>).
+          </p>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            To launch even one isolated Ring-3 user process — let alone run eleven hostile escape
+            tests and multi-task scheduling — we must solve two tightly coupled engineering
+            problems in exact sequence:
+          </p>
+          <ol>
+            <li>
+              <strong>Physical frame allocation (<code>frames.rs</code> &amp; <code>sol-mem</code>):</strong>
+              discover every usable 4 KiB frame of physical RAM, prove which frames already hold
+              our running kernel's code, <code>.bss</code>, and live page tables (so they are
+              <em>never</em> handed out!), serve fast order-0 allocations and coalescing
+              power-of-two blocks via a buddy allocator + per-CPU cache, and detect double-frees
+              or kernel-frame frees loudly.
+            </li>
+            <li>
+              <strong>Per-process virtual address spaces (<code>address_space.rs</code>):</strong>
+              allocate a private <code>PML4</code> root per process, mirror and sanitize the
+              kernel's upper half (<code>PML4[256..512]</code>), allocate missing intermediate
+              tables on demand through the HHDM, enforce <strong>W^X</strong> permissions
+              (<code>UserExec</code> vs <code>UserRw</code> with <code>NO_EXECUTE</code>), switch
+              <code>CR3</code>, and reclaim every single frame cleanly at process teardown with
+              zero leaks.
+            </li>
+          </ol>
+        </section>
+
+        <!-- 02 · Why Limine's memory map is a lie at boot -->
+        <section id="memmap-trap">
+          <h2><span class="sec-num">02</span>What Do We Need First? Limine's Memory Map — and Why Trusting It Blindly Destroys the Kernel</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Start with the naive mental model almost every student tries first. Firmware and Limine
+            give us a <strong>physical memory map</strong> (<code>MemmapSnapshot</code>): an array
+            of <code>(base, length, entry_type)</code> descriptors classifying physical RAM into
+            <code>USABLE</code>, <code>RESERVED</code>, <code>ACPI_RECLAIMABLE</code>,
+            <code>BOOTLOADER_RECLAIMABLE</code>, <code>EXECUTABLE_AND_MODULES</code>, and
+            <code>FRAMEBUFFER</code>. Surely an allocator can just scan every
+            <code>MEMMAP_USABLE</code> span and hand out 4 KiB frames?
+          </p>
+
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            <strong>Wrong — and Soliton paid for discovering two real traps the hard way!</strong>
+            First, Limine constructs the initial 4-level page-table hierarchy our kernel boots on
+            out of plain <em>usable</em> RAM (or bootloader-reclaimable spans that overlap live
+            translations) without tagging individual table frames in the map.<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+            Second — and far sneakier — <strong>the kernel ELF's physical frames are NOT a simple
+            linear offset from its link base!</strong> When Limine loads ELF segments that straddle
+            alignment boundaries, each segment can land at its own physical placement: in Soliton's
+            <code>qemu-exit</code> release build, the kernel's <code>.bss</code> mapped roughly
+            <strong>1 MiB below</strong> the ELF file's physical base! An early allocator that
+            excluded only <code>[file_base, file_base + file_len)</code> cheerfully handed the
+            running kernel's own <code>.bss</code> frames to a Ring-3 guest — which zero-filled them
+            as a new page table and instantly destroyed the kernel's static variables!
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 236" role="img" aria-labelledby="mmap-t mmap-d">
+                <title id="mmap-t">Physical RAM layout at boot showing hidden kernel page tables and non-linear .bss inside MEMMAP_USABLE</title>
+                <desc id="mmap-d">Horizontal strip of physical RAM from 0 to 512 MiB showing Low Firmware/Reserved memory, a large MEMMAP_USABLE span containing hidden live CR3 page-table frames and a non-linearly placed kernel .bss section ~1 MiB below the kernel ELF text, and high usable RAM above all excluded frames where Soliton carves the buddy-backed MemArena window and bumps downward.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">REAL PHYSICAL RAM AT BOOT · WHY NAIVE MEMMAP ALLOCATORS OVERWRITE THE KERNEL</text>
+
+                <!-- RAM bar -->
+                <rect x="16" y="42" width="76" height="58" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="54" y="67" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">0..1 MiB</text>
+                <text x="54" y="83" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#62625c">Legacy/BIOS</text>
+
+                <rect x="92" y="42" width="110" height="58" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="147" y="67" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#141413">MEMMAP_USABLE</text>
+                <text x="147" y="83" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">low free RAM</text>
+
+                <!-- Hidden .bss & page tables -->
+                <rect x="202" y="42" width="112" height="58" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.4" />
+                <text x="258" y="62" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">KERNEL .bss</text>
+                <text x="258" y="77" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">+ LIVE CR3 PT</text>
+                <text x="258" y="92" text-anchor="middle" font-family="sans-serif" font-size="8.5" fill="#5e4b27">(marked USABLE!)</text>
+
+                <rect x="314" y="42" width="84" height="58" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="356" y="67" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">ELF .text</text>
+                <text x="356" y="83" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#27536e">EXEC_MOD</text>
+
+                <rect x="398" y="42" width="122" height="58" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="459" y="65" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#141413">Bump Region</text>
+                <text x="459" y="82" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#27536e">&larr; walks down</text>
+
+                <rect x="520" y="42" width="144" height="58" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="592" y="64" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">BUDDY WINDOW</text>
+                <text x="592" y="80" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#25563b">sol-mem MemArena</text>
+                <text x="592" y="94" text-anchor="middle" font-family="monospace" font-size="8" fill="#25563b">above all excluded!</text>
+
+                <!-- Arrows & explanation -->
+                <rect x="16" y="118" width="648" height="102" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" />
+                <text x="28" y="138" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">SOLITON'S LAYOUT-INDEPENDENT EXCLUSION PROTOCOL (commit e851e8f):</text>
+                <text x="28" y="157" font-family="sans-serif" font-size="10" fill="#3b3b38">1. collect_table_frames(hhdm, cr3) walks all 4 levels of live CR3 &rarr; excludes every PML4/PDPT/PD/PT frame.</text>
+                <text x="28" y="175" font-family="sans-serif" font-size="9.5" fill="#3b3b38">2. collect_range_leaf_frames() walks the kernel VA range &rarr; excludes real .bss/.data leaves!</text>
+                <text x="28" y="193" font-family="sans-serif" font-size="9.5" fill="#25563b">3. Pool-init self-check (guest.rs): translates 14 kernel statics via CR3 &amp; asserts each is excluded.</text>
+                <text x="28" y="211" font-family="monospace" font-size="8.5" fill="#62625c">Bonus: carving regions top-down leaves low 1 MiB firmware/DMA memory untouched by construction.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> Why physical exclusion must walk the live <code>CR3</code>
+              translation itself rather than guessing physical spans from ELF headers.
+            </figcaption>
+          </figure>
+
+          <p id="p-2-3">
+            <a class="p-num" href="#p-2-3" aria-label="Link to paragraph 2.3">&para;2.3</a>
+            Notice one subtle 64-bit arithmetic gem inside
+            <code>collect_range_leaf_frames()</code> (<code>address_space.rs:488–509</code>):
+            at level 0 (the PML4), each of the 512 entries spans 512 GiB
+            (<code>stride = 1 &lt;&lt; 39</code>). Entries <code>256..512</code> represent the
+            <em>canonical higher half</em>, so their starting virtual address is NOT
+            <code>i &times; 512 GiB</code> — you MUST OR in the 16 sign-extension bits
+            <code>0xFFFF_0000_0000_0000</code>, and use <code>wrapping_add(stride)</code> because
+            the topmost PML4 slot (<code>511</code>) ends at <code>2<sup>64</sup></code> (wrapping
+            cleanly to <code>0</code>)! Without that canonical sign-extension, the walker never
+            intersects the kernel's higher-half virtual addresses and excludes <em>nothing</em>!
+          </p>
+        </section>
+
+        <!-- 03 · Allocator History & Buddy Math -->
+        <section id="buddy-algorithm">
+          <h2><span class="sec-num">03</span>Why a Buddy Allocator + Per-CPU Cache? Comparing Four Classic Physical Allocators</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Once you know which frames are safely free, what data structure should hand them out?
+            Sixty years of OS design converged through four distinct physical-frame allocators,
+            each with crisp pros and cons:<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+
+          <div class="spec-table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th scope="col">Allocator</th>
+                  <th scope="col">Alloc / Free Cost</th>
+                  <th scope="col">Pros</th>
+                  <th scope="col">Fatal Flaw Alone</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>1. Bump Cursor</strong></td>
+                  <td class="num">O(1) / none</td>
+                  <td>Tiny (~20 lines), zero metadata, ideal for early boot.</td>
+                  <td>Cannot reuse freed frames; RAM runs out forever.</td>
+                </tr>
+                <tr>
+                  <td><strong>2. Free-List Stack</strong></td>
+                  <td class="num">O(1) / O(1)</td>
+                  <td>Zero search, fast order-0 push/pop.</td>
+                  <td>Cannot allocate contiguous 2 MiB huge pages or DMA rings once fragmented; vulnerable to double-free corruption if unchecked.</td>
+                </tr>
+                <tr>
+                  <td><strong>3. Flat Frame Bitmap</strong></td>
+                  <td class="num">O(N) / O(1)</td>
+                  <td>1 bit per 4 KiB frame (32 KiB per GiB); trivial double-free check.</td>
+                  <td>Linear scan degrades on multi-GiB RAM; slow to find aligned contiguous spans.</td>
+                </tr>
+                <tr>
+                  <td><strong>4. Buddy + Per-CPU Cache</strong> (Linux, Asterinas CortenMM, Soliton)</td>
+                  <td class="num">O(1) hot / O(order) split</td>
+                  <td>Coalesces adjacent freed frames back into 2 MiB / 1 GiB blocks in microseconds; per-CPU cache absorbs 95%+ of order-0 requests with zero locks!</td>
+                  <td>Internal rounding to powers of two; small order-0 bursts can shatter huge blocks unless guarded by a <strong>contiguity reserve</strong>.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            Invented by Kenneth Knowlton at Bell Labs in 1965 (and popularized by Donald Knuth in
+            <em>TAOCP</em> Vol. 1 §2.5), the
+            <a class="term" href="#mn-1" id="t-mn-1">Buddy Allocator</a> manages power-of-two blocks
+            of size <code>2<sup>order</sup></code> frames (order 0 = 4 KiB, order 1 = 8 KiB, …,
+            order 9 = 2 MiB, up to Soliton's <code>BUDDY_ORDER_CAP = 16</code> = 256 MiB per
+            span).<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+            Why is it called a "buddy" allocator? Because every aligned block of size
+            <code>2<sup>k</sup></code> starting at frame index <code>b</code> has <strong>exactly
+            one</strong> uniquely determined sibling ("buddy") at frame index
+            <code>buddy(b, k) = b ^ (1 &lt;&lt; k)</code> (a single bitwise XOR)! When a block is
+            freed, if its buddy is also completely free, they instantly merge into one larger block
+            of order <code>k + 1</code> — cascading upward all the way to the root!
+          </p>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>Buddy address formula</strong> — for a block of
+            <code>2<sup>k</sup></code> frames at relative index <code>b</code>, its twin sits at
+            <code>b ^ (1 &lt;&lt; k)</code>. Example: at order 0, frame 0's buddy is 1; at order 1,
+            block <code>[0..2)</code>'s buddy is <code>[2..4)</code>.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term Buddy Allocator">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-3-3">
+            <a class="p-num" href="#p-3-3" aria-label="Link to paragraph 3.3">&para;3.3</a>
+            <strong>Worked 8-frame example of Soliton's <code>NodeBuddy</code> (<code>kernel/mem/src/buddy.rs</code>):</strong>
+            Most C kernels implement buddies with intrusive doubly-linked lists stored inside the
+            free frames themselves (requiring raw pointer dereferences through HHDM and making
+            double-frees corrupt list pointers!). Soliton's reference <code>NodeBuddy</code> uses a
+            100% safe, zero-allocation
+            <a class="term is-long" href="#g-antichain-bitmap" id="t-g-antichain-bitmap">antichain binary-tree bitmap</a>
+            (<code>entire_free</code>) paired with a leaf <code>used</code> bitmap and an
+            order-conservation counter array <code>free_blocks[0..=16]</code>. Trace an 8-frame
+            span (<code>order_max = 3</code>) splitting down to 1 frame and coalescing back up:
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 264" role="img" aria-labelledby="bud-t bud-d">
+                <title id="bud-t">Worked 8-frame NodeBuddy split and XOR coalesce walkthrough with order-conservation invariant</title>
+                <desc id="bud-d">Three sequential tree states over 8 frames (indices 0..7): Left (Initial) has root node 1 [0..8) marked free (free_blocks=[0,0,0,1], sum=8). Middle (After alloc order 0) splits [0..8) -> [0..4) + [4..8), [0..4) -> [0..2) + [2..4), [0..2) -> [0] USED + [1] free; antichain free nodes are [1], [2..4), [4..8) giving free_blocks=[1,1,1,0] and sum 1+2+4=7 frames. Right (After free frame 0) XORs 0^1=1 (free -> merge [0..2)), 0^2=2 (free -> merge [0..4)), 0^4=4 (free -> root [0..8) restored, sum=8).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WORKED 8-FRAME BUDDY EXAMPLE · SPLIT, INVARIANT CHECK &amp; XOR COALESCE</text>
+
+                <!-- State 1: Initial -->
+                <rect x="16" y="36" width="196" height="170" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="26" y="54" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">1 · INITIAL (8 FREE)</text>
+                <rect x="46" y="68" width="136" height="30" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="114" y="87" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">node 1: [0..8) = FREE</text>
+                <text x="114" y="122" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#62625c">(children bits stale</text>
+                <text x="114" y="136" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#62625c">until first split)</text>
+                <line x1="26" y1="156" x2="202" y2="156" stroke="#e6e6e0" stroke-width="1" />
+                <text x="26" y="174" font-family="monospace" font-size="8.5" fill="#25563b">free_blocks = [0,0,0,1]</text>
+                <text x="26" y="192" font-family="monospace" font-size="8.5" fill="#141413">sum = 1&times;8 = 8 frames</text>
+
+                <!-- Arrow 1->2 -->
+                <line x1="212" y1="120" x2="228" y2="120" stroke="#141413" stroke-width="1.1" />
+                <polygon points="232,120 226,116 226,124" fill="#141413" />
+
+                <!-- State 2: After alloc(order=0) -->
+                <rect x="234" y="36" width="212" height="170" fill="#ffffff" stroke="#27536e" stroke-width="1.2" />
+                <text x="244" y="54" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">2 · ALLOC 1 FRAME (SPLIT)</text>
+                <!-- Mini tree -->
+                <rect x="244" y="66" width="90" height="20" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="289" y="80" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">[0..4) split</text>
+                <rect x="344" y="66" width="92" height="20" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="390" y="80" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">[4..8) FREE (o2)</text>
+
+                <rect x="244" y="94" width="60" height="20" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="274" y="108" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">[0..2)</text>
+                <rect x="310" y="94" width="92" height="20" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="356" y="108" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">[2..4) FREE (o1)</text>
+
+                <rect x="244" y="122" width="52" height="22" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.3" />
+                <text x="270" y="137" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="600" fill="#5e4b27">0 USED</text>
+                <rect x="302" y="122" width="76" height="22" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="340" y="137" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">1 FREE (o0)</text>
+
+                <line x1="244" y1="156" x2="436" y2="156" stroke="#e6e6e0" stroke-width="1" />
+                <text x="244" y="174" font-family="monospace" font-size="8.5" fill="#27536e">free_blocks = [1,1,1,0]</text>
+                <text x="244" y="192" font-family="monospace" font-size="8.5" fill="#141413">1&times;1 + 1&times;2 + 1&times;4 = 7 free!</text>
+
+                <!-- Arrow 2->3 -->
+                <line x1="446" y1="120" x2="462" y2="120" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="466,120 460,116 460,124" fill="#25563b" />
+
+                <!-- State 3: Free frame 0 -->
+                <rect x="468" y="36" width="196" height="170" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="478" y="54" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">3 · FREE 0 (XOR MERGE)</text>
+                <text x="478" y="76" font-family="monospace" font-size="8.5" fill="#141413">o0: 0 ^ 1 = 1 (free!)</text>
+                <text x="478" y="92" font-family="sans-serif" font-size="9" fill="#25563b">&rarr; merge [0..2)</text>
+                <text x="478" y="112" font-family="monospace" font-size="8.5" fill="#141413">o1: 0 ^ 2 = 2 (free!)</text>
+                <text x="478" y="128" font-family="sans-serif" font-size="9" fill="#25563b">&rarr; merge [0..4)</text>
+                <text x="478" y="148" font-family="monospace" font-size="8.5" fill="#141413">o2: 0 ^ 4 = 4 (free!)</text>
+                <text x="478" y="164" font-family="sans-serif" font-size="9" font-weight="600" fill="#25563b">&rarr; root [0..8) FREE!</text>
+                <text x="478" y="192" font-family="monospace" font-size="8.5" fill="#25563b">free_blocks = [0,0,0,1]</text>
+
+                <text x="16" y="232" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Order-conservation invariant checked by host tests: sum_o (free_blocks[o] &lt;&lt; o) == free_frames after every op.</text>
+                <text x="16" y="250" font-family="sans-serif" font-size="9.5" fill="#5e4b27">Contiguity reserve (ADR-008): order-0 allocs cannot split the last order-9 (2 MiB) blocks kept for huge pages/DMA.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Hand-worked 8-frame split and XOR coalesce inside
+              <code>kernel/mem/src/buddy.rs</code>, illustrating antichain bitmaps and order
+              conservation.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 04 · Three-tier boot pool & Slice B buddy integration -->
+        <section id="three-tier-pool">
+          <h2><span class="sec-num">04</span>Soliton's Three-Tier <code>FramePool</code> &amp; Slice B Buddy Integration</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Rather than rewriting the entire boot allocator in one risky big-bang commit, Soliton
+            evolved <code>kernel/arch/src/frames.rs</code> cleanly in two waves: first a small
+            top-down bump + LIFO free-stack pool, and then <strong>Slice B (<code>fd1546d</code>)</strong>
+            embedding <code>sol_mem::MemArena&lt;1, 1, 64&gt;</code> (a 64-frame per-CPU
+            <code>CacheStack</code> over a <code>NodeBuddy</code> span) directly inside
+            <code>FramePool</code>!<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+            Watch how <code>seed_arena()</code> guarantees the buddy window and bump cursor can
+            <em>never</em> double-allocate a single frame:
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 194" role="img" aria-labelledby="tiers-t tiers-d">
+                <title id="tiers-t">Three-tier FramePool allocation and free routing with embedded MemArena buddy window</title>
+                <desc id="tiers-d">Allocation order left to right: Tier 1 bounded LIFO free stack (512 non-window frames), Tier 2 embedded MemArena (64-slot per-CPU CacheStack refilling in batches of 16 from NodeBuddy over the high window), Tier 3 top-down BumpRegion cursor skipping excluded frames via binary search. Free routing checks Misaligned, KernelOwned (binary search excluded), DoubleFree, then routes window frames back to MemArena and others to the LIFO stack.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">FramePool::alloc() &amp; free() · THREE TIERS WITH PERMANENT SAFETY GUARDS</text>
+
+                <!-- Tier 1 -->
+                <rect x="16" y="38" width="194" height="72" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="26" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">TIER 1 · FREE STACK</text>
+                <text x="26" y="73" font-family="sans-serif" font-size="9.5" fill="#141413">LIFO cap = 512 frames</text>
+                <text x="26" y="88" font-family="sans-serif" font-size="9.5" fill="#3b3b38">(non-window returns)</text>
+                <text x="26" y="102" font-family="monospace" font-size="8.5" fill="#27536e">O(1) pop if non-empty</text>
+
+                <line x1="210" y1="74" x2="232" y2="74" stroke="#141413" stroke-width="1.1" />
+                <polygon points="236,74 230,70 230,78" fill="#141413" />
+
+                <!-- Tier 2 -->
+                <rect x="238" y="38" width="210" height="72" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="248" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">TIER 2 · sol-mem ARENA</text>
+                <text x="248" y="73" font-family="sans-serif" font-size="9.5" fill="#141413">64-slot per-CPU cache</text>
+                <text x="248" y="88" font-family="sans-serif" font-size="9.5" fill="#25563b">over NodeBuddy window</text>
+                <text x="248" y="102" font-family="monospace" font-size="8.5" fill="#25563b">refills in batch of 16</text>
+
+                <line x1="448" y1="74" x2="470" y2="74" stroke="#141413" stroke-width="1.1" />
+                <polygon points="474,74 468,70 468,78" fill="#141413" />
+
+                <!-- Tier 3 -->
+                <rect x="476" y="38" width="188" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="486" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">TIER 3 · BUMP CURSOR</text>
+                <text x="486" y="73" font-family="sans-serif" font-size="9.5" fill="#141413">Top-down below window</text>
+                <text x="486" y="88" font-family="sans-serif" font-size="9.5" fill="#62625c">Skips excluded[] via</text>
+                <text x="486" y="102" font-family="monospace" font-size="8.5" fill="#62625c">binary_search</text>
+
+                <!-- Free guards bar -->
+                <rect x="16" y="126" width="648" height="54" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="28" y="145" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">PERMANENT GUARDS IN FramePool::free(frame) (frames.rs:345&ndash;371):</text>
+                <text x="28" y="165" font-family="monospace" font-size="8.5" fill="#141413">1. !4K &rarr; Misaligned  |  2. excluded &rarr; KernelOwned  |  3. dup &rarr; DoubleFree  |  4. window &rarr; arena.free()</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> How <code>FramePool</code> layers the per-CPU buddy arena
+              over the top-down bump pool while guarding every free against kernel-frame or
+              double-free corruption.
+            </figcaption>
+          </figure>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/frames.rs · lines 238–279 &amp; 345–364 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code>        <span class="tok-cm">// Excluded frames bound the buddy window from below: never hand it a kernel frame!</span>
+        <span class="tok-kw">let mut</span> floor = base_frame;<a class="code-mark" href="#cn-f1">01</a>
+        <span class="tok-kw">for</span> &amp;f <span class="tok-kw">in</span> &amp;<span class="tok-kw">self</span>.excluded[..<span class="tok-kw">self</span>.excluded_len] {
+            <span class="tok-kw">let</span> f = f / <span class="tok-ty">FRAME_SIZE</span>;
+            <span class="tok-kw">if</span> f &gt;= base_frame &amp;&amp; f &lt; top_frame { floor = floor.max(f + <span class="tok-nu">1</span>); }
+        }
+        <span class="tok-kw">let</span> want = (top_frame - floor).min(<span class="tok-nu">1u64</span> &lt;&lt; sol_mem::<span class="tok-ty">BUDDY_ORDER_CAP</span>);
+        <span class="tok-kw">let</span> window_base = top_frame - want;
+        <span class="tok-cm">/* ... build sol_mem::MemArena&lt;1, 1, 64&gt; over [window_base, top_frame) ... */</span>
+        <span class="tok-kw">self</span>.regions[i].cursor_top = window_base * <span class="tok-ty">FRAME_SIZE</span>;<a class="code-mark" href="#cn-f2">02</a>
+
+    <span class="tok-kw">pub fn</span> free(&amp;<span class="tok-kw">mut</span> <span class="tok-kw">self</span>, frame: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Result</span>&lt;(), <span class="tok-ty">FramePoolError</span>&gt; {<a class="code-mark" href="#cn-f3">03</a>
+        <span class="tok-kw">if</span> !frame.is_multiple_of(<span class="tok-ty">FRAME_SIZE</span>) { <span class="tok-kw">return</span> <span class="tok-ty">Err</span>(<span class="tok-ty">FramePoolError</span>::<span class="tok-ty">Misaligned</span>); }
+        <span class="tok-kw">if</span> <span class="tok-kw">self</span>.is_excluded(frame) { <span class="tok-kw">return</span> <span class="tok-ty">Err</span>(<span class="tok-ty">FramePoolError</span>::<span class="tok-ty">KernelOwned</span>); }
+        <span class="tok-kw">if</span> <span class="tok-kw">self</span>.free[..<span class="tok-kw">self</span>.free_len].contains(&amp;frame) { <span class="tok-kw">return</span> <span class="tok-ty">Err</span>(<span class="tok-ty">FramePoolError</span>::<span class="tok-ty">DoubleFree</span>); }
+        <span class="tok-kw">if</span> <span class="tok-kw">self</span>.window.contains(frame / <span class="tok-ty">FRAME_SIZE</span>) {
+            <span class="tok-kw">return</span> <span class="tok-kw">self</span>.arena.as_mut().unwrap().free_frame(<span class="tok-nu">0</span>, frame / <span class="tok-ty">FRAME_SIZE</span>)
+                .map_err(|_| <span class="tok-ty">FramePoolError</span>::<span class="tok-ty">ArenaRefused</span>);
+        }</code></pre>
+            <ol class="code-notes">
+              <li id="cn-f1">
+                <span class="note-num">01</span>
+                <span>The buddy window starts strictly <em>above</em> the highest excluded kernel frame in that region — guaranteeing <code>NodeBuddy</code> owns pure, uncontested RAM and capping at <code>2<sup>16</sup></code> frames (256 MiB).</span>
+              </li>
+              <li id="cn-f2">
+                <span class="note-num">02</span>
+                <span>Retreating <code>cursor_top</code> to <code>window_base * 4096</code> makes the bump tier and buddy tier mathematically disjoint — neither can ever hand out the other's frames!</span>
+              </li>
+              <li id="cn-f3">
+                <span class="note-num">03</span>
+                <span>Both tiers refuse double-frees: the LIFO stack checks <code>contains(&amp;frame)</code>, and <code>MemArena</code> checks its leaf <code>used</code> bitmap + cache uniqueness before coalescing.</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 05 · Per-Process AddressSpace: Upper-half sanitization & AND permissions -->
+        <section id="address-space">
+          <h2><span class="sec-num">05</span>Per-Process Address Spaces: Cloning the Kernel Half and the Bitwise-AND Permission Rule</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Now step up from physical frames to virtual isolation in
+            <code>kernel/arch/src/address_space.rs</code>. Every Ring-3 process receives its own
+            <code>AddressSpace</code> — a freshly allocated, zeroed 4 KiB <code>PML4</code> table
+            (512 entries) whose address loads into <code>CR3</code> when that process runs.<a class="cite" id="cite-5" href="#ref-5" aria-label="Reference 5">[5]</a>
+            Why do we zero entries <code>0..256</code> (lower 128 TiB) and copy entries
+            <code>256..512</code> (upper 128 TiB) from <code>kernel_cr3</code>? Because when the
+            user program executes <code>syscall</code> or takes an interrupt, the CPU stays on the
+            <em>same</em> <code>CR3</code> while jumping to our higher-half Ring-0 handler at
+            <code>0xffff_ffff_8000_0000</code>! Without the copied upper half, the very first
+            instruction of the syscall handler would immediately triple-fault!
+          </p>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            <strong>Real security bug caught on release+KVM — sanitizing the copied upper half:</strong>
+            Copying <code>PML4[256..512]</code> verbatim from Limine's boot <code>CR3</code> hid a
+            shocking hazard: under release+KVM, Limine mapped the HHDM PML4 slot with
+            <strong><code>Pte::USER = 1</code></strong>! That meant a Ring-3 guest could read or
+            overwrite <em>all physical RAM</em> through the HHDM! <code>AddressSpace::new()</code>
+            closes that door permanently by scanning every copied slot <code>256..512</code> and
+            explicitly stripping <code>!Pte::USER</code> before returning:
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 226" role="img" aria-labelledby="pml4c-t pml4c-d">
+                <title id="pml4c-t">Constructing a guest PML4 with private lower half and sanitized supervisor-only upper half</title>
+                <desc id="pml4c-d">Left: Kernel Boot CR3 PML4 where slots 256..512 map the HHDM (potentially USER=1 from Limine!) and kernel ELF. Center arrow copies slots 256..512 AND strips Pte::USER (&amp;= !Pte::USER). Right: Guest Process PML4 with zeroed private slots 0..256 (mapped on demand via map_user with W^X leaves) and sanitized supervisor-only slots 256..512 (USER=0 so Ring 3 gets #PF if it probes HHDM or kernel RAM).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">AddressSpace::new() · PRIVATE USER HALF + SANITIZED SUPERVISOR KERNEL HALF</text>
+
+                <!-- Kernel PML4 -->
+                <rect x="16" y="38" width="214" height="148" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="26" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">BOOT kernel_cr3 (PML4)</text>
+                <rect x="26" y="66" width="194" height="52" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="36" y="84" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">slots 256..512 (Upper)</text>
+                <text x="36" y="100" font-family="sans-serif" font-size="9.5" fill="#141413">Kernel ELF + HHDM</text>
+                <text x="36" y="113" font-family="monospace" font-size="8.5" fill="#5e4b27">Limine HHDM may have U=1!</text>
+
+                <rect x="26" y="126" width="194" height="50" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="36" y="146" font-family="monospace" font-size="9" fill="#62625c">slots 0..256 (Lower)</text>
+                <text x="36" y="164" font-family="sans-serif" font-size="9.5" fill="#62625c">Ignored (NOT copied!)</text>
+
+                <!-- Sanitize arrow -->
+                <line x1="230" y1="92" x2="386" y2="92" stroke="#25563b" stroke-width="1.3" />
+                <polygon points="390,92 384,88 384,96" fill="#25563b" />
+                <rect x="242" y="64" width="136" height="24" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="310" y="80" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="600" fill="#25563b">copy + &amp; !Pte::USER</text>
+
+                <!-- Guest PML4 -->
+                <rect x="392" y="38" width="272" height="148" fill="#ffffff" stroke="#27536e" stroke-width="1.3" />
+                <text x="402" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">FRESH GUEST PML4 (AddressSpace)</text>
+                <rect x="402" y="66" width="252" height="52" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="412" y="84" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">slots 256..512 (Sanitized U=0)</text>
+                <text x="412" y="100" font-family="sans-serif" font-size="9.5" fill="#141413">Ring 0 syscall/IRQ works immediately;</text>
+                <text x="412" y="113" font-family="sans-serif" font-size="9.5" fill="#25563b">Ring 3 read of HHDM/kernel &rarr; #PF!</text>
+
+                <rect x="402" y="126" width="252" height="50" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="412" y="144" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">slots 0..256 (Zeroed, Private)</text>
+                <text x="412" y="160" font-family="sans-serif" font-size="9.5" fill="#141413">map_user(): UserExec (R+X) or</text>
+                <text x="412" y="172" font-family="sans-serif" font-size="9.5" fill="#27536e">UserRw (R+W+NX) &mdash; strict W^X!</text>
+
+                <text x="16" y="210" font-family="sans-serif" font-size="9.5" fill="#62625c">Hardware AND rule: clearing USER at PML4 level 0 blocks Ring 3 from the entire 512 GiB subtree in one bit!</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 04</strong> How <code>AddressSpace::new()</code> creates isolated Ring-3
+              guests while stripping Limine's accidental <code>USER</code> bit from the HHDM slot.
+            </figcaption>
+          </figure>
+
+          <p id="p-5-3">
+            <a class="p-num" href="#p-5-3" aria-label="Link to paragraph 5.3">&para;5.3</a>
+            Now resolve the single most common student confusion about x86-64 page permissions:
+            look at <code>address_space.rs:208</code>, where intermediate page-table links carry
+            <code>Pte::WRITABLE | Pte::USER</code>! Wait — does setting <code>USER | WRITABLE</code>
+            on a PML4E, PDPTE, or PDE allow a Ring-3 process to overwrite its own page tables?!
+            <strong>No!</strong> On x86-64, effective access to a target page is the
+            <strong>bitwise AND across all four levels</strong> (<code>USER = U_pml4 &amp; U_pdpt
+            &amp; U_pd &amp; U_pt</code>), while <code>NO_EXECUTE</code> is the bitwise OR. Those
+            flags only control permissions on the <em>final leaf data page</em> — the page-table
+            frames themselves are only mapped as data inside the supervisor-only HHDM (where
+            <code>PML4[256..512]</code> has <code>USER = 0</code>), so Ring 3 has no virtual
+            address pointing to its page tables at all!<a class="cite" id="cite-6" href="#ref-6" aria-label="Reference 6">[6]</a>
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 186" role="img" aria-labelledby="perm-t perm-d">
+                <title id="perm-t">x86-64 four-level bitwise-AND permission calculation for UserExec versus UserRw (W^X) leaves</title>
+                <desc id="perm-d">Four levels chained left-to-right: PML4E (U=1, W=1), PDPTE (U=1, W=1), PDE (U=1, W=1) branching to two leaves — Top leaf UserExec (U=1, W=0, NX=0) yielding Read+Execute only (code cannot self-modify), Bottom leaf UserRw (U=1, W=1, NX=1) yielding Read+Write only (stack/data cannot execute shellcode).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">x86-64 PERMISSION COMBINATION · BITWISE AND FOR U/W, BITWISE OR FOR NX</text>
+
+                <!-- Intermediates -->
+                <rect x="16" y="64" width="112" height="54" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="72" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">PML4E</text>
+                <text x="72" y="102" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">U=1 W=1 NX=0</text>
+                <line x1="128" y1="91" x2="142" y2="91" stroke="#141413" stroke-width="1.1" />
+                <polygon points="146,91 140,87 140,95" fill="#141413" />
+
+                <rect x="148" y="64" width="112" height="54" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="204" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">PDPTE</text>
+                <text x="204" y="102" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">U=1 W=1 NX=0</text>
+                <line x1="260" y1="91" x2="274" y2="91" stroke="#141413" stroke-width="1.1" />
+                <polygon points="278,91 272,87 272,95" fill="#141413" />
+
+                <rect x="280" y="64" width="106" height="54" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="333" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">PDE</text>
+                <text x="333" y="102" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">U=1 W=1 NX=0</text>
+
+                <!-- Split to 2 leaves -->
+                <line x1="386" y1="78" x2="418" y2="62" stroke="#27536e" stroke-width="1.2" />
+                <polygon points="422,60 415,60 418,66" fill="#27536e" />
+                <line x1="386" y1="104" x2="418" y2="120" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="422,122 418,116 415,122" fill="#25563b" />
+
+                <!-- Leaf 1: UserExec -->
+                <rect x="424" y="36" width="240" height="48" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="434" y="54" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">MapPerms::UserExec (Code)</text>
+                <text x="434" y="71" font-family="monospace" font-size="9" fill="#141413">PTE: U=1, W=0, NX=0 &rarr; R+X only!</text>
+
+                <!-- Leaf 2: UserRw -->
+                <rect x="424" y="96" width="240" height="48" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="434" y="114" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">MapPerms::UserRw (Stack/Data)</text>
+                <text x="434" y="131" font-family="monospace" font-size="9" fill="#141413">PTE: U=1, W=1, NX=1 &rarr; R+W only!</text>
+
+                <text x="16" y="172" font-family="sans-serif" font-size="9.5" fill="#62625c">Strict W^X: no user page is ever writable AND executable (requires EFER.NXE=1, armed in main.rs:297).</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 05</strong> Why intermediate tables carry <code>U=1, W=1</code> so the
+              leaf PTE can enforce strict <a class="term is-long" href="#g-wx-smep" id="t-g-wx-smep">W^X</a>
+              without exposing the page tables themselves.
+            </figcaption>
+          </figure>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/address_space.rs · lines 109–121 &amp; 176–209 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code>        <span class="tok-cm">// Strip Pte::USER from every copied upper-half PML4 slot (Limine HHDM guard)</span>
+        <span class="tok-kw">for</span> i <span class="tok-kw">in</span> <span class="tok-nu">0</span>..<span class="tok-nu">256usize</span> {<a class="code-mark" href="#cn-a1">01</a>
+            <span class="tok-kw">let</span> slot = <span class="tok-kw">unsafe</span> { dst.add(i) };
+            <span class="tok-kw">let</span> entry = <span class="tok-ty">Pte</span>::from_bits(<span class="tok-kw">unsafe</span> { core::ptr::read_volatile(slot) });
+            <span class="tok-kw">if</span> entry.flags() &amp; <span class="tok-ty">Pte</span>::<span class="tok-ty">USER</span> != <span class="tok-nu">0</span> {
+                <span class="tok-kw">let</span> sanitized = <span class="tok-ty">Pte</span>::from_bits(entry.bits() &amp; !<span class="tok-ty">Pte</span>::<span class="tok-ty">USER</span>);
+                <span class="tok-kw">unsafe</span> { core::ptr::write_volatile(slot, sanitized.bits()); }
+            }
+        }
+        <span class="tok-cm">/* ... inside map_user() at the leaf level: ... */</span>
+            <span class="tok-kw">if</span> last {
+                <span class="tok-kw">if</span> entry.is_present() { <span class="tok-kw">return</span> <span class="tok-ty">Err</span>(<span class="tok-ty">SpaceError</span>::<span class="tok-ty">MisalignedVaddr</span>); }<a class="code-mark" href="#cn-a2">02</a>
+                <span class="tok-kw">let</span> leaf = <span class="tok-ty">Pte</span>::leaf_4k(phys, perms.leaf_flags()).expect(<span class="tok-st">"aligned"</span>);
+                <span class="tok-kw">unsafe</span> { core::ptr::write_volatile(slot, leaf.bits()); }
+                <span class="tok-kw">self</span>.own_frame(phys)?;<a class="code-mark" href="#cn-a3">03</a>
+                <span class="tok-kw">return</span> <span class="tok-ty">Ok</span>(());
+            }</code></pre>
+            <ol class="code-notes">
+              <li id="cn-a1">
+                <span class="note-num">01</span>
+                <span>Closes the real release+KVM Limine HHDM leak on every guest space without mutating the kernel's own <code>CR3</code>.</span>
+              </li>
+              <li id="cn-a2">
+                <span class="note-num">02</span>
+                <span>Refuses double-mapping the same virtual page so a caller can never silently orphan a previously mapped physical frame.</span>
+              </li>
+              <li id="cn-a3">
+                <span class="note-num">03</span>
+                <span>Records ownership <em>strictly after</em> the leaf write succeeds — the exact fix for the phantom-own double-free bug dissected in Section 06!</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 06 · Real Bug Postmortem: Phantom-Own Double-Free -->
+        <section id="phantom-own-bug">
+          <h2><span class="sec-num">06</span>Real Bug Postmortem: The Phantom-Own Double-Free Poison (<code>eeaac84</code>)</h2>
+          <p id="p-6-1">
+            <a class="p-num" href="#p-6-1" aria-label="Link to paragraph 6.1">&para;6.1</a>
+            One of the hardest bugs to diagnose in any OS is <em>delayed memory aliasing</em>,
+            where a mistake in Guest A does not crash Guest A at all — it silently destroys Guest B
+            milliseconds later! In Soliton's M1.4 wiring wave, an early draft of
+            <code>map_user()</code> recorded <code>self.own_frame(phys)</code> <em>before</em>
+            checking whether the virtual page was already mapped. Watch the exact four-step chain
+            reaction that turned one refused double-map into a catastrophic kernel wedge:<a class="cite" id="cite-7" href="#ref-7" aria-label="Reference 7">[7]</a>
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 186" role="img" aria-labelledby="dfree-t dfree-d">
+                <title id="dfree-t">Causal chain of the phantom-own double-free bug (eeaac84) and the three permanent guards that killed it</title>
+                <desc id="dfree-d">Four connected boxes: 1 Buggy map_user called own_frame(X) before refusing a double map, recording X twice; 2 teardown() freed X twice onto the LIFO free stack [..., X, X]; 3 Guest B popped X as its PML4, then Guest C popped the SAME X and zero-filled it, wiping Guest B's live page table; 4 Permanent fix (eeaac84): own_frame strictly after write, FramePool::free rejects DoubleFree/KernelOwned, and 14-static CR3 exclusion self-check.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">POSTMORTEM (commit eeaac84) · HOW ONE PHANTOM OWNERSHIP WIPED ANOTHER GUEST'S PML4</text>
+
+                <rect x="16" y="38" width="150" height="72" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="26" y="55" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">1 · PHANTOM OWN</text>
+                <text x="26" y="72" font-family="sans-serif" font-size="9.5" fill="#141413">map_user() owned</text>
+                <text x="26" y="87" font-family="sans-serif" font-size="9.5" fill="#141413">frame X before</text>
+                <text x="26" y="102" font-family="sans-serif" font-size="9.5" fill="#5e4b27">refusing double map</text>
+                <line x1="166" y1="74" x2="180" y2="74" stroke="#5e4b27" stroke-width="1.1" />
+                <polygon points="184,74 178,70 178,78" fill="#5e4b27" />
+
+                <rect x="186" y="38" width="150" height="72" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="196" y="55" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">2 · DOUBLE FREE</text>
+                <text x="196" y="72" font-family="sans-serif" font-size="9.5" fill="#141413">teardown() pushed</text>
+                <text x="196" y="87" font-family="monospace" font-size="9" fill="#5e4b27">[..., X, X]</text>
+                <text x="196" y="102" font-family="sans-serif" font-size="9.5" fill="#141413">onto LIFO stack!</text>
+                <line x1="336" y1="74" x2="350" y2="74" stroke="#5e4b27" stroke-width="1.1" />
+                <polygon points="354,74 348,70 348,78" fill="#5e4b27" />
+
+                <rect x="356" y="38" width="146" height="72" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.3" />
+                <text x="366" y="55" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">3 · ALIASED ZERO</text>
+                <text x="366" y="72" font-family="sans-serif" font-size="9.5" fill="#141413">Guest B gets X;</text>
+                <text x="366" y="87" font-family="sans-serif" font-size="9.5" fill="#141413">Guest C gets X &amp;</text>
+                <text x="366" y="102" font-family="sans-serif" font-size="9.5" fill="#5e4b27">zeros B's PML4!</text>
+                <line x1="502" y1="74" x2="516" y2="74" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="520,74 514,70 514,78" fill="#25563b" />
+
+                <rect x="522" y="38" width="142" height="72" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="532" y="55" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">4 · TRIPLE GUARD</text>
+                <text x="532" y="72" font-family="sans-serif" font-size="9.5" fill="#141413">own_frame() last;</text>
+                <text x="532" y="87" font-family="sans-serif" font-size="9.5" fill="#25563b">free() checks dup</text>
+                <text x="532" y="102" font-family="sans-serif" font-size="9.5" fill="#25563b">+ KernelOwned!</text>
+
+                <text x="16" y="140" font-family="sans-serif" font-size="10" fill="#141413">Why permanent pool guards matter: even if a future caller bugs out again, FramePool::free() refuses immediately</text>
+                <text x="16" y="160" font-family="sans-serif" font-size="9.5" fill="#62625c">with FramePoolError::DoubleFree or KernelOwned — turning silent delayed corruption into an instant, named error!</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 06</strong> Exact mechanism of the phantom-own double-free bug and the
+              three invariants that prevent its entire bug class from ever returning.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 07 · Checks, completeness, honest limits & reversal -->
+        <section id="check-and-complete">
+          <h2><span class="sec-num">07</span>How We Check It, Honest Limits, and Reversal Conditions</h2>
+          <p id="p-7-1">
+            <a class="p-num" href="#p-7-1" aria-label="Link to paragraph 7.1">&para;7.1</a>
+            Run <code>cargo nextest run -p sol-arch frames:: address_space::</code> and
+            <code>cargo nextest run -p sol-mem buddy:: cache::</code> on your host: <strong>46
+            pure host unit tests</strong> execute in under a second — 12 in <code>frames.rs</code>
+            (exclusion binary search, top-down carving, buddy window seeding, <code>KernelOwned</code>
+            and <code>DoubleFree</code> refusals), 9 in <code>address_space.rs</code> (user-half
+            validation, double-map refusal, phantom-own regression guard, reverse-order teardown),
+            15 in <code>buddy.rs</code> (split, XOR coalesce, order conservation, contiguity
+            reserve, padding &amp; reserve refusal), and 10 in <code>cache.rs</code> (batch refill,
+            drain, hit/miss stats, per-CPU isolation).<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+
+          <p id="p-7-2">
+            <a class="p-num" href="#p-7-2" aria-label="Link to paragraph 7.2">&para;7.2</a>
+            In QEMU/KVM T3 boots, COM1 prints <code>guest: buddy window seeded, ... frames</code>
+            (confirming Slice B's <code>MemArena</code> took the live guest frame path!), runs the
+            14-static live-<code>CR3</code> exclusion self-check, builds and tears down all eleven
+            isolated Ring-3 guest spaces with zero leaked frames, and verifies
+            <code>escape 13 unmap: refused ok</code> &rarr; <code>M1 boots ok</code>!
+          </p>
+
+          <p id="p-7-3">
+            <a class="p-num" href="#p-7-3" aria-label="Link to paragraph 7.3">&para;7.3</a>
+            <strong>Honest current limits &amp; reversal conditions (ADR-008):</strong> Three
+            deliberate boot-wave simplifications are documented right in the source: (1)
+            <code>OWNED_FRAMES_MAX = 16</code> and <code>ARENA_CPUS = 1</code> serve the BSP guest
+            wave and expand once APs host Ring-3 tasks and <code>sol-mem</code>'s full
+            <code>VmObject</code> / Copy-on-Write / pager subsystem replaces boot
+            <code>AddressSpace</code>; (2) <code>AddressSpace::activate()</code> currently writes
+            <code>CR3</code> without PCID (a full TLB flush), pending the M1.2 TLB/shootdown slice;
+            and (3) <code>NodeBuddy</code> scans bitmap words cleanly with zero <code>unsafe</code>
+            — if M2/M3 efficiency measurements show order searches lagging Linux's buddy past 1.5&times;,
+            ADR-008's reversal clause swaps the scan for per-order free lists with numbers proving
+            the win. Next, in planned <strong>Entry 14</strong>, we cross the privilege boundary
+            into Ring 3 with <code>syscall</code>/<code>sysretq</code>, <code>swapgs</code>, and
+            single-source ABI codegen!
+          </p>
+        </section>
+
+        <!-- 08 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">08</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-antichain-bitmap">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Antichain Binary-Tree Bitmap</strong> — In a complete binary tree of height
+                <code>order_max</code> (stored in a flat 1-indexed bit array where node
+                <code>i</code>'s children are <code>2i</code> and <code>2i + 1</code> and its
+                parent is <code>i / 2</code>), an <em>antichain</em> invariant guarantees that on
+                any root-to-leaf path at most <em>one</em> node has its <code>entire_free</code>
+                bit set — namely the largest completely free block covering that leaf. Whenever a
+                node splits, we clear the parent bit and set both children; whenever both siblings
+                become free, we clear both children and set the parent. Because all metadata lives
+                in fixed arrays inside <code>NodeBuddy</code> (about 24 KiB for 256 MiB of RAM),
+                allocated frames can contain arbitrary user bytes with zero risk of corrupting
+                in-band free-list pointers!
+                <a class="ref-back" href="#t-g-antichain-bitmap" aria-label="Return to term antichain binary-tree bitmap">&hookleftarrow;</a>
+              </div>
+            </li>
+            <li id="g-wx-smep">
+              <span class="ref-id">G2</span>
+              <div>
+                <strong>W^X (Write XOR Execute) + SMEP/SMAP/NXE</strong> — A fundamental security
+                invariant: no memory page should ever be simultaneously <em>writable</em> and
+                <em>executable</em>. If an attacker exploits a buffer overflow on a user stack,
+                <code>Pte::NO_EXECUTE</code> (bit 63, armed by setting <code>IA32_EFER.NXE = 1</code>)
+                prevents the CPU from executing injected stack bytes; conversely, omitting
+                <code>Pte::WRITABLE</code> on code pages stops code injection into
+                <code>.text</code>. Paired with <code>CR4.SMEP</code> (Ring 0 cannot execute Ring 3
+                code) and <code>CR4.SMAP</code> (Ring 0 cannot accidentally touch Ring 3 data),
+                Soliton closes classic ret2usr and shellcode exploits in silicon.
+                <a class="ref-back" href="#t-g-wx-smep" aria-label="Return to term W^X">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 09 · References -->
+        <section id="references">
+          <h2><span class="sec-num">09</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Limine Boot Protocol Specification (Memory Map &amp; HHDM) &amp; Soliton <code>kernel/arch/src/frames.rs</code> (661 LOC, 12 tests; kernel exclusion fix <code>e851e8f</code>). <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Soliton memory efficiency study &amp; ADR-008, <code>docs/research/13-efficiency-memory.md</code> and <code>docs/plan/18-decisions.md</code> — buddy allocators, per-CPU pagesets, and contiguity reserves. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>Kenneth C. Knowlton, "A Fast Storage Allocator" (<em>Communications of the ACM</em>, Oct 1965) &amp; Donald E. Knuth, <em>The Art of Computer Programming</em>, Vol. 1 §2.5 (Buddy System). <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>Soliton <code>sol-mem</code> crate: <code>kernel/mem/src/buddy.rs</code> (1,006 LOC, 15 tests), <code>kernel/mem/src/cache.rs</code> (706 LOC, 10 tests), and Slice B window integration commit <code>fd1546d</code>. <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-5">
+              <span class="ref-id">[5]</span>
+              <span>Soliton repository, <code>kernel/arch/src/address_space.rs</code> (972 LOC, 9 tests) — PML4 cloning, HHDM sanitization, demand mapping, and live <code>CR3</code> walkers. <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-6">
+              <span class="ref-id">[6]</span>
+              <span>Intel SDM Vol. 3A §4.6 "Access Rights" — hierarchical bitwise-AND rules for <code>U/S</code> and <code>R/W</code>, bitwise-OR for <code>XD/NX</code>, and <code>CR4.SMEP</code>/<code>SMAP</code>. <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-7">
+              <span class="ref-id">[7]</span>
+              <span>Soliton commit <code>eeaac84</code> ("fix(arch): the phantom-own double-free") &amp; <code>kernel/arch/src/guest.rs:3488–3680</code> (14-static translation exclusion self-check). <a class="ref-back" href="#cite-7" aria-label="Return to citation 7">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../12/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">12 — The Complete Arsenal: Best-in-Class OS Toolset</span>
+          </a>
+          <a class="pager-link is-next" href="../milestones/index.html">
+            <span class="pager-dir">See Progress &rarr;</span>
+            <span class="pager-title">Milestones &amp; Timeline</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#memmap-trap"><span class="toc-n">02</span>The Memmap Trap &amp; CR3 Walk</a></li>
+          <li><a href="#buddy-algorithm"><span class="toc-n">03</span>Buddy Allocator &amp; XOR Math</a></li>
+          <li><a href="#three-tier-pool"><span class="toc-n">04</span>Three-Tier Pool &amp; MemArena</a></li>
+          <li><a href="#address-space"><span class="toc-n">05</span>Per-Process PML4 &amp; W^X</a></li>
+          <li><a href="#phantom-own-bug"><span class="toc-n">06</span>Phantom-Own Bug Postmortem</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">07</span>Checks, Limits &amp; Reversal</a></li>
+          <li><a href="#glossary"><span class="toc-n">08</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">09</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 13 · M1.2 &amp; M1.4 Memory</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>
