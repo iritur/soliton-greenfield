@@ -1,7 +1,7 @@
 ---
 name: soliton-blog-plan
 description: Plan professor-to-student, sequential (posledovatelen), original Soliton OS tutorial blog posts — source audit, paragraph-by-paragraph clarity planning, mandatory 6-question pedagogy, slow toy-to-real ramp, diagram/gloss specs, and reference register.
-when_to_use: Load before planning, scoping, outlining, or revising any Soliton tutorial blog post or series in docs/blog/.
+when_to_use: Load before planning, scoping, outlining, or revising any Soliton tutorial blog post or series on the `gh-pages` branch (repository root `/`, GitHub Pages).
 ---
 
 # Planning a Soliton Tutorial Blog Post
@@ -54,7 +54,7 @@ Every tutorial post blueprint must answer all six questions in ordered progressi
 
 Because clear teaching often takes multiple refinement passes, **plan down to the paragraph level before writing HTML**:
 
-1. **Destination & metadata:** sequential `docs/blog/NN/index.html`, concrete title, 2–3 sentence standfirst, milestone/track tag, date, status badge, prerequisite links (`../MM/index.html#p-S-P`).
+1. **Destination & metadata:** sequential `NN/index.html` at the root of orphan branch `gh-pages` (worktree `../soliton-wt/gh-pages`), concrete title, 2–3 sentence standfirst, milestone/track tag, date, status badge, prerequisite links (`../MM/index.html#p-S-P`).
 2. **Student learning outcomes:** 3–5 concrete things a student can explain, derive, or verify after reading.
 3. **Section & paragraph plan (`#p-S-P`):** for every section `01..NN`, list each planned paragraph (`§S.1`, `§S.2`, …) with:
    - its single clear teaching job;
@@ -69,7 +69,7 @@ Because clear teaching often takes multiple refinement passes, **plan down to th
    - **Long explanations (`> 260` characters, formulas, historical tangents, deep hardware notes):** assign to the end-of-post Extended Concept Notes / Glossary section (`#glossary`, `<li id="g-slug">`) with bidirectional return links.
 6. **Toy-to-real code progression spec:** specify the simplified illustrative model/snippet first, followed by exact verified Soliton repository excerpts (`path/to/file.rs:start-end`) and the "why, not syntax" invariants each annotation must explain.
 7. **Reference & Further-Study register:** ordered `[1]`..`[n]` mapping every claim to primary specs, ADRs, exact source files/commits, and open study materials.
-8. **Hub & cross-link update list:** record required updates to `docs/blog/index.html`, neighbour pagers `(NN-1)` / `(NN+1)`, and (when status changes) `milestones/`, `phases/`, and `workflow/`.
+8. **Hub & cross-link update list:** record required updates to `index.html` (on `gh-pages`), neighbour pagers `(NN-1)` / `(NN+1)`, and (when status changes) `milestones/`, `phases/`, and `workflow/`.
 
 ## 6. Continuous Skill Improvement
 
