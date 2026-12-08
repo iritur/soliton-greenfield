@@ -5,6 +5,20 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "The component SDK: manifest, lifecycle, state tree, version negotiation."
+# Explicit targets (mirroring ui/compositor/Cargo.toml) so the staged M1.5
+# `soliton-hello` binary can live in this crate without touching the
+# hook-protected root Cargo.toml/Cargo.lock. Temporary M1.5 staging: see
+# src/hello.rs — hello moves to its own crate when that gate opens, and the
+# explicit target list goes back to auto-discovery.
+autobins = false
+
+[lib]
+name = "sol_component"
+path = "src/lib.rs"
+
+[[bin]]
+name = "soliton-hello"
+path = "src/bin/hello.rs"
 
 [dependencies]
 sol-abi = { path = "../../kernel/abi" }

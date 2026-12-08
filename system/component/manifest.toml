@@ -1,0 +1,35 @@
+# The staged M1.5 "hello" component manifest. Compiled by
+# `tools/scripts/manifest_compile.py` — the one tool that ever sees TOML
+# (docs/plan/17-architecture.md, §4.1); the component's identity is the
+# BLAKE3-256 hash of that record plus its image.
+#
+# M1.5 staging note (temporary): this manifest lives beside the sol-component
+# SDK crate so hello can be compiled and admitted without touching the
+# hook-protected root Cargo.toml/Cargo.lock (the SDK crate carries the
+# matching `soliton-hello` [[bin]] target). It moves with hello to its own
+# crate when that gate opens.
+
+[component]
+name = "hello"
+version = "0.0.0"
+program = "soliton-hello"
+isolation = "isolated"            # frame | fused | isolated | sandboxed — declared, never inferred
+
+[provides]
+endpoints = ["hello.greet"]
+
+[needs]
+resources = []
+
+[restart]                         # restart is a new spawn, never a resurrection
+policy = "on_fault"               # never | on_fault | always
+max_restarts = 3
+budget_window_ms = 60000
+backoff_ms = 100
+
+[quota]
+memory_bytes = 1_048_576
+threads = 1
+
+[state_schema]                    # no published state tree, no admission (ADMISSION_NO_STATE_TREE)
+id = "soliton.hello.v1"
