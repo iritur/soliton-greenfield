@@ -12,13 +12,21 @@
 //!   BLAKE3-256 `identity_hash`.
 //! - Canonical payload of `payload_len` bytes containing length-prefixed UTF-8
 //!   strings and string tables in fixed order:
-//!   1. `name`: `u16` byte length + UTF-8 bytes (non-empty)
-//!   2. `program`: `u16` byte length + UTF-8 bytes (non-empty)
-//!   3. `provides`: `u16` count + `count` × (`u16` byte length + UTF-8 bytes)
-//!   4. `needs`: `u16` count + `count` × (`u16` byte length + UTF-8 bytes)
-//!   5. `bind`: `u16` count + `count` × (`u16` byte length + UTF-8 bytes)
-//!   6. `state_schema`: `u16` byte length + UTF-8 bytes (non-empty; empty is
-//!      rejected with [`ADMISSION_NO_STATE_TREE`])
+//!   1. `name`: `u16` byte length + UTF-8 identifier (non-empty, no control,
+//!      whitespace, path separators, or `..`)
+//!   2. `program`: `u16` byte length + UTF-8 ADR-021 binary name (`soliton-*`,
+//!      ASCII `[A-Za-z0-9._-]` suffix, no `..`, no leading/trailing `.`)
+//!   3. `provides`: `u16` count (<= [`MAX_TABLE_ENTRIES`]) + `count` × unique
+//!      length-prefixed UTF-8 identifiers
+//!   4. `needs`: `u16` count (<= [`MAX_TABLE_ENTRIES`]) + `count` × unique
+//!      length-prefixed UTF-8 identifiers
+//!   5. `bind`: `u16` count (<= [`MAX_TABLE_ENTRIES`]) + `count` × unique
+//!      length-prefixed UTF-8 identifiers (must be empty when
+//!      `isolation == IsolationProfile::Sandboxed`)
+//!   6. `state_schema`: `u16` byte length + UTF-8 identifier (empty is
+//!      rejected with [`ADMISSION_NO_STATE_TREE`]; malformed values such as
+//!      whitespace-only or NUL/control strings are rejected with
+//!      [`ARGUMENT_INVALID_FIELD`])
 //!
 //! `identity_hash` is the BLAKE3-256 digest of the canonical 72-byte header
 //! with `identity_hash` zeroed, concatenated with the `payload_len` payload
@@ -36,6 +44,15 @@ pub const MANIFEST_VERSION: u16 = 1;
 
 /// Exact encoded byte size of [`CompiledManifestHeader`].
 pub const HEADER_SIZE: usize = 72;
+
+/// Upper bound on entries in any single manifest string table (`provides`,
+/// `needs`, `bind`).
+///
+/// Caps worst-case O(n^2) zero-allocation duplicate detection at decode time so
+/// untrusted manifests cannot trigger quadratic CPU exhaustion; raise or switch
+/// to canonically sorted tables if a single driver legitimately exceeds 1,024
+/// device bindings.
+pub const MAX_TABLE_ENTRIES: u16 = 1024;
 
 /// Component isolation profile declared in the manifest (ADR-002).
 #[repr(u8)]
@@ -332,8 +349,14 @@ impl<'a> CompiledManifest<'a> {
     ///    exact `payload_len` match.
     /// 2. BLAKE3-256 `identity_hash` over `(header with zeroed identity_hash || payload)`.
     /// 3. Canonical length-prefixed UTF-8 fields and tables with no trailing bytes.
-    /// 4. Non-empty `name`, `program`, and `state_schema` (missing `state_schema`
-    ///    returns [`ADMISSION_NO_STATE_TREE`]).
+    /// 4. Fail-closed identifier validation: no NUL/control/whitespace bytes,
+    ///    path separators (`/` or `\`), or `..` traversal; ADR-021 `soliton-*`
+    ///    program naming; unique string-table entries capped at
+    ///    [`MAX_TABLE_ENTRIES`]; and empty `bind` for
+    ///    [`IsolationProfile::Sandboxed`] (no IOMMU domain per ADR-002/ADR-009).
+    /// 5. Non-empty `state_schema` (well-formed manifest with empty `state_schema`
+    ///    returns [`ADMISSION_NO_STATE_TREE`]; malformed/whitespace-only
+    ///    `state_schema` returns [`ARGUMENT_INVALID_FIELD`]).
     pub fn decode(bytes: &'a [u8]) -> Result<Self, SolError> {
         if bytes.len() < HEADER_SIZE {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
@@ -363,22 +386,32 @@ impl<'a> CompiledManifest<'a> {
         let mut cursor = PayloadCursor::new(payload);
         let name_offset = cursor.wire_offset();
         let name = cursor.read_str()?;
-        if name.is_empty() {
+        if !is_valid_identifier(name) {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(name_offset));
         }
         let program_offset = cursor.wire_offset();
         let program = cursor.read_str()?;
-        if program.is_empty() {
+        if !is_valid_program(program) {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(program_offset));
         }
         let provides = cursor.read_string_table()?;
         let needs = cursor.read_string_table()?;
+        let bind_offset = cursor.wire_offset();
         let bind = cursor.read_string_table()?;
+        let state_schema_offset = cursor.wire_offset();
         let state_schema = cursor.read_str()?;
-        // Wire framing checks run before ADMISSION checks (errors.toml: ADMISSION
-        // applies only to well-formed requests).
+        // Wire framing and structural checks run before ADMISSION checks
+        // (errors.toml: ADMISSION applies only to well-formed requests).
         if !cursor.is_empty() {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(cursor.wire_offset()));
+        }
+        // Sandboxed components have no IOMMU domain (ADR-002, ADR-009) and
+        // therefore may not declare hardware device bindings.
+        if isolation == IsolationProfile::Sandboxed && !bind.is_empty() {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(bind_offset));
+        }
+        if !state_schema.is_empty() && !is_valid_identifier(state_schema) {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(state_schema_offset));
         }
         if state_schema.is_empty() {
             return Err(ADMISSION_NO_STATE_TREE);
@@ -509,12 +542,23 @@ impl<'a> PayloadCursor<'a> {
     }
 
     fn read_string_table(&mut self) -> Result<StringTable<'a>, SolError> {
+        let count_offset = self.wire_offset();
         let count = self.read_u16()?;
+        if count > MAX_TABLE_ENTRIES {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(count_offset));
+        }
         let table_start = self.offset;
         for _ in 0..count {
             let entry_offset = self.wire_offset();
+            let entry_slice_start = self.offset;
             let entry = self.read_str()?;
-            if entry.is_empty() {
+            if !is_valid_identifier(entry) {
+                return Err(ARGUMENT_INVALID_FIELD.with_detail(entry_offset));
+            }
+            if contains_raw_entry(
+                &self.bytes[table_start..entry_slice_start],
+                entry.as_bytes(),
+            ) {
                 return Err(ARGUMENT_INVALID_FIELD.with_detail(entry_offset));
             }
         }
@@ -524,6 +568,52 @@ impl<'a> PayloadCursor<'a> {
             bytes: table_bytes,
         })
     }
+}
+
+/// Validate a canonical manifest identifier token (`name`, table entries,
+/// `state_schema`): non-empty, no control or whitespace characters, no path
+/// separators (`/` or `\`), and no path-traversal segments (`.` or `..`).
+fn is_valid_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && !s.contains("..")
+        && !s
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+}
+
+/// Validate an ADR-021 component program binary name (`soliton-*`): non-empty
+/// suffix of ASCII `[A-Za-z0-9._-]` (excluding NUL, control characters,
+/// whitespace, and path separators), no `..` traversal sequence, and no
+/// leading or trailing `.` on the suffix.
+fn is_valid_program(s: &str) -> bool {
+    let Some(suffix) = s.strip_prefix("soliton-") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && !s.contains("..")
+        && !suffix.starts_with('.')
+        && !suffix.ends_with('.')
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Check whether `needle` already appears in a length-prefixed prefix of a
+/// validated string table without re-running UTF-8 validation.
+fn contains_raw_entry(mut table_bytes: &[u8], needle: &[u8]) -> bool {
+    while table_bytes.len() >= 2 {
+        let len = u16::from_le_bytes([table_bytes[0], table_bytes[1]]) as usize;
+        let rest = &table_bytes[2..];
+        if rest.len() < len {
+            return false;
+        }
+        if len == needle.len() && &rest[..len] == needle {
+            return true;
+        }
+        table_bytes = &rest[len..];
+    }
+    false
 }
 
 /// Compute the canonical manifest `identity_hash`:
@@ -1667,5 +1757,394 @@ mod tests {
             offset: usize::MAX,
         };
         assert_eq!(extreme.wire_offset(), u32::MAX);
+    }
+
+    #[test]
+    fn reject_dangerous_identifier_bytes_and_non_soliton_programs() {
+        // Dangerous `name` values: NUL, control, DEL, whitespace, path separators, traversal.
+        for bad_name in [
+            "soliton\0init",
+            "soliton\ninit",
+            "soliton\x7finit",
+            "soliton init",
+            "   ",
+            "foo/bar",
+            "foo\\bar",
+            ".",
+            "..",
+            "foo..bar",
+        ] {
+            let raw = build_manifest_bytes(
+                IsolationProfile::Isolated,
+                RestartPolicy::Never,
+                0,
+                0,
+                0,
+                1024 * 1024,
+                1,
+                bad_name,
+                "soliton-ok",
+                &[],
+                &[],
+                &[],
+                "soliton.ok.v1",
+            );
+            assert_eq!(
+                CompiledManifest::decode(&raw).unwrap_err(),
+                ARGUMENT_INVALID_FIELD.with_detail(HEADER_SIZE as u32),
+                "expected name `{bad_name:?}` to be rejected"
+            );
+        }
+
+        // Non-ADR-021 or dangerous `program` values.
+        let name = "soliton-ok";
+        let program_offset = (HEADER_SIZE + 2 + name.len()) as u32;
+        for bad_program in [
+            "init",
+            "sol-init",
+            "soliton-",
+            "soliton-.",
+            "soliton-..",
+            "soliton-a..b",
+            "soliton-a.",
+            "soliton-.a",
+            "soliton-a/b",
+            "soliton-a\\b",
+            "soliton-a\0b",
+            "soliton-a\nb",
+            "soliton-a b",
+        ] {
+            let raw = build_manifest_bytes(
+                IsolationProfile::Isolated,
+                RestartPolicy::Never,
+                0,
+                0,
+                0,
+                1024 * 1024,
+                1,
+                name,
+                bad_program,
+                &[],
+                &[],
+                &[],
+                "soliton.ok.v1",
+            );
+            assert_eq!(
+                CompiledManifest::decode(&raw).unwrap_err(),
+                ARGUMENT_INVALID_FIELD.with_detail(program_offset),
+                "expected program `{bad_program:?}` to be rejected"
+            );
+        }
+
+        // Dangerous table entries in `provides`, `needs`, and `bind`.
+        let prog = "soliton-ok";
+        let provides_entry_offset = (HEADER_SIZE + 2 + name.len() + 2 + prog.len() + 2) as u32;
+        let needs_entry_offset = provides_entry_offset + 2;
+        let bind_entry_offset = needs_entry_offset + 2;
+        for bad_entry in ["ep\0x", "ep\tx", "ep x", "ep/x", "ep\\x", "..", ".", "   "] {
+            let bad_prov = build_manifest_bytes(
+                IsolationProfile::Isolated,
+                RestartPolicy::Never,
+                0,
+                0,
+                0,
+                1024 * 1024,
+                1,
+                name,
+                prog,
+                &[bad_entry],
+                &[],
+                &[],
+                "soliton.ok.v1",
+            );
+            assert_eq!(
+                CompiledManifest::decode(&bad_prov).unwrap_err(),
+                ARGUMENT_INVALID_FIELD.with_detail(provides_entry_offset),
+                "expected provides entry `{bad_entry:?}` to be rejected"
+            );
+
+            let bad_needs = build_manifest_bytes(
+                IsolationProfile::Isolated,
+                RestartPolicy::Never,
+                0,
+                0,
+                0,
+                1024 * 1024,
+                1,
+                name,
+                prog,
+                &[],
+                &[bad_entry],
+                &[],
+                "soliton.ok.v1",
+            );
+            assert_eq!(
+                CompiledManifest::decode(&bad_needs).unwrap_err(),
+                ARGUMENT_INVALID_FIELD.with_detail(needs_entry_offset),
+                "expected needs entry `{bad_entry:?}` to be rejected"
+            );
+
+            let bad_bind = build_manifest_bytes(
+                IsolationProfile::Isolated,
+                RestartPolicy::Never,
+                0,
+                0,
+                0,
+                1024 * 1024,
+                1,
+                name,
+                prog,
+                &[],
+                &[],
+                &[bad_entry],
+                "soliton.ok.v1",
+            );
+            assert_eq!(
+                CompiledManifest::decode(&bad_bind).unwrap_err(),
+                ARGUMENT_INVALID_FIELD.with_detail(bind_entry_offset),
+                "expected bind entry `{bad_entry:?}` to be rejected"
+            );
+        }
+
+        // Whitespace-only, NUL/control-only, and malformed `state_schema` values
+        // must fail closed rather than bypassing ADMISSION_NO_STATE_TREE.
+        let schema_offset = (HEADER_SIZE + 2 + name.len() + 2 + prog.len() + 2 + 2 + 2) as u32;
+        for bad_schema in [
+            " ",
+            "   ",
+            "\t\r\n",
+            "\u{00a0}",
+            "\0",
+            "\x1f",
+            "soliton\0.v1",
+            "soliton v1",
+            "soliton/v1",
+            "../v1",
+            ".",
+        ] {
+            let raw = build_manifest_bytes(
+                IsolationProfile::Isolated,
+                RestartPolicy::Never,
+                0,
+                0,
+                0,
+                1024 * 1024,
+                1,
+                name,
+                prog,
+                &[],
+                &[],
+                &[],
+                bad_schema,
+            );
+            assert_eq!(
+                CompiledManifest::decode(&raw).unwrap_err(),
+                ARGUMENT_INVALID_FIELD.with_detail(schema_offset),
+                "expected state_schema `{bad_schema:?}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn reject_duplicate_and_oversized_string_tables() {
+        let name = "soliton-ok";
+        let prog = "soliton-ok";
+        let provides_start = HEADER_SIZE + 2 + name.len() + 2 + prog.len();
+
+        // Adjacent duplicate in `provides`.
+        let dup_adj_offset = (provides_start + 2 + 2 + "ep.a".len()) as u32;
+        let dup_prov_adj = build_manifest_bytes(
+            IsolationProfile::Isolated,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            1024 * 1024,
+            1,
+            name,
+            prog,
+            &["ep.a", "ep.a"],
+            &[],
+            &[],
+            "soliton.ok.v1",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&dup_prov_adj).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(dup_adj_offset)
+        );
+
+        // Non-adjacent duplicate in `provides`.
+        let dup_nonadj_offset = (provides_start + 2 + 2 + "ep.a".len() + 2 + "ep.b".len()) as u32;
+        let dup_prov_nonadj = build_manifest_bytes(
+            IsolationProfile::Isolated,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            1024 * 1024,
+            1,
+            name,
+            prog,
+            &["ep.a", "ep.b", "ep.a"],
+            &[],
+            &[],
+            "soliton.ok.v1",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&dup_prov_nonadj).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(dup_nonadj_offset)
+        );
+
+        // Duplicate in `needs`.
+        let needs_start = provides_start + 2;
+        let dup_needs_offset = (needs_start + 2 + 2 + "cap.x".len()) as u32;
+        let dup_needs = build_manifest_bytes(
+            IsolationProfile::Isolated,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            1024 * 1024,
+            1,
+            name,
+            prog,
+            &[],
+            &["cap.x", "cap.x"],
+            &[],
+            "soliton.ok.v1",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&dup_needs).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(dup_needs_offset)
+        );
+
+        // Duplicate in `bind`.
+        let bind_start = needs_start + 2;
+        let dup_bind_offset = (bind_start + 2 + 2 + "pci:1af4:1000".len()) as u32;
+        let dup_bind = build_manifest_bytes(
+            IsolationProfile::Isolated,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            1024 * 1024,
+            1,
+            name,
+            prog,
+            &[],
+            &[],
+            &["pci:1af4:1000", "pci:1af4:1000"],
+            "soliton.ok.v1",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&dup_bind).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(dup_bind_offset)
+        );
+
+        // Oversized table count (> MAX_TABLE_ENTRIES) rejected at table count offset.
+        let mut oversized = Vec::new();
+        encode_str(&mut oversized, name);
+        encode_str(&mut oversized, prog);
+        let count_offset = (HEADER_SIZE + oversized.len()) as u32;
+        oversized.extend_from_slice(&(MAX_TABLE_ENTRIES + 1).to_le_bytes());
+        let raw = wrap_raw_payload(IsolationProfile::Isolated, &oversized);
+        assert_eq!(
+            CompiledManifest::decode(&raw).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(count_offset)
+        );
+    }
+
+    #[test]
+    fn reject_sandboxed_manifest_with_device_bindings_and_accept_without() {
+        let name = "app-demo";
+        let prog = "soliton-app.wasm";
+        let bind_offset = (HEADER_SIZE + 2 + name.len() + 2 + prog.len() + 2 + 2) as u32;
+
+        // Sandboxed + non-empty `bind` violates no-IOMMU ADR-002/ADR-009.
+        let bad_sandbox = build_manifest_bytes(
+            IsolationProfile::Sandboxed,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            8 * 1024 * 1024,
+            1,
+            name,
+            prog,
+            &[],
+            &[],
+            &["pci:1af4:1000"],
+            "soliton.app.v1",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&bad_sandbox).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(bind_offset)
+        );
+
+        // Structural violation (Sandboxed + bind) takes precedence over ADMISSION_NO_STATE_TREE.
+        let bad_sandbox_no_schema = build_manifest_bytes(
+            IsolationProfile::Sandboxed,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            8 * 1024 * 1024,
+            1,
+            name,
+            prog,
+            &[],
+            &[],
+            &["pci:1af4:1000"],
+            "",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&bad_sandbox_no_schema).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(bind_offset)
+        );
+
+        // Sandboxed with empty `bind` decodes cleanly.
+        let ok_sandbox = build_manifest_bytes(
+            IsolationProfile::Sandboxed,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            8 * 1024 * 1024,
+            1,
+            name,
+            prog,
+            &["app.ui"],
+            &["display.surface"],
+            &[],
+            "soliton.app.v1",
+        );
+        let decoded = CompiledManifest::decode(&ok_sandbox).expect("valid sandboxed manifest");
+        assert_eq!(decoded.isolation(), IsolationProfile::Sandboxed);
+        assert_eq!(decoded.name(), name);
+        assert_eq!(decoded.program(), prog);
+        assert!(decoded.bind().is_empty());
+
+        // Isolated and Fused profiles remain permitted to declare device bindings.
+        for profile in [IsolationProfile::Isolated, IsolationProfile::Fused] {
+            let ok_driver = build_manifest_bytes(
+                profile,
+                RestartPolicy::OnFault,
+                3,
+                60_000,
+                50,
+                16 * 1024 * 1024,
+                2,
+                "driver-virtio",
+                "soliton-driver-virtio",
+                &["block", "net"],
+                &["pci-device", "iommu-domain"],
+                &["pci:1af4:1000", "pci:1af4:1041"],
+                "soliton.driver.virtio.v1",
+            );
+            let m = CompiledManifest::decode(&ok_driver).expect("driver manifest must decode");
+            assert_eq!(m.isolation(), profile);
+            assert_eq!(m.bind().len(), 2);
+            assert_eq!(m.bind().get(1), Some("pci:1af4:1041"));
+        }
     }
 }
