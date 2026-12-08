@@ -525,7 +525,7 @@ struct Observer {
     persistent: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct InFlightHandle {
     obj_type: ObjType,
     obj_id: ObjId,
@@ -745,6 +745,14 @@ impl HostState {
         }
     }
 
+    fn relink_slice(handles: &mut [InFlightHandle], from: ParentLink, to: Option<ParentLink>) {
+        for h in handles {
+            if !h.revoked && h.parent == Some(from) {
+                h.parent = to;
+            }
+        }
+    }
+
     fn relink_all(&mut self, from: ParentLink, to: Option<ParentLink>) {
         for slot in &mut self.slots {
             if slot.occupied && slot.parent == Some(from) {
@@ -754,11 +762,7 @@ impl HostState {
         for ch in self.channels.values_mut() {
             for inbox in &mut ch.inboxes {
                 for msg in inbox.iter_mut() {
-                    for h in &mut msg.handles {
-                        if !h.revoked && h.parent == Some(from) {
-                            h.parent = to;
-                        }
-                    }
+                    Self::relink_slice(&mut msg.handles, from, to);
                 }
             }
         }
@@ -859,9 +863,15 @@ impl HostState {
                     for (port_id, pkt) in peer_packets {
                         self.queue_observer_packet(port_id, pkt);
                     }
-                    for carried in unread_handles {
+                    for i in 0..unread_handles.len() {
+                        let carried = unread_handles[i];
                         if !carried.revoked {
                             self.relink_all(carried.vacated, carried.parent);
+                            Self::relink_slice(
+                                &mut unread_handles[i + 1..],
+                                carried.vacated,
+                                carried.parent,
+                            );
                             pending.push_back(carried.obj_id);
                         }
                     }
@@ -1234,14 +1244,15 @@ impl Backend for HostBackend {
             return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(state.slots.len() as u32));
         }
 
-        let msg = state
+        let mut msg = state
             .channels
             .get_mut(&pair)
             .and_then(|ch| ch.inboxes[side.idx()].pop_front())
             .ok_or(PEER_CLOSED)?;
 
         let mut minted = Vec::with_capacity(needed_slots);
-        for carried in msg.handles {
+        for i in 0..msg.handles.len() {
+            let carried = msg.handles[i];
             if carried.revoked {
                 continue;
             }
@@ -1256,6 +1267,7 @@ impl Backend for HostBackend {
                 generation: raw.generation(),
             };
             state.relink_all(carried.vacated, Some(landed));
+            HostState::relink_slice(&mut msg.handles[i + 1..], carried.vacated, Some(landed));
             minted.push((raw, carried.obj_type, carried.rights));
         }
 
@@ -1820,6 +1832,92 @@ mod tests {
         assert!(
             msg.handles.is_empty(),
             "revoked in-flight handle must never land in receiver"
+        );
+    }
+
+    #[test]
+    fn revoke_reaches_parent_and_child_received_in_same_message() {
+        let backend = HostBackend::new();
+        let (a, b) = Handle::<Channel>::create(&backend).expect("pair");
+        let root = Handle::<Event>::create(&backend).expect("event");
+        let xfer_dup = Rights::TRANSFER
+            .merge(Rights::DUPLICATE)
+            .merge(Rights::EVENT_SIGNAL);
+        let parent = root.duplicate(&backend, xfer_dup).expect("parent");
+        let child = parent
+            .duplicate(&backend, Rights::TRANSFER.merge(Rights::EVENT_SIGNAL))
+            .expect("child");
+
+        // Send [parent, child] in the same message; receiving parent must
+        // relink child's parent pointer before child lands in the table.
+        a.send(&backend, b"pair", vec![parent.into_any(), child.into_any()])
+            .expect("send [parent, child]");
+
+        let mut msg = b.recv(&backend).expect("recv").expect("msg");
+        let recv_parent: Handle<Event> = msg.take_handle(0).expect("recv parent");
+        let recv_child: Handle<Event> = msg.take_handle(0).expect("recv child");
+
+        // Revoking the received parent must transitively revoke the received child.
+        let revoked = recv_parent.revoke(&backend).expect("revoke recv_parent");
+        assert_eq!(revoked, 2, "recv_parent + recv_child");
+        assert_eq!(
+            recv_child.inspect_info(&backend).unwrap_err().code,
+            AUTHORITY_REVOKED.code
+        );
+        // Root ancestor remains alive.
+        assert!(root.inspect_info(&backend).is_ok());
+    }
+
+    #[test]
+    fn revoke_reaches_live_descendant_after_closing_channel_with_unread_parent_chain() {
+        let backend = HostBackend::new();
+        let (a, b) = Handle::<Channel>::create(&backend).expect("pair");
+        let ancestor = Handle::<Event>::create(&backend).expect("event");
+        let xfer_dup = Rights::TRANSFER
+            .merge(Rights::DUPLICATE)
+            .merge(Rights::EVENT_SIGNAL);
+
+        // Chain: ancestor -> child -> grandchild -> live_great_grandchild.
+        // Put [child, grandchild] unread into b's inbox (same message) and a
+        // second chain [child2] / [grandchild2] across two unread messages.
+        let child = ancestor.duplicate(&backend, xfer_dup).expect("child");
+        let grandchild = child.duplicate(&backend, xfer_dup).expect("grandchild");
+        let live_descendant = grandchild
+            .duplicate(&backend, Rights::EVENT_SIGNAL)
+            .expect("live_descendant");
+
+        let child2 = ancestor.duplicate(&backend, xfer_dup).expect("child2");
+        let grandchild2 = child2.duplicate(&backend, xfer_dup).expect("grandchild2");
+        let live_descendant2 = grandchild2
+            .duplicate(&backend, Rights::EVENT_SIGNAL)
+            .expect("live_descendant2");
+
+        a.send(
+            &backend,
+            b"same-msg",
+            vec![child.into_any(), grandchild.into_any()],
+        )
+        .expect("send same-msg");
+        a.send(&backend, b"msg-child2", vec![child2.into_any()])
+            .expect("send child2");
+        a.send(&backend, b"msg-grandchild2", vec![grandchild2.into_any()])
+            .expect("send grandchild2");
+
+        // Closing receiver `b` drops unread [child, grandchild] and [child2, grandchild2];
+        // both live descendants must splice all the way back to `ancestor`.
+        b.close(&backend).expect("close receiver b");
+        assert!(live_descendant.inspect_info(&backend).is_ok());
+        assert!(live_descendant2.inspect_info(&backend).is_ok());
+
+        let revoked = ancestor.revoke(&backend).expect("revoke ancestor");
+        assert_eq!(revoked, 3, "ancestor + both spliced live descendants");
+        assert_eq!(
+            live_descendant.inspect_info(&backend).unwrap_err().code,
+            AUTHORITY_REVOKED.code
+        );
+        assert_eq!(
+            live_descendant2.inspect_info(&backend).unwrap_err().code,
+            AUTHORITY_REVOKED.code
         );
     }
 
