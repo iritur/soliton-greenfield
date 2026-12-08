@@ -577,9 +577,11 @@ kptr_restrict = <span class="tok-nu">0</span></code></pre>
             <strong>Reversal condition (ADR-025):</strong> If <code>tools/xtask</code> crosses its
             3,100-LOC cap again, the next new command moves to Python in <code>tools/scripts/</code>
             rather than letting <code>xtask</code> swell into another 40k-line monolith. Now that
-            our workshop is built and verified, we are finally ready to open the hood of the
-            processor itself: <a href="../04/index.html">Entry 04</a> teaches the x86-64 CPU from
-            power-on reset to 64-bit Long Mode.
+            our workshop is built and verified, the natural next questions are the CPU itself and
+            the <em>full</em> arsenal: <a href="../04/index.html">Entry 04</a> teaches the x86-64
+            processor from power-on reset to Long Mode, and
+            <a href="../12/index.html">Entry 12</a> surveys the complete nine-layer tool arsenal for
+            developing, debugging, testing, and proving a best-in-class OS.
           </p>
         </section>
 

@@ -1,0 +1,789 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>12 — The Complete Arsenal: Tools to Develop, Debug, Test, and Prove a Best-in-Class Operating System · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 12 · Engineering Guide — OS Tooling &amp; Testing Arsenal</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 12 · Engineering Craft — Best-in-Class OS Toolset</p>
+      <h1>The Complete Arsenal: Tools to Develop, Debug, Test, and Prove a Best-in-Class Operating System</h1>
+      <p class="standfirst">
+        A hobby kernel needs only a compiler and an emulator. A best-in-class operating system needs
+        nine specialized instrument layers — each designed to catch an entire class of silent bugs
+        that every lower layer misses. This lecture walks students through every modern OS tool
+        category, real mistakes from eleven reference systems, concrete worked examples, and how to
+        run this arsenal without slowing daily coding below five seconds.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>ADR-020 · ADR-024 · ADR-025 · Study 18</span>
+        <span>32 min read</span>
+        <span class="meta-pill">Reference Guide &amp; Verified Stack</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Matching Every Kernel Bug Class to the Right Instrument</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            In <a href="../03/index.html">Entry 03</a> we introduced Soliton's basic host workshop
+            (pinned Rust, Python 3, thin Rust <code>xtask</code>, and QEMU/KVM). Now zoom out and
+            ask the deeper question every serious systems engineer must answer: <strong>what
+            complete set of tools separates a fragile toy kernel from a production-grade,
+            best-in-class operating system?</strong>
+          </p>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            The honest answer starts with humility about how operating systems actually break. Unit
+            tests catch arithmetic mistakes, yet they are completely blind to weak-memory race
+            conditions between two CPU cores. Running a kernel in QEMU catches boot crashes, yet
+            QEMU hides real motherboard IOMMU, NVMe, and AMD/Intel silicon quirks. Even Rust's
+            borrow checker guarantees memory safety in safe code, yet it cannot catch an
+            <code>unsafe</code> aliasing violation, a lock-order deadlock, a maliciously crafted
+            ELF header, a power cut mid-filesystem write, or a 30&times; multicore scheduler
+            regression!
+          </p>
+
+          <p id="p-1-3">
+            <a class="p-num" href="#p-1-3" aria-label="Link to paragraph 1.3">&para;1.3</a>
+            Best-in-class OS engineering therefore adopts a <strong>nine-layer defense-in-depth
+            tool stack</strong> — a "Swiss cheese" pyramid where each instrument is chosen
+            specifically to stop the bugs that slip through the layers beneath it, ordered from
+            cheapest (milliseconds) at the bottom to deepest (hours on real silicon) at the
+            top:<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 358" role="img" aria-labelledby="pyr-t pyr-d">
+                <title id="pyr-t">The nine-layer best-in-class OS development and verification pyramid</title>
+                <desc id="pyr-d">Nine stacked horizontal strata from fastest at the bottom to deepest at the top: Layer 1 Compile/Link/Size/Lints (seconds, T0-T1), Layer 2 Unit/Property/Snapshot (seconds, T0-T2), Layer 3 Debug/QMP/rr/GDB (on-demand), Layer 4 Weak-Memory Model Checking herd7/loom/shuttle (seconds-minutes, T2/T4), Layer 5 Deterministic Simulation DST + kSTEP (seconds-hours, T2/T4), Layer 6 Fuzzing cargo-fuzz/LibAFL/Hostile-Peer (T2 replay/T4 continuous), Layer 7 Mutation Sabotage + Sanitizers Miri/KASAN/lockdep (T2-T4), Layer 8 Formal Proofs Kani/Verus + Deterministic Count Perf gungraun (T2/T4), Layer 9 QEMU/KVM Negative Boots + Bare-Metal Labgrid HIL (T3/T5).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">NINE-LAYER OS VERIFICATION ARSENAL · EACH LAYER CATCHES WHAT LOWER LAYERS MISS</text>
+
+                <!-- 9 layers from top (9) to bottom (1) -->
+                <rect x="116" y="34" width="448" height="28" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="128" y="52" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">9 · BARE-METAL HIL</text>
+                <text x="278" y="52" font-family="sans-serif" font-size="10" fill="#141413">Labgrid + iPXE + PDU + Ref A/B</text>
+                <text x="554" y="52" text-anchor="end" font-family="monospace" font-size="8.5" fill="#5e4b27">T5 · real silicon</text>
+
+                <rect x="96" y="66" width="488" height="28" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="108" y="84" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">8 · FORMAL PROOFS</text>
+                <text x="256" y="84" font-family="sans-serif" font-size="10" fill="#141413">Kani (CBMC) &amp; Verus (Z3) on shipped code</text>
+                <text x="574" y="84" text-anchor="end" font-family="monospace" font-size="8.5" fill="#5e4b27">T4 · all inputs</text>
+
+                <rect x="80" y="98" width="520" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="92" y="116" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">7 · PERF &amp; PROFILE</text>
+                <text x="242" y="116" font-family="sans-serif" font-size="10" fill="#141413">gungraun counts, perf kvm NMI, dual Linux A/B</text>
+                <text x="590" y="116" text-anchor="end" font-family="monospace" font-size="8.5" fill="#27536e">T2 / T4 · speed</text>
+
+                <rect x="66" y="130" width="548" height="28" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="78" y="148" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">6 · NEGATIVE &amp; MUTATE</text>
+                <text x="242" y="148" font-family="sans-serif" font-size="10" fill="#141413">11 escapes + no_skip.txt + mutate-* + cargo-mutants</text>
+                <text x="604" y="148" text-anchor="end" font-family="monospace" font-size="8.5" fill="#27536e">T3 / T4 · security</text>
+
+                <rect x="52" y="162" width="576" height="28" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="64" y="180" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">5 · FUZZ &amp; SANITIZE</text>
+                <text x="228" y="180" font-family="sans-serif" font-size="10" fill="#141413">cargo-fuzz, LibAFL, hostile-peer, Miri, KASAN, lockdep</text>
+                <text x="618" y="180" text-anchor="end" font-family="monospace" font-size="8.5" fill="#62625c">T2 / T4 · UB &amp; OOB</text>
+
+                <rect x="40" y="194" width="600" height="28" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="52" y="212" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">4 · SIM &amp; CONCURRENCY</text>
+                <text x="228" y="212" font-family="sans-serif" font-size="10" fill="#141413">herd7 (&lt;2s), loom, shuttle, tools/sim DST (power cuts)</text>
+                <text x="630" y="212" text-anchor="end" font-family="monospace" font-size="8.5" fill="#62625c">T2 / T4 · races</text>
+
+                <rect x="28" y="226" width="624" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="40" y="244" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">3 · DEBUG &amp; OBSERVE</text>
+                <text x="208" y="244" font-family="sans-serif" font-size="10" fill="#141413">rust-gdb + Py printers, QMP wedge-probe, rr, TCG trace</text>
+                <text x="642" y="244" text-anchor="end" font-family="monospace" font-size="8.5" fill="#25563b">Interactive triage</text>
+
+                <rect x="20" y="258" width="640" height="28" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="32" y="276" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">2 · UNIT &amp; PROPERTY</text>
+                <text x="202" y="276" font-family="sans-serif" font-size="10" fill="#141413">cargo-nextest, proptest (64/10k), insta ABI snapshots</text>
+                <text x="650" y="276" text-anchor="end" font-family="monospace" font-size="8.5" fill="#25563b">T0 / T1 · &lt;= 5 s</text>
+
+                <rect x="16" y="290" width="648" height="32" fill="#edf4ee" stroke="#25563b" stroke-width="1.4" />
+                <text x="28" y="310" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">1 · COMPILE, LINK &amp; POLICY</text>
+                <text x="218" y="310" font-family="sans-serif" font-size="10" fill="#141413">stable rustc, rust-lld/mold, sccache, hakari, xtask size/lint, deny/vet</text>
+                <text x="654" y="310" text-anchor="end" font-family="monospace" font-size="8.5" fill="#25563b">T0–T2</text>
+
+                <text x="16" y="346" font-family="sans-serif" font-size="9.5" fill="#62625c">Cheapest signal runs first: daily coding lives in Layers 1&ndash;2 (&lt;= 5 s); merge &amp; nightly CI escalate up to Layer 9.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> The nine-layer tool arsenal distilled from Soliton's Study 18
+              audit of eleven operating systems.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 02 · Layer 1 & 2: Compile, Link, Size & Fast Host Testing -->
+        <section id="compile-link-size">
+          <h2><span class="sec-num">02</span>Layers 1 &amp; 2: Fast Compilation, Binary Size Control, and Host-First Testing</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            The single most important productivity invariant in OS development is keeping the inner
+            edit loop under <strong>five seconds</strong>. Whenever compiling and testing takes
+            ninety seconds, developers stop writing small tests and batch risky edits together. Five
+            concrete instruments keep a 30+ crate Rust OS feeling snappy:<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+          <ul>
+            <li>
+              <strong>Split linkers (<code>mold</code> on host, <code>rust-lld</code> for bare
+              metal):</strong> Linking dominates incremental Rust rebuilds. Parallel linker
+              <code>mold</code> (v3.0) links Linux host test binaries 2.4–16&times; faster than
+              traditional linkers, while <code>rust-lld</code> handles custom higher-half kernel
+              linker scripts reliably.
+            </li>
+            <li>
+              <strong>Split debuginfo + line tables:</strong> Setting
+              <code>-Csplit-debuginfo=unpacked</code> and <code>debug = "line-tables-only"</code>
+              stops the linker from rewriting hundreds of megabytes of DWARF blobs on every small
+              edit while keeping full crash backtraces intact.
+            </li>
+            <li>
+              <strong><code>sccache</code> + <code>cargo-hakari</code> + <code>cargo-nextest</code>:</strong>
+              <code>sccache</code> shares compiled crates across parallel git worktrees;
+              <code>cargo-hakari</code> unifies host dependency feature flags so Cargo stops
+              recompiling shared crates when you switch packages; <code>cargo-nextest</code> runs
+              every test in its own isolated process in parallel with crisp timeout detection.
+            </li>
+            <li>
+              <strong><code>proptest</code> &amp; <code>insta</code>:</strong> Hand-written unit
+              tests only check edge cases you remembered to think of.
+              <a class="term" href="#mn-1" id="t-mn-1">Property testing</a> (<code>proptest</code>)
+              generates thousands of random inputs and automatically <em>shrinks</em> any failure
+              to the smallest counterexample (ideal for buddy allocators, page tables, and ring
+              wraparound!), while <code>insta</code> snapshot-pins generated syscall tables and
+              compiled manifests.
+            </li>
+            <li>
+              <strong>Footprint &amp; supply-chain guards:</strong> Custom <code>xtask size</code>
+              (inspired by Oxide Hubris's <code>sizes.rs</code>) sums ELF <code>PT_LOAD</code>
+              segments on every build to gate <code>minimal &lt;= 2 MiB</code>;
+              <code>-Zemit-stack-sizes</code> audits huge kernel stack frames before they blow a
+              16 KiB guard page; <code>cargo-deny</code> (split: hard-gating licenses/bans, warning
+              on fresh advisories in PRs) + <code>cargo-vet</code> guard the dependency supply
+              chain; and <code>cargo-hack --each-feature</code> stops dormant kernel profiles from
+              quietly rotting.
+            </li>
+          </ul>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>Property testing (<code>proptest</code>)</strong>
+            — instead of testing one hardcoded input, you state a mathematical invariant (e.g.,
+            <code>split_4k(v).join() == v &amp; MASK</code>) and the tool hunts for inputs that
+            break it.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term property testing">&hookleftarrow;</a>
+          </aside>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 186" role="img" aria-labelledby="sym-t sym-d">
+                <title id="sym-t">Hubris-style split build archive keeping minimal kernel under 2 MiB while preserving full off-box DWARF symbolization</title>
+                <desc id="sym-d">Single rust-lld link step produces an unstripped ELF with full DWARF debug symbols, which splits into two paths: Top path strips .debug sections to produce the slim &lt;= 2 MiB bootable kernel ELF that boots in QEMU and prints compact hex RIPs plus build-id on panic; Bottom path archives the unstripped ELF so xtask symbolize (using symbolic/addr2line) turns raw panic addresses into exact file:line Rust stack traces off-box.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">FOOTPRINT VS DEBUGGABILITY · ARCHIVED SYMBOLS (HUBRIS HUMILITY PATTERN)</text>
+
+                <rect x="16" y="64" width="144" height="58" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="88" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">rust-lld LINK</text>
+                <text x="88" y="100" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#141413">Unstripped ELF</text>
+                <text x="88" y="114" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#27536e">+ Build-ID + DWARF</text>
+
+                <!-- Split arrows -->
+                <line x1="160" y1="80" x2="196" y2="58" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="200,56 193,56 196,62" fill="#25563b" />
+                <line x1="160" y1="106" x2="196" y2="128" stroke="#5e4b27" stroke-width="1.2" />
+                <polygon points="200,130 196,124 193,130" fill="#5e4b27" />
+
+                <!-- Top: Boot image -->
+                <rect x="202" y="34" width="224" height="48" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="212" y="53" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">BOOT IMAGE (STRIPPED)</text>
+                <text x="212" y="70" font-family="sans-serif" font-size="9.5" fill="#141413">xtask size &lt;= 2 MiB · emits hex RIPs</text>
+
+                <!-- Bottom: Archive -->
+                <rect x="202" y="106" width="224" height="48" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="212" y="125" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">HOST DEBUG ARCHIVE</text>
+                <text x="212" y="142" font-family="sans-serif" font-size="9.5" fill="#141413">Full DWARF + .sol_diag off-target</text>
+
+                <!-- Converge to symbolize -->
+                <line x1="426" y1="58" x2="462" y2="82" stroke="#141413" stroke-width="1.1" />
+                <line x1="426" y1="130" x2="462" y2="104" stroke="#141413" stroke-width="1.1" />
+                <rect x="464" y="64" width="200" height="58" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <text x="564" y="84" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">OFF-BOX SYMBOLIZE</text>
+                <text x="564" y="100" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#3b3b38">symbolic / addr2line</text>
+                <text x="564" y="114" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">&rarr; exact file:line trace!</text>
+
+                <text x="16" y="176" font-family="sans-serif" font-size="9.5" fill="#62625c">Never ship 40 MiB of DWARF inside a 2 MiB kernel image just to get readable stack traces!</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Splitting the stripped boot kernel from its archived DWARF
+              symbols keeps runtime RAM tiny without sacrificing exact crash backtraces.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · Layer 3: Debugging & Observability -->
+        <section id="debugging">
+          <h2><span class="sec-num">03</span>Layer 3: Modern Kernel Debugging — GDB Printers, <code>wedge-probe</code>, <code>rr</code> &amp; Host NMIs</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Beginners debug kernels by scattering <code>println!</code> everywhere — which breaks
+            down the instant a system hangs silently, races under timing changes, or triple-faults
+            before serial runs! Four specialized debugging instruments make invisible kernel bugs
+            transparent:<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+          </p>
+          <ul>
+            <li>
+              <strong><code>rust-gdb</code> + QEMU <code>-s -S</code> + Python pretty-printers:</strong>
+              Because GNU GDB embeds Python natively (ADR-025), checking in custom Python commands
+              (modelled on seL4's <code>gdb-macros</code>) lets you type <code>sol-pt 0x401000</code>
+              to walk page tables or <code>sol-ring 0xffff...</code> to inspect cursors directly,
+              paired with <code>set scheduler-locking step</code> so timer IRQs do not hijack
+              single-stepping on SMP!
+            </li>
+            <li>
+              <strong>QMP JSON Monitor &amp; <code>wedge-probe</code> (from <em>edos</em>):</strong>
+              Suppose your VM stops responding — is it a <em>deadlock</em> (two cores waiting on
+              each other's locks) or a <em>livelock / log storm</em> (spinning forever printing
+              errors)? <code>wedge-probe</code> connects to QEMU's QMP socket non-destructively,
+              reads <code>nm</code>-resolved kernel counters twice 2 seconds apart, and dumps CPU
+              registers — separating deadlock from livelock in three seconds!
+            </li>
+            <li>
+              <strong><code>rr</code> time-travel debugging:</strong> On host-runnable crates
+              (<code>tools/sim</code>, layout engine, RedoxFS model), <code>rr record</code>
+              captures an entire failing run once, and <code>rr replay</code> lets you run
+              <code>reverse-continue</code> (<code>rc</code>) backwards to the exact instruction
+              that wrote a corrupted byte!
+            </li>
+            <li>
+              <strong>QEMU TCG <code>-d int,cpu_reset,guest_errors</code> &amp; <code>perf kvm --guest</code>:</strong>
+              When a triple fault happens before IDT setup, TCG's `-d int,cpu_reset` prints the
+              exact hardware exception cascade; when you need to profile slow code running with
+              interrupts disabled (<code>cli</code>), guest timer profilers are completely blind —
+              but host Linux's <code>perf kvm --guest</code> fires host PMU NMIs that pierce right
+              through <code>without_interrupts</code> shadows!
+            </li>
+          </ul>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 184" role="img" aria-labelledby="wp-t wp-d">
+                <title id="wp-t">Worked wedge-probe diagnostic separating kernel deadlock from livelock over QEMU QMP</title>
+                <desc id="wp-d">Left: Hung VM inspected non-destructively over QMP socket at t=0s and t=2s reading nm-resolved kernel counters timer_ticks and dispatch_ops. Top right branch (Deadlock): both counters frozen at 1042 and 5180, RIPs stuck in spin_lock. Bottom right branch (Livelock): counters climb to 9850 and 42100 while progress stalls, pinpointing a retry storm or interrupt flood.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WORKED DEBUG EXAMPLE · QMP wedge-probe (DEADLOCK VS LIVELOCK IN 2 SECONDS)</text>
+
+                <!-- Left: Probe -->
+                <rect x="16" y="46" width="196" height="96" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="26" y="66" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">QMP DOUBLE-SAMPLE</text>
+                <text x="26" y="86" font-family="sans-serif" font-size="10" fill="#141413">Read nm-resolved counters</text>
+                <text x="26" y="102" font-family="sans-serif" font-size="10" fill="#141413">at t = 0 s and t = 2 s:</text>
+                <text x="26" y="122" font-family="monospace" font-size="9" fill="#27536e">t0: ticks=1042, ops=5180</text>
+
+                <!-- Top branch: Deadlock -->
+                <line x1="212" y1="74" x2="254" y2="62" stroke="#5e4b27" stroke-width="1.2" />
+                <polygon points="258,61 251,59 253,66" fill="#5e4b27" />
+                <rect x="260" y="38" width="404" height="52" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="272" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">CASE A · FROZEN: t2: ticks=1042, ops=5180 (&Delta; = 0)</text>
+                <text x="272" y="75" font-family="sans-serif" font-size="10" fill="#141413">Verdict: DEADLOCK or IRQ-off hang &rarr; inspect QMP RIPs &amp; lockdep ranks!</text>
+
+                <!-- Bottom branch: Livelock -->
+                <line x1="212" y1="114" x2="254" y2="126" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="258,127 253,122 251,129" fill="#25563b" />
+                <rect x="260" y="100" width="404" height="52" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="272" y="118" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">CASE B · MOVING: t2: ticks=9850, ops=42100 (&Delta; &gt; 0)</text>
+                <text x="272" y="137" font-family="sans-serif" font-size="10" fill="#141413">Verdict: LIVELOCK / IRQ storm &rarr; profile with perf kvm!</text>
+
+                <text x="16" y="172" font-family="sans-serif" font-size="9.5" fill="#62625c">Zero guest instrumentation required: QMP reads live guest memory and registers cleanly from outside the VM.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> How non-destructive QMP sampling diagnoses frozen kernels in
+              two seconds without needing a live serial prompt.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 04 · Layers 4 & 5: Weak-Memory Model Checking, DST & Fuzzing -->
+        <section id="concurrency-dst-fuzz">
+          <h2><span class="sec-num">04</span>Layers 4 &amp; 5: Why Stress Tests Lie — Weak Memory, DST, and Fuzzing</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Here is a harsh engineering truth proved directly by our earlier research OS <em>F</em>:
+            <strong>ordinary multithreaded stress tests cannot verify lockless kernel code!</strong>
+            In <em>F</em>, developers deliberately mutated a ring-buffer memory barrier from
+            <code>Release</code>/<code>Acquire</code> down to <code>Relaxed</code> and ran millions
+            of hardware stress iterations — and the stress test <strong>passed even on
+            ARM64</strong>, letting a silent memory-corruption bug slip past!<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            To catch weak-memory concurrency bugs with 100% certainty, a best-in-class OS pairs
+            three complementary verifiers:
+          </p>
+          <ol>
+            <li>
+              <strong><code>herd7</code> (&lt; 2 seconds):</strong> an
+              <a class="term is-long" href="#g-axiomatic-litmus" id="t-g-axiomatic-litmus">axiomatic memory-model checker</a>
+              that evaluates the exact lockless ring protocol mathematically against x86-TSO,
+              ARMv8, and C11/RC11 rules — catching forbidden reorderings instantaneously!
+            </li>
+            <li>
+              <strong><code>loom</code> &amp; <code>shuttle</code>:</strong> exhaustively (<code>loom</code>)
+              or probabilistically (<code>shuttle</code>) explore every possible thread interleaving
+              and store-buffer visibility directly on the real Rust code (Soliton runs
+              <code>doorbell_never_loses_a_wakeup</code> under <code>loom</code> on every ring
+              change!).
+            </li>
+            <li>
+              <strong>Deterministic Simulation Testing (<code>tools/sim</code>, FoundationDB &amp;
+              <code>kSTEP</code> OSDI '26 pattern):</strong> replace clocks, randomness, disks, and
+              interrupts with a seeded single-process virtual <code>Env</code> so the exact same
+              <code>(seed, commit)</code> replays a 1,000-power-cut RedoxFS crash or a 100&times;
+              driver-kill storm byte for byte — and automatically shrinks failing seeds!
+            </li>
+          </ol>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 212" role="img" aria-labelledby="dekker-t dekker-d">
+                <title id="dekker-t">Worked SPSC ring lost-wakeup Dekker race caught deterministically by herd7 and loom</title>
+                <desc id="dekker-d">Two columns showing Producer Core 0 and Consumer Core 1 on a shared-memory SPSC ring: Core 0 stores tail = 1 then loads NEED_WAKEUP; Core 1 stores NEED_WAKEUP = 1 then loads tail. Without a SeqCst fence, CPU store buffers allow BOTH loads to read stale 0, causing Core 1 to sleep forever while Core 0 skips the doorbell. Ordinary stress tests pass 99.999% of the time; herd7 and loom catch it deterministically in seconds.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WORKED RACE · SPSC RING LOST WAKEUP (WHY herd7 + loom BEAT STRESS TESTS)</text>
+
+                <!-- Producer -->
+                <rect x="16" y="38" width="236" height="96" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="28" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">CORE 0 · PRODUCER</text>
+                <text x="28" y="76" font-family="monospace" font-size="9.5" fill="#141413">1. store(tail = 1)</text>
+                <text x="28" y="94" font-family="monospace" font-size="9" fill="#5e4b27">[SeqCst fence REMOVED!]</text>
+                <text x="28" y="112" font-family="monospace" font-size="9.5" fill="#141413">2. load(NEED_WAKEUP) &rarr; 0!</text>
+                <text x="28" y="127" font-family="sans-serif" font-size="9" fill="#5e4b27">Skips doorbell syscall!</text>
+
+                <!-- Consumer -->
+                <rect x="268" y="38" width="236" height="96" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="280" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">CORE 1 · CONSUMER</text>
+                <text x="280" y="76" font-family="monospace" font-size="9.5" fill="#141413">1. store(NEED_WAKEUP = 1)</text>
+                <text x="280" y="94" font-family="monospace" font-size="9" fill="#5e4b27">[SeqCst fence REMOVED!]</text>
+                <text x="280" y="112" font-family="monospace" font-size="9.5" fill="#141413">2. load(tail) &rarr; 0!</text>
+                <text x="280" y="127" font-family="sans-serif" font-size="9" fill="#5e4b27">Goes to sleep FOREVER!</text>
+
+                <!-- Verdict box -->
+                <rect x="518" y="38" width="146" height="96" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="591" y="58" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">DETECTION</text>
+                <text x="528" y="80" font-family="sans-serif" font-size="9.5" fill="#5e4b27">Stress test: MISSES</text>
+                <text x="528" y="100" font-family="sans-serif" font-size="9.5" font-weight="600" fill="#25563b">herd7: CAUGHT (&lt;2s)</text>
+                <text x="528" y="120" font-family="sans-serif" font-size="9.5" font-weight="600" fill="#25563b">loom:  CAUGHT (100%)</text>
+
+                <text x="16" y="162" font-family="sans-serif" font-size="10" fill="#141413">Even on x86-TSO (one of the strongest hardware models), store buffers reorder a store past a subsequent load!</text>
+                <text x="16" y="182" font-family="sans-serif" font-size="9.5" fill="#62625c">Soliton pins this exact invariant in T2 with loom + herd7 AND mutate-no-doorbell-fence in tools/scripts/mutate.py.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 04</strong> Why store-buffer reordering breaks doorbell wakeups even on
+              x86-64 — and why <code>herd7</code> + <code>loom</code> catch it deterministically.
+            </figcaption>
+          </figure>
+
+          <p id="p-4-3">
+            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
+            Alongside concurrency checks, every parser touching untrusted bytes (ELF binaries,
+            ACPI/GPT/RedoxFS blocks, network packets, Wayland wire, Wasm modules) needs
+            <strong>coverage-guided fuzzing</strong>: <code>cargo-fuzz</code> +
+            <code>arbitrary</code> for fast unit-level targets, <code>LibAFL</code> for stateful
+            differential fuzzing, an in-house <strong>hostile-peer ring fuzzer</strong> hammering
+            shared-memory headers with garbage indices for <code>10<sup>7</sup></code>–<code>10<sup>9</sup></code>
+            operations (defining hang by operation count, never wall clock!), and an IDL-generated
+            <code>syzkaller</code>-style syscall fuzzer in M5!
+          </p>
+        </section>
+
+        <!-- 05 · Layers 5, 6 & 8: Sanitizers, Mutation Sabotage, no_skip & Formal Proofs -->
+        <section id="sanitizers-mutations-proofs">
+          <h2><span class="sec-num">05</span>Layers 6–8: Real <code>rustc</code> Sanitizers, Testing the Tests (Mutations), and Formal Proofs</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            <strong>Sanitizer reality verified directly in <code>rustc</code> source:</strong> Blog
+            posts routinely repeat myths about Rust kernel sanitizers. Direct inspection of
+            <code>rust-lang/rust</code> (<code>75a3786a</code>) proved three crucial facts for
+            x86-64:<a class="cite" id="cite-5" href="#ref-5" aria-label="Reference 5">[5]</a>
+            (1) <code>x86_64-unknown-none</code> supports exactly
+            <code>SanitizerSet::KCFI | KERNELADDRESS</code> (forward-edge CFI and kernel KASAN with
+            a 1/8th shadow region); (2) <code>-Zsanitizer=undefined</code> does <em>not exist</em>
+            in <code>rustc</code> — instead, <code>debug-assertions</code> enables Rust's own
+            <code>-Zub-checks=yes</code> even on <strong>stable Rust</strong>!; and (3) before
+            KASAN lands in M2, pure-Rust <strong><code>heap-poison</code></strong> (redzones +
+            <code>0xAA</code>/<code>0xDD</code> fills) + <strong>ranked <code>lockdep</code></strong>
+            (panicking on lock-order inversions) + host <strong><code>Miri</code></strong>
+            (checking Tree Borrows UB and provenance) catch memory and locking bugs from day one!
+            On host UI/audio tests, <code>-Zsanitizer=realtime</code> (RTSan) even flags accidental
+            heap allocations inside frame callbacks!
+          </p>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            <strong>How do you prove your tests are not quietly lying? Two lethal checks:</strong>
+            First, borrow DragonOS's <strong><code>no_skip.txt</code></strong> manifest: list
+            every mandatory suite explicitly so a broken filter or missing tool that causes 0 tests
+            to run fails the build loudly instead of reporting green! Second, run
+            <strong>mutation testing</strong> (<code>cargo-mutants --in-diff</code> on host code
+            plus explicit kernel <code>mutate-*</code> sabotage builds): deliberately delete a
+            security check and prove the negative suite goes <strong>RED</strong>! Look at
+            Soliton's real <code>tools/scripts/mutate.py</code>:<a class="cite" id="cite-6" href="#ref-6" aria-label="Reference 6">[6]</a>
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>tools/scripts/mutate.py · lines 60–88 (verified on main)</span>
+              <span class="code-lang">Python</span>
+            </div>
+            <pre><code>MUTATIONS: Final[tuple[dict[str, str], ...]] = (
+    _mutation(
+        <span class="tok-st">"mutate-unchecked-index"</span>,<a class="code-mark" href="#cn-m1">01</a>
+        <span class="tok-st">"kernel/core/src/handle.rs"</span>,
+        <span class="tok-st">"if index &gt;= CAPACITY as u32 {"</span>,
+        <span class="tok-st">"if false {"</span>,
+        <span class="tok-st">"forge, beyond: an index past the table must refuse"</span>,
+    ),
+    _mutation(
+        <span class="tok-st">"mutate-generation"</span>,
+        <span class="tok-st">"kernel/core/src/handle.rs"</span>,
+        <span class="tok-st">"if generation == 0 {\n            generation = 1;\n        }"</span>,
+        <span class="tok-st">"if false {}"</span>,
+        <span class="tok-st">"forge/stale: generation 0 stays unmintable, including across the wrap"</span>,
+    ),
+    _mutation(
+        <span class="tok-st">"mutate-rights-check"</span>,<a class="code-mark" href="#cn-m2">02</a>
+        <span class="tok-st">"kernel/core/src/dispatch.rs"</span>,
+        <span class="tok-st">"if !requirement.satisfied_by(ty, rights) {"</span>,
+        <span class="tok-st">"if false {"</span>,
+        <span class="tok-st">"rights, type: the declaration's requirements are demanded at dispatch"</span>,
+    ),
+)</code></pre>
+            <ol class="code-notes">
+              <li id="cn-m1">
+                <span class="note-num">01</span>
+                <span>Each mutation temporarily sabotages one real kernel security guard in place, runs the test suite, asserts that the suite <strong>fails</strong>, and restores the clean file from git.</span>
+              </li>
+              <li id="cn-m2">
+                <span class="note-num">02</span>
+                <span>If disabling <code>requirement.satisfied_by(ty, rights)</code> still allowed <code>sol-core</code> tests to pass, we would instantly know our capability-rights escape test had gone toothless!</span>
+              </li>
+            </ol>
+          </figure>
+
+          <p id="p-5-3">
+            <a class="p-num" href="#p-5-3" aria-label="Link to paragraph 5.3">&para;5.3</a>
+            <strong>Formal Proofs (Layer 8 — <code>Kani</code> and <code>Verus</code>):</strong>
+            Even a billion fuzz inputs only check a sample of <code>u64</code> space.
+            <a class="term" href="#mn-2" id="t-mn-2"><code>Kani</code></a> (bounded model checking
+            via CBMC) compiles Soliton's <em>actual shipped files</em> (such as
+            <code>kernel/abi/src/kani_proofs.rs</code> — 4 universal proofs already running in
+            <code>verify.py --tier 4</code>!) and proves mathematically that <em>no input
+            whatsoever</em> can violate handle packing, error domain bounds, or cursor arithmetic.
+            For unbounded inductive invariants (page-table safety, capability trees in M5.4),
+            <strong><code>Verus</code></strong> (Z3-backed, proven on a <code>no_std</code> kernel
+            by Asterinas's <code>vostd</code>) tracks exact per-line verified/trusted/unverified
+            ratios in CI — decoupled into nightly T4 ("Proof Sync", after seL4) so slow solver runs
+            never stall daily PRs!
+          </p>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>Kani vs Testing</strong> — testing checks specific
+            inputs; Kani translates Rust MIR into SAT/SMT constraints proving an assertion holds for
+            <em>all</em> possible values (e.g., all <code>2<sup>32</sup></code> wire error words!).
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term Kani">&hookleftarrow;</a>
+          </aside>
+        </section>
+
+        <!-- 06 · Layers 7 & 9: Deterministic Perf Gates & Bare-Metal HIL -->
+        <section id="perf-and-hil">
+          <h2><span class="sec-num">06</span>Layers 7 &amp; 9: Why Wall-Clock CI Lies — <code>gungraun</code> Counts &amp; Bare-Metal HIL</h2>
+          <p id="p-6-1">
+            <a class="p-num" href="#p-6-1" aria-label="Link to paragraph 6.1">&para;6.1</a>
+            A classic trap destroys performance engineering in almost every open-source OS: running
+            wall-clock microbenchmarks (nanoseconds) inside noisy shared cloud VMs. One noisy
+            neighbour VM shifts timings by &plusmn;30%, causing false failures until developers
+            disable the performance gate completely (which is how Asterinas missed a 30&times;
+            8-CPU scheduler regression!). Soliton enforces <strong>ADR-019's iron rule</strong>:
+            <strong>a count may gate anywhere; a time may gate only on a named measurement
+            machine.</strong>
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 218" role="img" aria-labelledby="hil-t hil-d">
+                <title id="hil-t">Splitting deterministic count gates (gungraun on any host) from named-host Linux A/B timing and Labgrid bare-metal HIL</title>
+                <desc id="hil-d">Left: Any laptop or cloud CI runner executes gungraun (Valgrind Callgrind) and kernel zero-copy/zero-entry counters, producing 0%-noise exact instruction and allocation counts that hard-gate every PR in T2. Right: Named Reference VM and Labgrid bare-metal HIL bench (iPXE UEFI netboot + smart PDU power switch + USB-UART on Ref Desktop A and Laptop B) measure wall-clock distributions against default and feature-matched Linux and catch real VT-d/NVMe/120 Hz silicon bugs.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">MEASUREMENT &amp; BARE-METAL TRUTH · COUNTS GATE ANYWHERE, TIMES ON NAMED HOSTS</text>
+
+                <!-- Left: Deterministic count gates -->
+                <rect x="16" y="38" width="310" height="148" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="28" y="57" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">1 · DETERMINISTIC COUNTS (ANY HOST · T2)</text>
+                <text x="28" y="77" font-family="sans-serif" font-size="10" fill="#141413">gungraun (Callgrind): exact CPU instructions,</text>
+                <text x="28" y="93" font-family="sans-serif" font-size="10" fill="#141413">L1/LL cache misses &amp; heap alloc counts.</text>
+                <line x1="28" y1="106" x2="314" y2="106" stroke="#bdd4c1" stroke-width="1" />
+                <text x="28" y="124" font-family="monospace" font-size="9" fill="#25563b">Example: 14,208 instr &rarr; 14,208 instr (0% noise!)</text>
+                <text x="28" y="143" font-family="sans-serif" font-size="10" fill="#141413">+ In-kernel zero-copy &amp; zero-entry counters</text>
+                <text x="28" y="160" font-family="sans-serif" font-size="10" fill="#141413">+ UI steady-state alloc counter (= 0 allocs)</text>
+                <text x="28" y="177" font-family="monospace" font-size="8.5" fill="#25563b">Hard PR merge gate on any laptop or runner</text>
+
+                <!-- Right: Named hardware & HIL -->
+                <rect x="344" y="38" width="320" height="148" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="356" y="57" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">2 · NAMED REF VM &amp; LABGRID HIL (T4 / T5)</text>
+                <text x="356" y="77" font-family="sans-serif" font-size="10" fill="#141413">Labgrid controller + iPXE UEFI HTTP netboot</text>
+                <text x="356" y="93" font-family="sans-serif" font-size="10" fill="#141413">+ smart PDU (hard power cycle) + USB-UART.</text>
+                <line x1="356" y1="106" x2="652" y2="106" stroke="#b9d0de" stroke-width="1" />
+                <text x="356" y="124" font-family="sans-serif" font-size="10" fill="#141413">Dual Linux A/B (default + feature-matched):</text>
+                <text x="356" y="141" font-family="monospace" font-size="9" fill="#27536e">schbench p99 · fio NVMe · iperf3 · IPC cycles</text>
+                <text x="356" y="159" font-family="sans-serif" font-size="10" fill="#141413">Real silicon: VT-d/AMD-Vi, 120 Hz vblank, S3</text>
+                <text x="356" y="177" font-family="monospace" font-size="8.5" fill="#27536e">Catches real chipset quirks QEMU hides!</text>
+
+                <text x="16" y="206" font-family="sans-serif" font-size="9.5" fill="#62625c">Never benchmark against a crippled Linux baseline (Asterinas A9 lesson) and never trust TCG timings (~30&times; off KVM).</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 05</strong> Combining zero-noise deterministic count gates
+              (<code>gungraun</code>) in PR CI with named-machine Linux A/B timing and Labgrid
+              bare-metal HIL benches.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 07 · Master Tool Reference Table + Check & Reversal -->
+        <section id="master-table">
+          <h2><span class="sec-num">07</span>Master Tool Matrix, How We Check It, and When Each Tool Activates</h2>
+          <p id="p-7-1">
+            <a class="p-num" href="#p-7-1" aria-label="Link to paragraph 7.1">&para;7.1</a>
+            One final lesson prevents engineering burnout: <strong>do not wire up all 40 tools on
+            day one before a kernel even boots!</strong> Activate each instrument strictly at the
+            milestone where its risk arrives (<code>docs/plan/22-dev-workflow.md</code> §5) so no
+            unused harness bit-rots:
+          </p>
+
+          <div class="spec-table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th scope="col">Category</th>
+                  <th scope="col">Best-in-Class Tools</th>
+                  <th scope="col">Bug Class Caught</th>
+                  <th scope="col">Proven Precedent</th>
+                  <th scope="col">Tier / Milestone</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Compile &amp; Size</strong></td>
+                  <td>Stable <code>rustc</code> + isolated nightly, <code>rust-lld</code>, <code>mold</code>, <code>sccache</code>, <code>cargo-hakari</code>, <code>xtask size</code>, <code>-Zemit-stack-sizes</code></td>
+                  <td>Slow rebuilds, toolchain rot, kernel bloat (&gt; 2 MiB), stack overflow frames</td>
+                  <td>Hubris, Hermit, Soliton ADR-006</td>
+                  <td class="num">T0–T2 · M0</td>
+                </tr>
+                <tr>
+                  <td><strong>Orchestration &amp; VMs</strong></td>
+                  <td><code>python3 -I</code> (zero <code>.sh</code>), thin <code>xtask</code>, QEMU/KVM + OVMF + QMP + <code>flock</code>, VMware (human check)</td>
+                  <td>Fragile shell glue, parallel VM clobbering, BIOS/UEFI drift</td>
+                  <td>edos, Soliton ADR-025</td>
+                  <td class="num">T1–T3 · M0</td>
+                </tr>
+                <tr>
+                  <td><strong>Debug &amp; Observe</strong></td>
+                  <td><code>rust-gdb</code> + Python printers, QMP <code>wedge-probe</code>, <code>rr</code>, TCG <code>-d int,cpu_reset</code>, <code>symbolic</code>/<code>addr2line</code></td>
+                  <td>Silent hangs (deadlock vs livelock), triple faults, intermittent host/sim bugs</td>
+                  <td>seL4, edos, Hubris</td>
+                  <td class="num">On-demand · M0–M1</td>
+                </tr>
+                <tr>
+                  <td><strong>Unit &amp; Property</strong></td>
+                  <td><code>cargo-nextest</code>, <code>proptest</code>, <code>insta</code>, <code>no_skip.txt</code></td>
+                  <td>Edge-case math/layout bugs, ABI drift, silent skipped test suites</td>
+                  <td>DragonOS, Linux KUnit</td>
+                  <td class="num">T0–T3 · M0–M1</td>
+                </tr>
+                <tr>
+                  <td><strong>Weak Memory &amp; DST</strong></td>
+                  <td><code>herd7</code> (&lt; 2 s), <code>loom</code>, <code>shuttle</code>, <code>RustMC</code>, <code>tools/sim</code> DST + <code>kSTEP</code></td>
+                  <td>Missing fences, lost wakeups, power-cut FS corruption, scheduler starvation</td>
+                  <td>FoundationDB, F, kSTEP</td>
+                  <td class="num">T2 / T4 · M1–M2</td>
+                </tr>
+                <tr>
+                  <td><strong>Fuzz &amp; Mutate</strong></td>
+                  <td><code>cargo-fuzz</code>, <code>LibAFL</code>, hostile-peer ring fuzzer, <code>mutate.py</code>, <code>cargo-mutants --in-diff</code></td>
+                  <td>Malicious parsers, rogue Ring-3 ring peers, toothless tests</td>
+                  <td>F, syzkaller, edos</td>
+                  <td class="num">T2–T4 · M1–M5</td>
+                </tr>
+                <tr>
+                  <td><strong>Sanitizers &amp; Policy</strong></td>
+                  <td><code>-Zub-checks</code>, <code>Miri</code> (Tree Borrows), <code>heap-poison</code>, ranked <code>lockdep</code>, <code>debug-kasan</code>, <code>RTSan</code>, <code>KCFI</code>/CET, <code>deny</code>/<code>vet</code></td>
+                  <td>UB/aliasing, UAF/OOB, lock-order deadlocks, UI frame allocs, supply-chain CVEs</td>
+                  <td>Linux, edos, Hermit</td>
+                  <td class="num">T1–T4 · M0–M5</td>
+                </tr>
+                <tr>
+                  <td><strong>Formal Proofs</strong></td>
+                  <td><code>Kani</code> (CBMC on shipped files), <code>Verus</code> (Z3 + <code>vostd</code> stats + dual-CI)</td>
+                  <td>Universal arithmetic, capability derivation, and page-table soundness bugs</td>
+                  <td>seL4, Asterinas <code>vostd</code>, F</td>
+                  <td class="num">T4 · M1 / M5</td>
+                </tr>
+                <tr>
+                  <td><strong>Measure &amp; HIL</strong></td>
+                  <td><code>gungraun</code>, <code>perf kvm --guest</code>, dual Linux A/B, <code>Labgrid</code> + iPXE + smart PDU + USB-UART</td>
+                  <td>Perf regressions hidden by CI noise, real VT-d/NVMe/display silicon quirks</td>
+                  <td>seL4, Linux KernelCI, edos</td>
+                  <td class="num">T2 / T4–T5 · M0–M5</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p id="p-7-2">
+            <a class="p-num" href="#p-7-2" aria-label="Link to paragraph 7.2">&para;7.2</a>
+            <strong>How do we verify the toolset itself — and know it is the best fit?</strong>
+            Every single day, Soliton audits its own instruments automatically:
+            <code>cargo xtask doctor</code> probes all 43 host tools;
+            <code>python3 -I tools/scripts/verify.py --tier 2</code> runs every linter against its
+            negative fixtures (14 xtask + 7 no-shell + 28 hook fixtures); <code>mutate.py</code>
+            proves the security tests actually fail when guards are sabotaged; and
+            <code>no_skip.txt</code> guarantees all 15 mandatory checks ran. If any tool fails its
+            cost-vs-signal test (for instance, if a nightly verifier stalls PR velocity or a
+            cross-platform linker fails), ADR-024's reversal rule demotes it cleanly to T4 nightly
+            or replaces it — keeping speed and rigor in solitary-wave balance.
+          </p>
+        </section>
+
+        <!-- 08 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">08</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-axiomatic-litmus">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Axiomatic Memory-Model Checker (<code>herd7</code>)</strong> — Modern CPUs
+                do not execute memory reads and writes in the strict top-to-bottom order you wrote
+                in source code: store buffers, out-of-order pipelines, and cache hierarchies reorder
+                operations unless you place explicit memory orderings (<code>Acquire</code>,
+                <code>Release</code>, <code>SeqCst</code>). Rather than hoping a lucky thread race
+                happens during a stress test, <code>herd7</code> reads a tiny 10-line litmus test
+                and an official formal memory-model specification (<code>x86tso.cat</code>,
+                <code>aarch64.cat</code>, or <code>rc11.cat</code>) and computes <em>every</em>
+                hardware-permitted execution mathematically in under two seconds — proving whether
+                a forbidden outcome (like a lost doorbell wakeup) can ever occur on real silicon.
+                <a class="ref-back" href="#t-g-axiomatic-litmus" aria-label="Return to term axiomatic memory-model checker">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 09 · References -->
+        <section id="references">
+          <h2><span class="sec-num">09</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Soliton tooling &amp; testing dossier, <code>docs/research/18-dev-environment-and-testing.md</code> and <code>18-notes-dev-environment-and-testing.md</code> — 2026 primary-source audit of eleven OS projects and crates.io instruments. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Soliton operational playbook, <code>docs/plan/22-dev-workflow.md</code> and ADR-024 / ADR-025 — T0–T5 verification matrix, blast-radius classifier, and M0–M5 activation schedule. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>Reference OS debugging tools inspected in Study 18: seL4 <code>gdb-macros</code>, edos <code>edos-vm</code>/<code>wedge-probe</code>/<code>perf-kvm</code>, Oxide Hubris <code>sizes.rs</code>/<code>humility</code>, and Mozilla/Pernosco <code>rr</code> time-travel debugger. <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>Weak-memory &amp; DST literature: <code>herdtools7</code> (Alglave et al.), <code>loom</code>/<code>shuttle</code>, <em>RustMC</em> (arXiv:2502.06293), FoundationDB Deterministic Simulation Testing, and <em>kSTEP</em> (OSDI 2026). <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-5">
+              <span class="ref-id">[5]</span>
+              <span>Direct source audit of <code>rust-lang/rust</code> (<code>75a3786a</code>): <code>x86_64_unknown_none.rs:25</code> (<code>KCFI | KERNELADDRESS</code>), <code>options.rs:1392–1416</code> (<code>-Zub-checks</code>), and <code>x86_64_unknown_linux_gnu.rs</code> (<code>REALTIME</code>). <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-6">
+              <span class="ref-id">[6]</span>
+              <span>Soliton mutation &amp; proof harnesses: <code>tools/scripts/mutate.py</code>, <code>tools/no_skip.txt</code>, <code>kernel/abi/src/kani_proofs.rs</code>, and ADR-028. <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../11/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">11 — Local APIC, Legacy PIC Masking &amp; 8-Core SMP Bring-Up</span>
+          </a>
+          <a class="pager-link is-next" href="../workflow/index.html">
+            <span class="pager-dir">See Live Gates &rarr;</span>
+            <span class="pager-title">Development Workflow &amp; T0–T5 Matrix</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>The Nine-Layer Arsenal</a></li>
+          <li><a href="#compile-link-size"><span class="toc-n">02</span>Compile, Link &amp; Size</a></li>
+          <li><a href="#debugging"><span class="toc-n">03</span>Debugging &amp; wedge-probe</a></li>
+          <li><a href="#concurrency-dst-fuzz"><span class="toc-n">04</span>Weak Memory, DST &amp; Fuzz</a></li>
+          <li><a href="#sanitizers-mutations-proofs"><span class="toc-n">05</span>Sanitizers, Mutate &amp; Proofs</a></li>
+          <li><a href="#perf-and-hil"><span class="toc-n">06</span>gungraun &amp; Bare-Metal HIL</a></li>
+          <li><a href="#master-table"><span class="toc-n">07</span>Master Tool Matrix</a></li>
+          <li><a href="#glossary"><span class="toc-n">08</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">09</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 12 · Best-in-Class OS Toolset</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>
