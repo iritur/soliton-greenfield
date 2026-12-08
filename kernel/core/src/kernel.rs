@@ -187,6 +187,24 @@ pub struct Kernel {
 }
 
 impl Kernel {
+    /// An unbooted, all-empty kernel suitable for `static` placement and
+    /// in-place initialization via [`Kernel::boot_in_place`].
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            objects: ObjectTable::new(),
+            jobs: [const { None }; JOBS],
+            processes: [const { None }; PROCESSES],
+            threads: [const { None }; THREADS],
+            vmars: [const { None }; VMARS],
+            in_flight: [const { None }; IN_FLIGHT],
+            events: [const { None }; EVENTS],
+            ports: [const { None }; PORTS],
+            futexes: [const { None }; FUTEXES],
+            channels: [const { None }; CHANNELS],
+        }
+    }
+
     /// Boot the kernel: a root job, an initial process (with a root Vmar and
     /// one running thread), and the bootstrap handles in the initial
     /// process's table — the minimal form of §3.8's bootstrap set: a handle
@@ -200,28 +218,29 @@ impl Kernel {
     ///
     /// Returns the kernel and the [`Caller`] of the initial thread.
     pub fn boot(limits: ProcessLimits) -> Result<(Kernel, Caller), SolError> {
-        let mut kernel = Kernel {
-            objects: ObjectTable::new(),
-            jobs: [const { None }; JOBS],
-            processes: [const { None }; PROCESSES],
-            threads: [const { None }; THREADS],
-            vmars: [const { None }; VMARS],
-            in_flight: [const { None }; IN_FLIGHT],
-            events: [const { None }; EVENTS],
-            ports: [const { None }; PORTS],
-            futexes: [const { None }; FUTEXES],
-            channels: [const { None }; CHANNELS],
-        };
+        let mut kernel = Self::empty();
+        let caller = kernel.boot_in_place(limits)?;
+        Ok((kernel, caller))
+    }
+
+    /// Initializes an [`Kernel::empty`] instance in place without staging a
+    /// full `Kernel` value on the caller's stack — critical on bounded boot
+    /// stacks where unoptimized debug codegen would otherwise materialize
+    /// multiple ~115 KiB copies of `Kernel`.
+    pub fn boot_in_place(&mut self, limits: ProcessLimits) -> Result<Caller, SolError> {
+        if self.processes[0].is_some() || self.jobs[0].is_some() {
+            return Err(INTERNAL_CORRUPT_STATE.with_detail(0));
+        }
 
         // The initial process's identity must exist before anything can name
         // it as payer; the slot is allocated first and its record completed
         // below.
         let placeholder = KoId::from_packed(0);
-        let process = kernel.objects.alloc(ObjType::PROCESS, 0, placeholder)?;
-        let job = kernel.objects.alloc(ObjType::JOB, 0, process)?;
-        let vmar = kernel.objects.alloc(ObjType::VMAR, 0, process)?;
-        let thread = kernel.objects.alloc(ObjType::THREAD, 0, process)?;
-        kernel.set_payer(process, process)?;
+        let process = self.objects.alloc(ObjType::PROCESS, 0, placeholder)?;
+        let job = self.objects.alloc(ObjType::JOB, 0, process)?;
+        let vmar = self.objects.alloc(ObjType::VMAR, 0, process)?;
+        let thread = self.objects.alloc(ObjType::THREAD, 0, process)?;
+        self.set_payer(process, process)?;
 
         // Charge before placing anything: four objects, and the refusal (a
         // limits set too small to boot with) must not leave a half-booted
@@ -231,11 +250,11 @@ impl Kernel {
             init.charge_object()?;
         }
 
-        kernel.jobs[0] = Some(Job::new(None));
-        kernel.vmars[0] = Some(Vmar::new());
-        kernel.threads[0] = Some(Thread::new(process));
+        self.jobs[0] = Some(Job::new(None));
+        self.vmars[0] = Some(Vmar::new());
+        self.threads[0] = Some(Thread::new(process));
         {
-            let record = &mut kernel.processes[0];
+            let record = &mut self.processes[0];
             *record = Some(init);
             let placed = record.as_mut().expect("just placed");
             placed.set_vmar(vmar)?;
@@ -244,34 +263,34 @@ impl Kernel {
         // The initial process is a member of the root job — without this
         // listing, kill_job(root) skips it and its pinned handles keep every
         // tombstone in the tree alive forever.
-        kernel.jobs[0]
+        self.jobs[0]
             .as_mut()
             .expect("the root job was just placed")
             .add_process(process)?;
 
         // Structural references: process -> job, process -> vmar,
         // thread -> process.
-        kernel.objects.add_ref(job)?;
-        kernel.objects.add_ref(vmar)?;
-        kernel.objects.add_ref(process)?;
+        self.objects.add_ref(job)?;
+        self.objects.add_ref(vmar)?;
+        self.objects.add_ref(process)?;
 
         // Bootstrap handles, full default rights (§3.2: creation grants the
         // type's default set; only derivation narrows).
-        kernel.mint_handle(
+        self.mint_handle(
             process,
             job,
             ObjType::JOB,
             ObjType::JOB.vocabulary(),
             Link::NONE,
         )?;
-        kernel.mint_handle(
+        self.mint_handle(
             process,
             process,
             ObjType::PROCESS,
             ObjType::PROCESS.vocabulary(),
             Link::NONE,
         )?;
-        kernel.mint_handle(
+        self.mint_handle(
             process,
             vmar,
             ObjType::VMAR,
@@ -283,7 +302,7 @@ impl Kernel {
         // structural reference pins the process. Every created object is
         // made reachable in the same breath (the dispatcher mints after
         // every create; boot is no exception).
-        kernel.mint_handle(
+        self.mint_handle(
             process,
             thread,
             ObjType::THREAD,
@@ -291,7 +310,7 @@ impl Kernel {
             Link::NONE,
         )?;
 
-        Ok((kernel, Caller { process, thread }))
+        Ok(Caller { process, thread })
     }
 
     /// The boot process's identity, for callers that keep only the
@@ -3102,6 +3121,22 @@ mod tests {
             kernel.count_kind(ObjType::VMAR),
             1,
             "only the boot Vmar remains"
+        );
+    }
+
+    #[test]
+    fn boot_in_place_initializes_empty_kernel_and_refuses_double_boot() {
+        let mut kernel = Kernel::empty();
+        let limits = ProcessLimits {
+            max_handles: 16,
+            max_objects: 16,
+        };
+        let caller = kernel.boot_in_place(limits).expect("in-place boot");
+        assert_eq!(kernel.live_objects(), 4);
+        assert_eq!(Kernel::boot_process(&caller), caller.process);
+        assert_eq!(
+            kernel.boot_in_place(limits),
+            Err(INTERNAL_CORRUPT_STATE.with_detail(0))
         );
     }
 }

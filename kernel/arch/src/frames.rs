@@ -98,9 +98,10 @@ pub struct FramePool {
     free: [u64; MAX_FREE_STACK],
     free_len: usize,
     /// The buddy-backed window (frame numbers, `[base, base + frames)`).
-    /// Set together with `arena` at seed time; both unset means pool-only.
+    /// Set together with `arena_seeded` at seed time; unset means pool-only.
     window: sol_mem::FrameRange,
-    arena: Option<sol_mem::MemArena<1, ARENA_CPUS, ARENA_CACHE>>,
+    arena: sol_mem::MemArena<1, ARENA_CPUS, ARENA_CACHE>,
+    arena_seeded: bool,
 }
 
 impl core::fmt::Debug for FramePool {
@@ -112,7 +113,7 @@ impl core::fmt::Debug for FramePool {
             .field("excluded_len", &self.excluded_len)
             .field("free_len", &self.free_len)
             .field("window", &self.window)
-            .field("arena", &self.arena.is_some())
+            .field("arena", &self.arena_seeded)
             .finish()
     }
 }
@@ -146,20 +147,20 @@ impl FramePool {
     /// out the frames the running kernel is translated through.
     #[must_use]
     pub fn from_snapshot_excluding(snapshot: &MemmapSnapshot, excluded: &[u64]) -> Self {
-        let mut pool = Self {
-            regions: [BumpRegion {
-                cursor_top: 0,
-                base: 0,
-            }; MAX_REGIONS],
-            region_count: 0,
-            excluded: [0; MAX_EXCLUDED],
-            excluded_len: excluded.len().min(MAX_EXCLUDED),
-            free: [0; MAX_FREE_STACK],
-            free_len: 0,
-            window: sol_mem::FrameRange { base: 0, frames: 0 },
-            arena: None,
-        };
-        pool.excluded[..pool.excluded_len].copy_from_slice(&excluded[..pool.excluded_len]);
+        let mut pool = Self::empty();
+        pool.init_from_snapshot_excluding(snapshot, excluded);
+        pool
+    }
+
+    /// Populates `self` in place over the usable regions of `snapshot`,
+    /// avoiding a ~40 KiB `FramePool` stack temporary on bounded boot stacks.
+    pub fn init_from_snapshot_excluding(&mut self, snapshot: &MemmapSnapshot, excluded: &[u64]) {
+        self.region_count = 0;
+        self.free_len = 0;
+        self.window = sol_mem::FrameRange { base: 0, frames: 0 };
+        self.arena_seeded = false;
+        self.excluded_len = excluded.len().min(MAX_EXCLUDED);
+        self.excluded[..self.excluded_len].copy_from_slice(&excluded[..self.excluded_len]);
         for entry in &snapshot.entries[..snapshot.len] {
             if entry.entry_type != MEMMAP_USABLE {
                 continue;
@@ -169,20 +170,19 @@ impl FramePool {
             if end <= base {
                 continue;
             }
-            if pool.region_count >= MAX_REGIONS {
+            if self.region_count >= MAX_REGIONS {
                 break;
             }
-            pool.regions[pool.region_count] = BumpRegion {
+            self.regions[self.region_count] = BumpRegion {
                 cursor_top: end,
                 base,
             };
-            pool.region_count += 1;
+            self.region_count += 1;
         }
-        pool
     }
 
     /// An empty pool (host tests, and the failure path that must not
-    /// allocate).
+    /// allocate). All-zero representation so static storage lands in `.bss`.
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -196,7 +196,8 @@ impl FramePool {
             free: [0; MAX_FREE_STACK],
             free_len: 0,
             window: sol_mem::FrameRange { base: 0, frames: 0 },
-            arena: None,
+            arena: sol_mem::MemArena::empty(),
+            arena_seeded: false,
         }
     }
 
@@ -260,11 +261,10 @@ impl FramePool {
             node: sol_mem::NodeId(0),
         });
         debug_assert!(added.is_ok(), "one entry always fits a one-slot map");
-        let Ok(mut arena) = sol_mem::MemArena::<1, ARENA_CPUS, ARENA_CACHE>::from_plan(&map.plan())
-        else {
+        if self.arena.init_from_plan(&map.plan()).is_err() {
             return 0;
-        };
-        if arena.bind_cpu(0, sol_mem::NodeId(0)).is_err() {
+        }
+        if self.arena.bind_cpu(0, sol_mem::NodeId(0)).is_err() {
             return 0;
         }
         // Retreat the cursor below the window: the bump path can never
@@ -274,7 +274,7 @@ impl FramePool {
             base: window_base,
             frames: want,
         };
-        self.arena = Some(arena);
+        self.arena_seeded = true;
         want
     }
 
@@ -288,10 +288,10 @@ impl FramePool {
             self.free_len -= 1;
             return Ok(self.free[self.free_len]);
         }
-        if let Some(arena) = self.arena.as_mut() {
+        if self.arena_seeded {
             // A drained window falls through to the bump path below it:
             // the tiers are ordered by speed, not by exclusivity.
-            if let Ok(f) = arena.alloc_frame(0) {
+            if let Ok(f) = self.arena.alloc_frame(0) {
                 return Ok(f * FRAME_SIZE);
             }
         }
@@ -353,12 +353,13 @@ impl FramePool {
             return Err(FramePoolError::DoubleFree);
         }
         if self.window.contains(frame / FRAME_SIZE) {
-            let Some(arena) = self.arena.as_mut() else {
+            if !self.arena_seeded {
                 // Unreachable by construction (window and arena are set
                 // together), but a refusal beats a corrupt free stack.
                 return Err(FramePoolError::ArenaRefused);
-            };
-            return arena
+            }
+            return self
+                .arena
                 .free_frame(0, frame / FRAME_SIZE)
                 .map_err(|_| FramePoolError::ArenaRefused);
         }
@@ -379,8 +380,8 @@ impl FramePool {
     #[must_use]
     pub fn remaining(&self) -> u64 {
         let mut total = u64::from(self.free_len as u32);
-        if let Some(arena) = &self.arena {
-            total += arena.free_frames_on(sol_mem::NodeId(0));
+        if self.arena_seeded {
+            total += self.arena.free_frames_on(sol_mem::NodeId(0));
         }
         for region in &self.regions[..self.region_count] {
             let mut span = region.remaining();
@@ -398,9 +399,10 @@ impl FramePool {
     /// when the pool is pool-only.
     #[must_use]
     pub const fn arena_stats(&self) -> Option<sol_mem::CacheStats> {
-        match &self.arena {
-            Some(arena) => arena.stats(0),
-            None => None,
+        if self.arena_seeded {
+            self.arena.stats(0)
+        } else {
+            None
         }
     }
 }
@@ -657,5 +659,16 @@ mod tests {
         // Old top-down bump semantics: 0x100 skipped, 0xff served first.
         assert_eq!(pool.alloc(), Ok(0xff * 0x1000));
         assert_eq!(pool.remaining(), 254, "255 minus the one frame just served");
+    }
+
+    #[test]
+    fn init_from_snapshot_excluding_populates_empty_pool_in_place() {
+        let mut pool = FramePool::empty();
+        assert_eq!(pool.remaining(), 0);
+        pool.init_from_snapshot_excluding(&snapshot(&[(0x1000, 0x10_0000)]), &[0x80 * 0x1000]);
+        assert_eq!(pool.remaining(), 255);
+        assert_eq!(pool.seed_arena(), 128);
+        let f = pool.alloc().expect("window frame");
+        pool.free(f).expect("return frame");
     }
 }

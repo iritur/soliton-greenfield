@@ -89,6 +89,24 @@ const fn ceil_log2(frames: u64) -> u8 {
 }
 
 impl NodeBuddy {
+    /// An uninitialized zero-span buddy for `static` / in-place storage,
+    /// completed by [`NodeBuddy::init`].
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            base_frame: 0,
+            order_max: 0,
+            span_frames: 0,
+            entire_free: [0; TREE_WORDS],
+            used: [0; LEAF_WORDS],
+            free_blocks: [0; BUDDY_ORDER_CAP + 1],
+            free_frames: 0,
+            contiguity_reserve_blocks: 0,
+            contiguity_reserve_order: 0,
+            reserved: [const { None }; RESERVE_SLOTS],
+        }
+    }
+
     /// Build a buddy over `span` (`1 <= span.frames <= 1 << BUDDY_ORDER_CAP`).
     ///
     /// Frames beyond the next power of two are permanently taken, so a span of
@@ -96,25 +114,31 @@ impl NodeBuddy {
     /// never real frames. The fresh tree holds exactly one free block — the
     /// root; splits carve it up on demand.
     pub fn new(span: NodeSpan) -> Result<Self, SolError> {
+        let mut buddy = Self::empty();
+        buddy.init(span)?;
+        Ok(buddy)
+    }
+
+    /// Initialize `self` in place over `span` without staging the 24 KiB
+    /// bitmaps on the caller's stack.
+    pub fn init(&mut self, span: NodeSpan) -> Result<(), SolError> {
         if span.frames == 0 || span.frames > (1u64 << BUDDY_ORDER_CAP) {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(span.frames as u32));
         }
         let order_max = ceil_log2(span.frames);
         let padded_frames = 1u64 << order_max;
-        let mut buddy = Self {
-            base_frame: span.base_frame,
-            order_max,
-            span_frames: span.frames,
-            entire_free: [0; TREE_WORDS],
-            used: [0; LEAF_WORDS],
-            free_blocks: [0; BUDDY_ORDER_CAP + 1],
-            free_frames: padded_frames,
-            contiguity_reserve_blocks: 0,
-            contiguity_reserve_order: order_max,
-            reserved: [const { None }; RESERVE_SLOTS],
-        };
-        buddy.set_bit(1);
-        buddy.free_blocks[order_max as usize] = 1;
+        self.base_frame = span.base_frame;
+        self.order_max = order_max;
+        self.span_frames = span.frames;
+        self.entire_free.fill(0);
+        self.used.fill(0);
+        self.free_blocks.fill(0);
+        self.free_frames = padded_frames;
+        self.contiguity_reserve_blocks = 0;
+        self.contiguity_reserve_order = order_max;
+        self.reserved.fill(None);
+        self.set_bit(1);
+        self.free_blocks[order_max as usize] = 1;
         let padding = NodeSpan {
             node: span.node,
             base_frame: span.base_frame + span.frames,
@@ -122,11 +146,10 @@ impl NodeBuddy {
         };
         if padding.frames > 0 {
             // A fresh buddy is entirely free, so padding always reserves.
-            buddy
-                .reserve_contiguous(padding)
+            self.reserve_contiguous(padding)
                 .expect("padding of a fresh buddy is entirely free");
         }
-        Ok(buddy)
+        Ok(())
     }
 
     // ---- accessors -------------------------------------------------------
@@ -1001,6 +1024,22 @@ mod tests {
         assert_eq!(a.free_frames(), 1023);
         assert_eq!(b.free_frames(), 1024);
         a.assert_invariants();
+        b.assert_invariants();
+    }
+
+    #[test]
+    fn init_in_place_populates_empty_buddy_and_resets_prior_state() {
+        let mut b = NodeBuddy::empty();
+        assert_eq!(b.free_frames(), 0);
+        b.init(span(16, 100)).expect("valid span");
+        assert_eq!(b.base_frame(), 16);
+        assert_eq!(b.span_frames(), 100);
+        assert_eq!(b.free_frames(), 100);
+        let f = b.alloc_order(0).expect("alloc");
+        assert!((16..116).contains(&f), "frame {f} outside span 16..116");
+        assert_eq!(b.free_frames(), 99);
+        b.init(span(64, 32)).expect("re-init");
+        assert_eq!(b.free_frames(), 32);
         b.assert_invariants();
     }
 }
