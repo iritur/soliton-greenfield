@@ -9,6 +9,8 @@
 //! Must not: contain policy, know that components exist (that is
 //! `sol-component`), use `unsafe`, or read ambient host time or randomness.
 
+pub mod env;
 pub mod handle;
 
+pub use env::{DeterministicEnv, Env};
 pub use handle::{AnyHandle, Channel, Event, Handle, HandleKind, Port, RawHandle, VmObject};
