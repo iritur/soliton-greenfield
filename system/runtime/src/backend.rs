@@ -306,22 +306,29 @@ impl Handle<Channel> {
     }
 
     /// Send `bytes` and transfer `handles` over this channel.
+    ///
+    /// All-or-nothing (§3.3): `handles` is cleared *only* after the backend
+    /// accepts the message. On any refusal (including `RESOURCE_RING_FULL`,
+    /// `PEER_CLOSED`, or missing `Rights::TRANSFER`), `handles` is left intact
+    /// so the caller retains ownership of every unconsumed handle.
     pub fn send(
         &self,
         backend: &(impl Backend + ?Sized),
         bytes: &[u8],
-        handles: Vec<AnyHandle>,
+        handles: &mut Vec<AnyHandle>,
     ) -> Result<(), SolError> {
         self.require_rights(Rights::CHANNEL_SEND)?;
         if handles.len() > MAX_MSG_HANDLES {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(MAX_MSG_HANDLES as u32));
         }
         let mut raw_handles = Vec::with_capacity(handles.len());
-        for handle in &handles {
+        for handle in handles.iter() {
             handle.narrow_rights(Rights::TRANSFER)?;
             raw_handles.push(handle.raw());
         }
-        backend.channel_send(self.raw(), bytes, &raw_handles)
+        backend.channel_send(self.raw(), bytes, &raw_handles)?;
+        handles.clear();
+        Ok(())
     }
 
     /// Receive the next queued message, returning `Ok(None)` if empty and the
@@ -1813,8 +1820,10 @@ mod tests {
             .expect("ro dup");
         let transferred_raw = ro_vmo.raw();
 
-        a.send(&backend, b"msg-1", vec![ro_vmo.into_any()])
+        let mut send_handles = vec![ro_vmo.into_any()];
+        a.send(&backend, b"msg-1", &mut send_handles)
             .expect("send 1");
+        assert!(send_handles.is_empty(), "consumed handles cleared on Ok");
         // Sender's transferred slot is no longer valid in the handle table.
         assert_eq!(
             backend.handle_info(transferred_raw).unwrap_err().code,
@@ -1822,8 +1831,10 @@ mod tests {
         );
 
         // Fill channel depth (2); 3rd message fails locally with RESOURCE_RING_FULL.
-        a.send(&backend, b"msg-2", vec![]).expect("send 2");
-        let err = a.send(&backend, b"msg-3", vec![]).expect_err("depth full");
+        a.send(&backend, b"msg-2", &mut Vec::new()).expect("send 2");
+        let err = a
+            .send(&backend, b"msg-3", &mut Vec::new())
+            .expect_err("depth full");
         assert_eq!(err.domain, DOMAIN_RESOURCE);
         assert_eq!(err, RESOURCE_RING_FULL.with_detail(2));
 
@@ -1891,8 +1902,9 @@ mod tests {
             .duplicate(&backend, Rights::TRANSFER.merge(Rights::EVENT_SIGNAL))
             .expect("child");
 
-        a.send(&backend, b"with-ev", vec![child.into_any()])
-            .expect("send");
+        let mut handles = vec![child.into_any()];
+        a.send(&backend, b"with-ev", &mut handles).expect("send");
+        assert!(handles.is_empty());
         // Revoke ancestor while `child` sits unread in the channel inbox.
         let revoked = ev.revoke(&backend).expect("revoke");
         assert_eq!(revoked, 2, "root plus in-flight child");
@@ -1920,8 +1932,12 @@ mod tests {
 
         // Send [parent, child] in the same message; receiving parent must
         // relink child's parent pointer before child lands in the table.
-        a.send(&backend, b"pair", vec![parent.into_any(), child.into_any()])
-            .expect("send [parent, child]");
+        a.send(
+            &backend,
+            b"pair",
+            &mut vec![parent.into_any(), child.into_any()],
+        )
+        .expect("send [parent, child]");
 
         let mut msg = b.recv(&backend).expect("recv").expect("msg");
         let recv_parent: Handle<Event> = msg.take_handle(0).expect("recv parent");
@@ -1965,13 +1981,17 @@ mod tests {
         a.send(
             &backend,
             b"same-msg",
-            vec![child.into_any(), grandchild.into_any()],
+            &mut vec![child.into_any(), grandchild.into_any()],
         )
         .expect("send same-msg");
-        a.send(&backend, b"msg-child2", vec![child2.into_any()])
+        a.send(&backend, b"msg-child2", &mut vec![child2.into_any()])
             .expect("send child2");
-        a.send(&backend, b"msg-grandchild2", vec![grandchild2.into_any()])
-            .expect("send grandchild2");
+        a.send(
+            &backend,
+            b"msg-grandchild2",
+            &mut vec![grandchild2.into_any()],
+        )
+        .expect("send grandchild2");
 
         // Closing receiver `b` drops unread [child, grandchild] and [child2, grandchild2];
         // both live descendants must splice all the way back to `ancestor`.
@@ -2077,7 +2097,7 @@ mod tests {
         port.bind(&backend, &b, 2, SIGNAL_CHANNEL_PEER_CLOSED, false)
             .expect("bind peer closed");
 
-        a.send(&backend, b"ping", vec![]).expect("send");
+        a.send(&backend, b"ping", &mut Vec::new()).expect("send");
         let pkt = port.try_wait(&backend).expect("wait").expect("readable");
         assert_eq!(pkt.key, 1);
         assert_eq!(pkt.status, PacketStatus::Signalled);
@@ -2109,7 +2129,7 @@ mod tests {
         a.send(
             &backend,
             b"self-pin",
-            vec![b.into_any(), trapped_ev.into_any(), trapped_vmo.into_any()],
+            &mut vec![b.into_any(), trapped_ev.into_any(), trapped_vmo.into_any()],
         )
         .expect("send b into own inbox");
         // Sending on `a` fired the persistent READABLE observer on `b`; drain it.
@@ -2150,9 +2170,9 @@ mod tests {
         port.bind(&backend, &ev1, 203, 0b01, false)
             .expect("bind ev1");
 
-        a1.send(&backend, b"c1", vec![b2.into_any(), ev1.into_any()])
+        a1.send(&backend, b"c1", &mut vec![b2.into_any(), ev1.into_any()])
             .expect("send b2 on a1");
-        a2.send(&backend, b"c2", vec![b1.into_any(), vmo2.into_any()])
+        a2.send(&backend, b"c2", &mut vec![b1.into_any(), vmo2.into_any()])
             .expect("send b1 on a2");
         a1.close(&backend).expect("close a1");
         a2.close(&backend).expect("close a2");
@@ -2178,6 +2198,74 @@ mod tests {
             saw_ev1_cancelled,
             "observer on event trapped in two-channel cycle must receive Cancelled"
         );
+    }
+
+    #[test]
+    fn channel_send_preserves_handles_on_ring_full_and_missing_transfer() {
+        let backend = HostBackend::with_limits(16, 1, 8, 8).expect("limits");
+        let (a, b) = Handle::<Channel>::create(&backend).expect("pair");
+        let vmo = Handle::<VmObject>::create(&backend, 16).expect("vmo");
+        vmo.write(&backend, 0, b"keep").expect("write");
+
+        // Fill channel depth (1) so the next send hits RESOURCE_RING_FULL.
+        a.send(&backend, b"fill", &mut Vec::new()).expect("fill");
+
+        let xfer_vmo = vmo
+            .duplicate(&backend, Rights::TRANSFER.merge(Rights::VMO_READ))
+            .expect("xfer dup");
+        let xfer_raw = xfer_vmo.raw();
+        let mut carried = vec![xfer_vmo.into_any()];
+        assert_eq!(
+            a.send(&backend, b"retry-me", &mut carried).unwrap_err(),
+            RESOURCE_RING_FULL.with_detail(1)
+        );
+        // Handle ownership and backend table liveness survive RESOURCE_RING_FULL.
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].raw(), xfer_raw);
+        assert!(backend.handle_info(xfer_raw).is_ok());
+
+        // Drain the blocking message, then retry the exact same Vec successfully.
+        assert_eq!(
+            b.recv(&backend).expect("recv fill").expect("fill").bytes,
+            b"fill"
+        );
+        a.send(&backend, b"retry-me", &mut carried)
+            .expect("retry succeeds");
+        assert!(carried.is_empty(), "successful send clears handles");
+        assert_eq!(
+            backend.handle_info(xfer_raw).unwrap_err().code,
+            AUTHORITY_REVOKED.code
+        );
+        let mut delivered = b.recv(&backend).expect("recv retry").expect("retry msg");
+        let recv_vmo: Handle<VmObject> = delivered.take_handle(0).expect("recv vmo");
+        let mut buf = [0u8; 4];
+        recv_vmo.read(&backend, 0, &mut buf).expect("read");
+        assert_eq!(&buf, b"keep");
+
+        // Missing-TRANSFER refusal through Handle::<Channel>::send leaves both
+        // a valid preceding handle and the non-transferable handle intact.
+        let good = Handle::<Event>::create(&backend).expect("good event");
+        let no_xfer = vmo
+            .duplicate(&backend, Rights::VMO_READ)
+            .expect("no transfer");
+        let good_raw = good.raw();
+        let no_xfer_raw = no_xfer.raw();
+        let mut mixed = vec![good.into_any(), no_xfer.into_any()];
+        assert_eq!(
+            a.send(&backend, b"bad", &mut mixed).unwrap_err(),
+            AUTHORITY_MISSING_RIGHT.with_detail(Rights::TRANSFER.bits() as u32)
+        );
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].raw(), good_raw);
+        assert_eq!(mixed[1].raw(), no_xfer_raw);
+        assert!(backend.handle_info(good_raw).is_ok());
+        assert!(backend.handle_info(no_xfer_raw).is_ok());
+
+        // Caller still owns both handles and can recover/close them cleanly.
+        let recovered_no_xfer: Handle<VmObject> = mixed.pop().unwrap().downcast().expect("vmo");
+        let recovered_good: Handle<Event> = mixed.pop().unwrap().downcast().expect("event");
+        recovered_no_xfer.close(&backend).expect("close no_xfer");
+        recovered_good.close(&backend).expect("close good");
     }
 
     #[test]
@@ -2332,7 +2420,7 @@ mod tests {
         std::thread::scope(|scope| {
             let sender = scope.spawn(|| {
                 for i in 0u8..8 {
-                    tx.send(&backend, &[i; 4], vec![]).expect("send");
+                    tx.send(&backend, &[i; 4], &mut Vec::new()).expect("send");
                 }
                 tx.close(&backend).expect("close tx");
             });
@@ -2389,7 +2477,7 @@ mod tests {
 
         // Oversize channel payload refused without mutating state.
         assert_eq!(
-            a.send(backend, &[0u8; MAX_MSG_BYTES + 1], vec![])
+            a.send(backend, &[0u8; MAX_MSG_BYTES + 1], &mut Vec::new())
                 .unwrap_err(),
             ARGUMENT_INVALID_FIELD.with_detail(MAX_MSG_BYTES as u32)
         );
