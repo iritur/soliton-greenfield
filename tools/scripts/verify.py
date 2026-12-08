@@ -592,6 +592,11 @@ def run_tier(
             # Preserve the `policy:setup_dev_selftest` ID to stay aligned with hook-protected `tools/no_skip.txt`.
             policy_scripts.append(("setup", "tools/scripts/setup.py", ["--selftest"], "policy:setup_dev_selftest"))
             policy_scripts.append(("bench_selftest", "tools/scripts/bench.py", ["--selftest"], None))
+            # The manifest compiler is the one tool that ever sees TOML (§4.1);
+            # its vectors pin the wire format, and --check-all refuses any
+            # workspace manifest that stopped compiling.
+            policy_scripts.append(("manifest_compile_selftest", "tools/scripts/manifest_compile.py", ["--selftest"], None))
+            policy_scripts.append(("manifest_compile_check_all", "tools/scripts/manifest_compile.py", ["--check-all"], None))
             policy_scripts.append(("ci_yaml", "__ci_yaml__", [], "policy:ci_yaml_plain_scalars"))
         for label, rel, extra, pid in policy_scripts:
             t0 = time.monotonic()
@@ -646,6 +651,12 @@ def run_tier(
         # let an 11-diagnostic host-target dead-code block land green.
         t0 = time.monotonic()
         if not record("clippy kernel", _run_cargo(wt, ["clippy", "-p", "sol-arch", "-p", "sol-core", "-p", "sol-abi", "--all-targets", "--", "-D", "warnings"], timeout_s=1200), t0):
+            return False, results, []
+
+        # The runtime/component boundary consumes the compiled manifest record
+        # (sol-abi::manifest); their lints gate the consumer side of the wire ABI.
+        t0 = time.monotonic()
+        if not record("clippy runtime/component", _run_cargo(wt, ["clippy", "-p", "sol-runtime", "-p", "sol-component", "--all-targets", "--", "-D", "warnings"], timeout_s=1200), t0):
             return False, results, []
 
         t0 = time.monotonic()
