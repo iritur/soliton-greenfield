@@ -361,23 +361,27 @@ impl<'a> CompiledManifest<'a> {
             .ok_or(ARGUMENT_INVALID_FIELD.with_detail(7))?;
 
         let mut cursor = PayloadCursor::new(payload);
+        let name_offset = cursor.wire_offset();
         let name = cursor.read_str()?;
         if name.is_empty() {
-            return Err(ARGUMENT_INVALID_FIELD.with_detail(HEADER_SIZE as u32));
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(name_offset));
         }
+        let program_offset = cursor.wire_offset();
         let program = cursor.read_str()?;
         if program.is_empty() {
-            return Err(ARGUMENT_INVALID_FIELD.with_detail(cursor.wire_offset()));
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(program_offset));
         }
         let provides = cursor.read_string_table()?;
         let needs = cursor.read_string_table()?;
         let bind = cursor.read_string_table()?;
         let state_schema = cursor.read_str()?;
-        if state_schema.is_empty() {
-            return Err(ADMISSION_NO_STATE_TREE);
-        }
+        // Wire framing checks run before ADMISSION checks (errors.toml: ADMISSION
+        // applies only to well-formed requests).
         if !cursor.is_empty() {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(cursor.wire_offset()));
+        }
+        if state_schema.is_empty() {
+            return Err(ADMISSION_NO_STATE_TREE);
         }
 
         Ok(Self {
@@ -468,9 +472,18 @@ impl<'a> PayloadCursor<'a> {
         self.offset == self.bytes.len()
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     const fn wire_offset(&self) -> u32 {
-        (HEADER_SIZE + self.offset) as u32
+        // Saturate rather than truncate so offsets past u32::MAX - HEADER_SIZE
+        // never wrap back into the header offset range 0..HEADER_SIZE.
+        let total = HEADER_SIZE.saturating_add(self.offset);
+        if total > u32::MAX as usize {
+            u32::MAX
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                total as u32
+            }
+        }
     }
 
     fn read_u16(&mut self) -> Result<u16, SolError> {
@@ -1333,6 +1346,29 @@ mod tests {
         );
     }
 
+    fn wrap_raw_payload(isolation: IsolationProfile, payload: &[u8]) -> Vec<u8> {
+        let mut header = CompiledManifestHeader {
+            magic: MANIFEST_MAGIC,
+            version: MANIFEST_VERSION,
+            isolation: isolation.as_u8(),
+            restart_policy: RestartPolicy::Never.as_u8(),
+            max_restarts: 0,
+            budget_window_ms: 0,
+            backoff_ms: 0,
+            _pad: [0u8; 4],
+            memory_bytes: 1024 * 1024,
+            threads: 1,
+            payload_len: payload.len() as u32,
+            identity_hash: [0u8; 32],
+        };
+        header.identity_hash = manifest_identity_hash(&header, payload);
+
+        let mut out = Vec::with_capacity(HEADER_SIZE + payload.len());
+        out.extend_from_slice(&header.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
     #[test]
     fn reject_missing_state_schema_with_admission_no_state_tree() {
         let missing_schema = build_manifest_bytes(
@@ -1354,5 +1390,282 @@ mod tests {
             CompiledManifest::decode(&missing_schema).unwrap_err(),
             ADMISSION_NO_STATE_TREE
         );
+    }
+
+    #[test]
+    fn reject_empty_name_program_and_table_entries_with_exact_offsets() {
+        // Empty `name` reports offset HEADER_SIZE (72).
+        let empty_name = build_manifest_bytes(
+            IsolationProfile::Isolated,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            1024 * 1024,
+            1,
+            "",
+            "soliton-ok",
+            &[],
+            &[],
+            &[],
+            "soliton.ok.v1",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&empty_name).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(HEADER_SIZE as u32)
+        );
+
+        // Empty `program` must report the start of `program`, NOT `program_start + 2`.
+        let name = "soliton-ok";
+        let program_offset = (HEADER_SIZE + 2 + name.len()) as u32;
+        let empty_program = build_manifest_bytes(
+            IsolationProfile::Isolated,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            1024 * 1024,
+            1,
+            name,
+            "",
+            &[],
+            &[],
+            &[],
+            "soliton.ok.v1",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&empty_program).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(program_offset)
+        );
+
+        // Empty entry in `provides` (second element) reports that entry's start offset.
+        let prog = "soliton-ok";
+        let provides_start = HEADER_SIZE + 2 + name.len() + 2 + prog.len();
+        let second_entry_offset = (provides_start + 2 + 2 + "ep.a".len()) as u32;
+        let empty_provides = build_manifest_bytes(
+            IsolationProfile::Isolated,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            1024 * 1024,
+            1,
+            name,
+            prog,
+            &["ep.a", ""],
+            &[],
+            &[],
+            "soliton.ok.v1",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&empty_provides).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(second_entry_offset)
+        );
+
+        // Empty entry in `needs` reports that entry's start offset.
+        let needs_entry_offset = (provides_start + 2 + 2) as u32;
+        let empty_needs = build_manifest_bytes(
+            IsolationProfile::Isolated,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            1024 * 1024,
+            1,
+            name,
+            prog,
+            &[],
+            &[""],
+            &[],
+            "soliton.ok.v1",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&empty_needs).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(needs_entry_offset)
+        );
+
+        // Empty entry in `bind` reports that entry's start offset.
+        let bind_entry_offset = (provides_start + 2 + 2 + 2) as u32;
+        let empty_bind = build_manifest_bytes(
+            IsolationProfile::Isolated,
+            RestartPolicy::Never,
+            0,
+            0,
+            0,
+            1024 * 1024,
+            1,
+            name,
+            prog,
+            &[],
+            &[],
+            &[""],
+            "soliton.ok.v1",
+        );
+        assert_eq!(
+            CompiledManifest::decode(&empty_bind).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(bind_entry_offset)
+        );
+    }
+
+    #[test]
+    fn reject_truncated_payload_invalid_utf8_and_trailing_bytes_with_valid_hash() {
+        // 1. Empty payload: read_u16 for `name` fails at HEADER_SIZE.
+        let empty_payload = wrap_raw_payload(IsolationProfile::Isolated, &[]);
+        assert_eq!(
+            CompiledManifest::decode(&empty_payload).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(HEADER_SIZE as u32)
+        );
+
+        // 2. Single-byte truncated u16 length prefix fails at HEADER_SIZE.
+        let one_byte = wrap_raw_payload(IsolationProfile::Isolated, &[0x05]);
+        assert_eq!(
+            CompiledManifest::decode(&one_byte).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(HEADER_SIZE as u32)
+        );
+
+        // 3. Declared string length exceeds remaining payload bytes.
+        let trunc_str = wrap_raw_payload(IsolationProfile::Isolated, &[5, 0, b'a', b'b', b'c']);
+        assert_eq!(
+            CompiledManifest::decode(&trunc_str).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(HEADER_SIZE as u32)
+        );
+
+        // 4. Truncated table count (missing `provides` u16).
+        let mut trunc_table_count = Vec::new();
+        encode_str(&mut trunc_table_count, "soliton-a");
+        encode_str(&mut trunc_table_count, "soliton-a");
+        let provides_offset = (HEADER_SIZE + trunc_table_count.len()) as u32;
+        trunc_table_count.push(0x01); // only 1 byte of u16 count
+        let raw = wrap_raw_payload(IsolationProfile::Isolated, &trunc_table_count);
+        assert_eq!(
+            CompiledManifest::decode(&raw).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(provides_offset)
+        );
+
+        // 5. Truncated table entry body.
+        let mut trunc_table_entry = Vec::new();
+        encode_str(&mut trunc_table_entry, "soliton-a");
+        encode_str(&mut trunc_table_entry, "soliton-a");
+        trunc_table_entry.extend_from_slice(&1u16.to_le_bytes());
+        let entry_offset = (HEADER_SIZE + trunc_table_entry.len()) as u32;
+        trunc_table_entry.extend_from_slice(&4u16.to_le_bytes());
+        trunc_table_entry.extend_from_slice(b"ab");
+        let raw = wrap_raw_payload(IsolationProfile::Isolated, &trunc_table_entry);
+        assert_eq!(
+            CompiledManifest::decode(&raw).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(entry_offset)
+        );
+
+        // 6. Invalid UTF-8 in `name`.
+        let mut bad_utf8_name = Vec::new();
+        bad_utf8_name.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8_name.extend_from_slice(&[0xFF, 0xFE]);
+        let raw = wrap_raw_payload(IsolationProfile::Isolated, &bad_utf8_name);
+        assert_eq!(
+            CompiledManifest::decode(&raw).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(HEADER_SIZE as u32)
+        );
+
+        // 7. Invalid UTF-8 in `program`.
+        let mut bad_utf8_program = Vec::new();
+        encode_str(&mut bad_utf8_program, "soliton-a");
+        let prog_offset = (HEADER_SIZE + bad_utf8_program.len()) as u32;
+        bad_utf8_program.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8_program.extend_from_slice(&[0x80, 0x81]);
+        let raw = wrap_raw_payload(IsolationProfile::Isolated, &bad_utf8_program);
+        assert_eq!(
+            CompiledManifest::decode(&raw).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(prog_offset)
+        );
+
+        // 8. Invalid UTF-8 in `provides` table entry.
+        let mut bad_utf8_table = Vec::new();
+        encode_str(&mut bad_utf8_table, "soliton-a");
+        encode_str(&mut bad_utf8_table, "soliton-a");
+        bad_utf8_table.extend_from_slice(&1u16.to_le_bytes());
+        let bad_entry_offset = (HEADER_SIZE + bad_utf8_table.len()) as u32;
+        bad_utf8_table.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8_table.extend_from_slice(&[0xC3, 0x28]);
+        let raw = wrap_raw_payload(IsolationProfile::Isolated, &bad_utf8_table);
+        assert_eq!(
+            CompiledManifest::decode(&raw).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(bad_entry_offset)
+        );
+
+        // 9. Invalid UTF-8 in `state_schema`.
+        let mut bad_utf8_schema = Vec::new();
+        encode_str(&mut bad_utf8_schema, "soliton-a");
+        encode_str(&mut bad_utf8_schema, "soliton-a");
+        encode_table(&mut bad_utf8_schema, &[]);
+        encode_table(&mut bad_utf8_schema, &[]);
+        encode_table(&mut bad_utf8_schema, &[]);
+        let schema_offset = (HEADER_SIZE + bad_utf8_schema.len()) as u32;
+        bad_utf8_schema.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8_schema.extend_from_slice(&[0xED, 0xA0]);
+        let raw = wrap_raw_payload(IsolationProfile::Isolated, &bad_utf8_schema);
+        assert_eq!(
+            CompiledManifest::decode(&raw).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(schema_offset)
+        );
+
+        // 10. Trailing payload bytes after valid `state_schema` (with valid recomputed hash).
+        let mut trailing_valid = Vec::new();
+        encode_str(&mut trailing_valid, "soliton-a");
+        encode_str(&mut trailing_valid, "soliton-a");
+        encode_table(&mut trailing_valid, &[]);
+        encode_table(&mut trailing_valid, &[]);
+        encode_table(&mut trailing_valid, &[]);
+        encode_str(&mut trailing_valid, "soliton.a.v1");
+        let trailing_offset = (HEADER_SIZE + trailing_valid.len()) as u32;
+        trailing_valid.push(0x42);
+        let raw = wrap_raw_payload(IsolationProfile::Isolated, &trailing_valid);
+        assert_eq!(
+            CompiledManifest::decode(&raw).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(trailing_offset)
+        );
+
+        // 11. Trailing bytes combined with empty `state_schema` must fail framing
+        // BEFORE admission checks (ARGUMENT_INVALID_FIELD, not ADMISSION_NO_STATE_TREE).
+        let mut trailing_empty_schema = Vec::new();
+        encode_str(&mut trailing_empty_schema, "soliton-a");
+        encode_str(&mut trailing_empty_schema, "soliton-a");
+        encode_table(&mut trailing_empty_schema, &[]);
+        encode_table(&mut trailing_empty_schema, &[]);
+        encode_table(&mut trailing_empty_schema, &[]);
+        encode_str(&mut trailing_empty_schema, "");
+        let trailing_empty_offset = (HEADER_SIZE + trailing_empty_schema.len()) as u32;
+        trailing_empty_schema.extend_from_slice(&[0xDE, 0xAD]);
+        let raw = wrap_raw_payload(IsolationProfile::Isolated, &trailing_empty_schema);
+        assert_eq!(
+            CompiledManifest::decode(&raw).unwrap_err(),
+            ARGUMENT_INVALID_FIELD.with_detail(trailing_empty_offset)
+        );
+    }
+
+    #[test]
+    fn payload_cursor_wire_offset_saturates_at_u32_max() {
+        let exact_max = PayloadCursor {
+            bytes: &[],
+            offset: (u32::MAX as usize) - HEADER_SIZE,
+        };
+        assert_eq!(exact_max.wire_offset(), u32::MAX);
+
+        let one_past_max = PayloadCursor {
+            bytes: &[],
+            offset: (u32::MAX as usize) - HEADER_SIZE + 1,
+        };
+        assert_eq!(one_past_max.wire_offset(), u32::MAX);
+
+        let max_payload_offset = PayloadCursor {
+            bytes: &[],
+            offset: u32::MAX as usize,
+        };
+        assert_eq!(max_payload_offset.wire_offset(), u32::MAX);
+
+        let extreme = PayloadCursor {
+            bytes: &[],
+            offset: usize::MAX,
+        };
+        assert_eq!(extreme.wire_offset(), u32::MAX);
     }
 }
