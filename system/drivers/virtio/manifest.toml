@@ -1,7 +1,8 @@
-# Illustrative component manifest. The schema is fixed by the component SDK in M1;
-# until then these fields are provisional (docs/plan/17-architecture.md, §4).
-# A tool compiles this file into a fixed-layout record; the component's identity
-# is the hash of that record plus its image.
+# Illustrative component manifest. The schema is pinned by the sol-abi wire
+# format (`kernel/abi/src/manifest.rs`, CompiledManifestHeader v1); it is
+# compiled by `tools/scripts/manifest_compile.py` — the one tool that ever sees
+# TOML (docs/plan/17-architecture.md, §4.1). The component's identity is the
+# BLAKE3-256 hash of that record plus its image.
 
 [component]
 name = "driver-virtio"
@@ -27,3 +28,6 @@ budget_window_ms = 60000
 [quota]
 memory_bytes = 67_108_864
 threads = 8
+
+[state_schema]                    # no published state tree, no admission (ADMISSION_NO_STATE_TREE)
+id = "soliton.driver.virtio.v1"
