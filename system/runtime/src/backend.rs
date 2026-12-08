@@ -255,7 +255,8 @@ pub trait Backend {
     fn vmo_write(&self, vmo: RawHandle, offset: usize, src: &[u8]) -> Result<usize, SolError>;
 
     /// Create an isolated copy-on-write snapshot child of `vmo` (requires
-    /// `VMO_CHILD`).
+    /// `VMO_CHILD | VMO_READ`; child inherits parent's rights plus `VMO_WRITE`
+    /// without widening non-write rights).
     fn vmo_create_child(&self, vmo: RawHandle) -> Result<RawHandle, SolError>;
 }
 
@@ -451,11 +452,14 @@ impl Handle<VmObject> {
         backend.vmo_write(self.raw(), offset, src)
     }
 
-    /// Create an isolated copy-on-write snapshot child of this `VmObject`.
+    /// Create an isolated copy-on-write snapshot child of this `VmObject`
+    /// (requires `VMO_CHILD | VMO_READ`; child keeps the parent's rights plus
+    /// `VMO_WRITE` over its isolated copy without widening non-write rights).
     pub fn create_child(&self, backend: &(impl Backend + ?Sized)) -> Result<Self, SolError> {
-        self.require_rights(Rights::VMO_CHILD)?;
+        let required = Rights::VMO_CHILD.merge(Rights::VMO_READ);
+        self.require_rights(required)?;
         let raw = backend.vmo_create_child(self.raw())?;
-        Self::new(raw, ObjType::VmObject.default_rights())
+        Self::new(raw, self.rights().merge(Rights::VMO_WRITE))
     }
 }
 
@@ -1604,13 +1608,14 @@ impl Backend for HostBackend {
 
     fn vmo_create_child(&self, vmo: RawHandle) -> Result<RawHandle, SolError> {
         let mut state = self.lock();
-        if state.free_slot_count() < 1 {
-            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(state.slots.len() as u32));
-        }
-        let (_, obj_id, _) = state.resolve_typed(vmo, ObjType::VmObject, Rights::VMO_CHILD)?;
+        let required = Rights::VMO_CHILD.merge(Rights::VMO_READ);
+        let (_, obj_id, parent_rights) = state.resolve_typed(vmo, ObjType::VmObject, required)?;
         let ObjId::Vmo(id) = obj_id else {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(0));
         };
+        if state.free_slot_count() < 1 {
+            return Err(RESOURCE_QUOTA_EXHAUSTED.with_detail(state.slots.len() as u32));
+        }
         let shared = Arc::clone(
             &state
                 .vmos
@@ -1618,6 +1623,7 @@ impl Backend for HostBackend {
                 .ok_or(AUTHORITY_REVOKED.with_detail(vmo.index()))?
                 .data,
         );
+        let child_rights = parent_rights.merge(Rights::VMO_WRITE);
         let child_id = state.alloc_obj_id();
         state.vmos.insert(
             child_id,
@@ -1626,12 +1632,7 @@ impl Backend for HostBackend {
                 refs: 1,
             },
         );
-        state.mint(
-            ObjType::VmObject,
-            ObjId::Vmo(child_id),
-            ObjType::VmObject.default_rights(),
-            None,
-        )
+        state.mint(ObjType::VmObject, ObjId::Vmo(child_id), child_rights, None)
     }
 }
 
@@ -2076,6 +2077,92 @@ mod tests {
             ro.size(&backend).unwrap_err().code,
             AUTHORITY_MISSING_RIGHT.code
         );
+    }
+
+    #[test]
+    fn vmo_create_child_refuses_rights_escalation_and_checks_authority_before_quota() {
+        let backend = HostBackend::new();
+        let parent = Handle::<VmObject>::create(&backend, 16).expect("vmo");
+        parent.write(&backend, 0, b"secret!!").expect("write");
+
+        // A handle carrying VMO_CHILD without VMO_READ cannot create a child
+        // (neither through Handle<VmObject> nor raw Backend::vmo_create_child).
+        let child_only = parent
+            .duplicate(&backend, Rights::VMO_CHILD)
+            .expect("child-only dup");
+        assert_eq!(
+            child_only.create_child(&backend).unwrap_err(),
+            AUTHORITY_MISSING_RIGHT.with_detail(Rights::VMO_READ.bits() as u32)
+        );
+        assert_eq!(
+            backend.vmo_create_child(child_only.raw()).unwrap_err(),
+            AUTHORITY_MISSING_RIGHT.with_detail(Rights::VMO_READ.bits() as u32)
+        );
+
+        // A handle with VMO_CHILD | VMO_READ (and no INSPECT/TRANSFER/DUPLICATE)
+        // produces a CoW child that may read/write its private copy without
+        // widening non-write rights.
+        let read_child = parent
+            .duplicate(&backend, Rights::VMO_CHILD.merge(Rights::VMO_READ))
+            .expect("read+child dup");
+        let snap = read_child.create_child(&backend).expect("snapshot child");
+        let expected_rights = Rights::VMO_CHILD
+            .merge(Rights::VMO_READ)
+            .merge(Rights::VMO_WRITE);
+        assert_eq!(snap.rights(), expected_rights);
+        assert_eq!(
+            snap.inspect_info(&backend),
+            Ok((ObjType::VmObject, expected_rights))
+        );
+        let mut buf = [0u8; 8];
+        snap.read(&backend, 0, &mut buf).expect("read snap");
+        assert_eq!(&buf, b"secret!!");
+        snap.write(&backend, 0, b"private!").expect("write snap");
+        parent.read(&backend, 0, &mut buf).expect("parent intact");
+        assert_eq!(&buf, b"secret!!");
+        assert_eq!(
+            snap.size(&backend).unwrap_err().code,
+            AUTHORITY_MISSING_RIGHT.code,
+            "INSPECT must not be widened"
+        );
+        assert_eq!(
+            snap.duplicate(&backend, Rights::VMO_READ).unwrap_err().code,
+            AUTHORITY_MISSING_RIGHT.code,
+            "DUPLICATE must not be widened"
+        );
+
+        // Full handle table: authority checks must run *before* quota checks so
+        // forged, stale, or unauthorized handles receive AUTHORITY_* instead of
+        // RESOURCE_QUOTA_EXHAUSTED.
+        let tight = HostBackend::with_limits(1, 2, 2, 1).expect("tight");
+        let ev = Handle::<Event>::create(&tight).expect("fill sole slot");
+        let stale_raw = ev.raw();
+        assert_eq!(
+            tight
+                .vmo_create_child(RawHandle::from_raw(0, 0))
+                .unwrap_err(),
+            AUTHORITY_MISSING_CAPABILITY.with_detail(0)
+        );
+        assert_eq!(
+            tight
+                .vmo_create_child(RawHandle::from_raw(0, stale_raw.generation() + 1))
+                .unwrap_err(),
+            AUTHORITY_REVOKED.with_detail(0)
+        );
+        assert_eq!(
+            tight.vmo_create_child(ev.raw()).unwrap_err().code,
+            AUTHORITY_MISSING_RIGHT.code
+        );
+        ev.close(&tight).expect("free slot");
+
+        let full_vmo = Handle::<VmObject>::create(&tight, 8).expect("fill sole slot with vmo");
+        // Authorized handle on a full table gets RESOURCE_QUOTA_EXHAUSTED cleanly
+        // without leaking an extra VmoState.
+        assert_eq!(
+            full_vmo.create_child(&tight).unwrap_err(),
+            RESOURCE_QUOTA_EXHAUSTED.with_detail(1)
+        );
+        assert_eq!(tight.lock().vmos.len(), 1);
     }
 
     #[test]
