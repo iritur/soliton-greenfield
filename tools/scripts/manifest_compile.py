@@ -319,15 +319,18 @@ def _require_str_list(table: dict, key: str, where: str) -> list[str]:
     return value
 
 
-def _encode_str(out: bytearray, s: str, what: str) -> None:
+def _validate_str(s: str, what: str) -> bytes:
+    """UTF-8 form must fit the u16 length prefix; returns the encoded bytes."""
     raw = s.encode("utf-8")
     if len(raw) > _U16_MAX:
         raise _err(ERR_ARGUMENT_INVALID_FIELD, f"{what} exceeds u16 length prefix ({len(raw)} bytes)")
-    out += struct.pack("<H", len(raw))
-    out += raw
+    return raw
 
 
-def _encode_table(out: bytearray, items: list[str], what: str) -> None:
+def _validate_table(items: list[str], what: str) -> None:
+    """Bounds, identifier, uniqueness and u16-length checks, shared by the
+    parse path (so they run before the admission checks) and the encode path
+    (build_payload re-runs them on the canonical values)."""
     if len(items) > MAX_TABLE_ENTRIES:
         raise _err(
             ERR_ARGUMENT_INVALID_FIELD,
@@ -339,7 +342,18 @@ def _encode_table(out: bytearray, items: list[str], what: str) -> None:
             raise _err(ERR_ARGUMENT_INVALID_FIELD, f"{what} entry {item!r} is not a valid identifier")
         if item in seen:
             raise _err(ERR_ARGUMENT_INVALID_FIELD, f"{what} entry {item!r} is duplicated")
+        _validate_str(item, f"{what} entry")
         seen.add(item)
+
+
+def _encode_str(out: bytearray, s: str, what: str) -> None:
+    raw = _validate_str(s, what)
+    out += struct.pack("<H", len(raw))
+    out += raw
+
+
+def _encode_table(out: bytearray, items: list[str], what: str) -> None:
+    _validate_table(items, what)
     out += struct.pack("<H", len(items))
     for item in items:
         _encode_str(out, item, f"{what} entry")
@@ -405,12 +419,14 @@ def parse_manifest(doc: dict) -> dict:
     name = _require_str(component, "name", "[component]")
     if not is_valid_identifier(name):
         raise _err(ERR_ARGUMENT_INVALID_FIELD, f"[component].name {name!r} is not a valid identifier")
+    _validate_str(name, "[component].name")
     program = _require_str(component, "program", "[component]")
     if not is_valid_program(program):
         raise _err(
             ERR_ARGUMENT_INVALID_FIELD,
             f"[component].program {program!r} violates ADR-021 naming (soliton-*)",
         )
+    _validate_str(program, "[component].program")
     version = _require_str(component, "version", "[component]")
     parts = version.split(".")
     if len(parts) != 3 or not all(p.isdigit() for p in parts):
@@ -432,6 +448,7 @@ def parse_manifest(doc: dict) -> dict:
     if set(provides) - {"endpoints"}:
         raise _err(ERR_ARGUMENT_INVALID_FIELD, f"unknown [provides] keys {sorted(set(provides) - {'endpoints'})}")
     endpoints = _require_str_list(provides, "endpoints", "[provides]")
+    _validate_table(endpoints, "[provides].endpoints")
 
     needs = doc.get("needs")
     if not isinstance(needs, dict):
@@ -439,6 +456,7 @@ def parse_manifest(doc: dict) -> dict:
     if set(needs) - {"resources"}:
         raise _err(ERR_ARGUMENT_INVALID_FIELD, f"unknown [needs] keys {sorted(set(needs) - {'resources'})}")
     resources = _require_str_list(needs, "resources", "[needs]")
+    _validate_table(resources, "[needs].resources")
 
     bind = doc.get("bind", {})
     if not isinstance(bind, dict):
@@ -446,6 +464,7 @@ def parse_manifest(doc: dict) -> dict:
     if set(bind) - {"pci"}:
         raise _err(ERR_ARGUMENT_INVALID_FIELD, f"unknown [bind] keys {sorted(set(bind) - {'pci'})}")
     bindings = _encode_pci_bindings(bind)
+    _validate_table(bindings, "[bind] device bindings")
     if isolation == "sandboxed" and bindings:
         # Sandboxed has no IOMMU domain (ADR-002/ADR-009): device bindings cannot
         # be declared, matching the decode-time refusal.
@@ -476,13 +495,22 @@ def parse_manifest(doc: dict) -> dict:
     budget_window_ms = _require_uint(restart, "budget_window_ms", "[restart]", _U32_MAX)
     backoff_ms = _require_uint(restart, "backoff_ms", "[restart]", _U32_MAX)
 
-    # state_schema is admission, not decoration: an empty declaration is refused
-    # with ADMISSION_NO_STATE_TREE exactly as the kernel decoder refuses it.
-    state_schema = doc.get("state_schema")
-    if not isinstance(state_schema, dict) or "id" not in state_schema:
+    # state_schema is admission, not decoration: a missing declaration (or an
+    # empty id) is refused with ADMISSION_NO_STATE_TREE exactly as the kernel
+    # decoder refuses it. But ADMISSION applies only to well-formed requests
+    # (errors.toml domain comment; kernel/abi/src/manifest.rs:403-418 checks
+    # structure first), so malformed sections — a non-table section, unknown
+    # keys, a non-string id — are ARGUMENT_INVALID_FIELD and precede the
+    # admission refusal.
+    if "state_schema" not in doc:
         raise _err(ERR_ADMISSION_NO_STATE_TREE, "manifest declares no [state_schema] (no published state tree)")
+    state_schema = doc["state_schema"]
+    if not isinstance(state_schema, dict):
+        raise _err(ERR_ARGUMENT_INVALID_FIELD, f"[state_schema] must be a table, got {type(state_schema).__name__}")
     if set(state_schema) - {"id"}:
         raise _err(ERR_ARGUMENT_INVALID_FIELD, f"unknown [state_schema] keys {sorted(set(state_schema) - {'id'})}")
+    if "id" not in state_schema:
+        raise _err(ERR_ADMISSION_NO_STATE_TREE, "[state_schema] declares no id (no published state tree)")
     schema_id = state_schema["id"]
     if not isinstance(schema_id, str):
         raise _err(ERR_ARGUMENT_INVALID_FIELD, f"[state_schema].id must be a string, got {type(schema_id).__name__}")
@@ -490,6 +518,7 @@ def parse_manifest(doc: dict) -> dict:
         raise _err(ERR_ADMISSION_NO_STATE_TREE, "[state_schema].id is empty (no published state tree)")
     if not is_valid_identifier(schema_id):
         raise _err(ERR_ARGUMENT_INVALID_FIELD, f"[state_schema].id {schema_id!r} is not a valid identifier")
+    _validate_str(schema_id, "[state_schema].id")
 
     return {
         "name": name,
@@ -856,6 +885,45 @@ def _selftest_negative_fixtures(work: Path) -> None:
         "memory_bytes = 1_048_576", "memory_bytes = \"lots\""
     )
     expect_refusal(bad_quota, ERR_ARGUMENT_INVALID_FIELD, "bad-quota")
+
+    # Error-domain precedence: structural ARGUMENT_INVALID_FIELD precedes
+    # ADMISSION_NO_STATE_TREE — ADMISSION applies only to well-formed
+    # requests (errors.toml; kernel/abi/src/manifest.rs:403-418), so a
+    # manifest that is both malformed and admission-incomplete names its
+    # malformation, not its admission failure.
+    empty_schema = '[state_schema]\nid = ""\n'
+    # Traversal endpoint above a missing [state_schema].
+    expect_refusal(
+        header.format(iso="isolated", schema_tail="").replace(
+            "endpoints = []", 'endpoints = ["../escape"]'
+        ),
+        ERR_ARGUMENT_INVALID_FIELD, "precedence-traversal",
+    )
+    # Duplicate endpoint above an empty id.
+    expect_refusal(
+        header.format(iso="isolated", schema_tail=empty_schema).replace(
+            "endpoints = []", 'endpoints = ["ep", "ep"]'
+        ),
+        ERR_ARGUMENT_INVALID_FIELD, "precedence-duplicate",
+    )
+    # A table above MAX_TABLE_ENTRIES above an empty id.
+    many = ", ".join(f'"ep{i}"' for i in range(MAX_TABLE_ENTRIES + 1))
+    expect_refusal(
+        header.format(iso="isolated", schema_tail=empty_schema).replace(
+            "endpoints = []", f"endpoints = [{many}]"
+        ),
+        ERR_ARGUMENT_INVALID_FIELD, "precedence-table-bounds",
+    )
+    # A non-table state_schema key is malformed, not merely absent.
+    expect_refusal(
+        "state_schema = 123\n\n" + header.format(iso="isolated", schema_tail=""),
+        ERR_ARGUMENT_INVALID_FIELD, "precedence-schema-type",
+    )
+    # Unknown [state_schema] key with no id: the malformed key wins.
+    expect_refusal(
+        header.format(iso="isolated", schema_tail='[state_schema]\ntypo = "soliton.c.v1"\n'),
+        ERR_ARGUMENT_INVALID_FIELD, "precedence-schema-key",
+    )
 
     # The error constants must match kernel/abi/src/error_gen.rs byte-for-byte.
     assert ManifestError(ERR_ADMISSION_NO_STATE_TREE, "").wire_bytes == bytes.fromhex("0200020000000000")
