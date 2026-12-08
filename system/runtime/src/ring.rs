@@ -64,8 +64,12 @@ fn check_region_len(region: &[AtomicU8], layout: RingLayout) -> Result<(), SolEr
     }
 }
 
-/// Safe user-space SPSC ring view over borrowed shared-memory header and
-/// `&[AtomicU8]` entry region (`sol_abi::wire`).
+/// Read-only validated user-space SPSC ring view over borrowed shared-memory
+/// header and `&[AtomicU8]` entry region (`sol_abi::wire`).
+///
+/// Mutating operations are restricted to the exclusive `&mut self`
+/// [`RingProducer`] and [`RingConsumer`] endpoints so safe Rust statically
+/// enforces the SPSC invariant and tracks each endpoint's private cursor.
 pub struct Ring<'a> {
     header: &'a RingHeader,
     region: &'a [AtomicU8],
@@ -84,15 +88,13 @@ impl core::fmt::Debug for Ring<'_> {
 }
 
 impl<'a> Ring<'a> {
-    /// Attach to a shared-memory ring header and entry region, validating
-    /// magic, geometry, cursor coherence, and region size before recording the
-    /// ring's immutable identity `(layout, epoch)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `ARGUMENT_INVALID_FIELD` if the header fails validation or if
-    /// `region` is shorter than `capacity * entry_bytes`.
-    pub fn attach(header: &'a RingHeader, region: &'a [AtomicU8]) -> Result<Self, SolError> {
+    /// Attach to a shared-memory ring header and entry region, returning the
+    /// validated view along with the `(producer, consumer)` cursors observed at
+    /// attach time.
+    fn attach_with_cursors(
+        header: &'a RingHeader,
+        region: &'a [AtomicU8],
+    ) -> Result<(Self, u64, u64), SolError> {
         if header.magic.load(Ordering::Relaxed) != RING_MAGIC {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(MAGIC_OFFSET));
         }
@@ -113,16 +115,33 @@ impl<'a> Ring<'a> {
         }
         check_region_len(region, layout)?;
         let epoch = header.load_epoch(Ordering::Acquire);
-        Ok(Self {
-            header,
-            region,
-            layout,
-            epoch,
-        })
+        Ok((
+            Self {
+                header,
+                region,
+                layout,
+                epoch,
+            },
+            producer,
+            consumer,
+        ))
     }
 
-    /// Re-validate the untrusted shared header against our recorded identity.
-    fn validate_now(&self) -> Result<(), SolError> {
+    /// Attach a read-only inspection view to a shared-memory ring header and
+    /// entry region, validating magic, geometry, cursor coherence, and region
+    /// size before recording the ring's immutable identity `(layout, epoch)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ARGUMENT_INVALID_FIELD` if the header fails validation or if
+    /// `region` is shorter than `capacity * entry_bytes`.
+    pub fn attach(header: &'a RingHeader, region: &'a [AtomicU8]) -> Result<Self, SolError> {
+        Self::attach_with_cursors(header, region).map(|(ring, _, _)| ring)
+    }
+
+    /// Re-validate untrusted header magic, epoch, and geometry against our
+    /// recorded identity.
+    fn validate_header(&self) -> Result<(), SolError> {
         if self.header.magic.load(Ordering::Relaxed) != RING_MAGIC {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(MAGIC_OFFSET));
         }
@@ -140,6 +159,13 @@ impl<'a> Ring<'a> {
         {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(ENTRY_BYTES_OFFSET));
         }
+        Ok(())
+    }
+
+    /// Re-validate the untrusted shared header and cursor distance against our
+    /// recorded identity.
+    fn validate_now(&self) -> Result<(), SolError> {
+        self.validate_header()?;
         let producer = self.header.load_producer(Ordering::Relaxed);
         let consumer = self.header.load_consumer(Ordering::Relaxed);
         if !self.layout.distance_ok(producer, consumer) {
@@ -206,28 +232,29 @@ impl<'a> Ring<'a> {
         Ok(self.pending()? == self.layout.capacity())
     }
 
-    /// Producer side: write `entry` into the next free slot, publish with
-    /// `Release`, and return `true` iff `NEED_WAKEUP` was armed (so the caller
-    /// owes one doorbell).
-    ///
-    /// # Errors
-    ///
-    /// - `PEER_RESTARTED` if the header epoch moved.
-    /// - `ARGUMENT_INVALID_FIELD` if the header was corrupted or
-    ///   `entry.len() != self.entry_bytes()`.
-    /// - `RESOURCE_RING_FULL` if the ring has no free slot.
-    pub fn publish(&self, entry: &[u8]) -> Result<bool, SolError> {
-        self.validate_now()?;
-        let expected = self.entry_bytes();
-        if entry.len() != expected {
-            return Err(ARGUMENT_INVALID_FIELD.with_detail(expected as u32));
+    /// Producer side (crate-internal): verify the shared producer cursor has
+    /// not been tampered with relative to `*local_producer`, write `entry` into
+    /// the next free slot, publish with `Release`, advance `*local_producer`,
+    /// and return `true` iff `NEED_WAKEUP` was armed.
+    pub(crate) fn publish_local(
+        &self,
+        local_producer: &mut u64,
+        entry: &[u8],
+    ) -> Result<bool, SolError> {
+        self.validate_header()?;
+        let shared_producer = self.header.load_producer(Ordering::Relaxed);
+        if shared_producer != *local_producer {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(PRODUCER_OFFSET));
         }
-
         let consumer = self.header.load_consumer(Ordering::Acquire);
-        let producer = self.header.load_producer(Ordering::Relaxed);
+        let producer = *local_producer;
         let distance = RingLayout::distance(producer, consumer);
         if distance > self.layout.capacity() {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
+        }
+        let expected = self.entry_bytes();
+        if entry.len() != expected {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(expected as u32));
         }
         if distance == self.layout.capacity() {
             return Err(ring_full_error(self.layout));
@@ -248,48 +275,39 @@ impl<'a> Ring<'a> {
         for (cell, byte) in slot.iter().zip(entry.iter()) {
             cell.store(*byte, Ordering::Relaxed);
         }
-        self.header
-            .store_producer(producer.wrapping_add(1), Ordering::Release);
+        let next_producer = producer.wrapping_add(1);
+        self.header.store_producer(next_producer, Ordering::Release);
+        *local_producer = next_producer;
 
         // Dekker handshake: SeqCst fence + atomic clear of NEED_WAKEUP.
         Ok(self.header.request_doorbell())
     }
 
-    /// Producer side: [`Ring::publish`], invoking `doorbell` *only* when
-    /// `NEED_WAKEUP` was set (§3.4 rule six). Returns whether the doorbell ran.
-    pub fn publish_and_notify<F>(&self, entry: &[u8], doorbell: F) -> Result<bool, SolError>
-    where
-        F: FnOnce() -> Result<(), SolError>,
-    {
-        let should_ring = self.publish(entry)?;
-        if should_ring {
-            doorbell()?;
+    /// Consumer side (crate-internal): verify the shared consumer cursor has
+    /// not been tampered with relative to `*local_consumer`, copy the oldest
+    /// entry out of shared `&[AtomicU8]` into private buffer `dst`, then retire
+    /// the slot with `Release` and advance `*local_consumer`.
+    pub(crate) fn retire_local(
+        &self,
+        local_consumer: &mut u64,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, SolError> {
+        self.validate_header()?;
+        let shared_consumer = self.header.load_consumer(Ordering::Relaxed);
+        if shared_consumer != *local_consumer {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
         }
-        Ok(should_ring)
-    }
-
-    /// Consumer side: copy the oldest entry out of shared `&[AtomicU8]` into
-    /// private buffer `dst`, then retire the slot with `Release`.
-    ///
-    /// Returns `Ok(None)` when the ring is empty, or `Ok(Some(n))` after
-    /// writing `n == self.entry_bytes()` bytes into `dst[..n]` for the caller
-    /// to validate in private memory.
-    ///
-    /// # Errors
-    ///
-    /// - `PEER_RESTARTED` if the header epoch moved.
-    /// - `ARGUMENT_INVALID_FIELD` if the header was corrupted, `dst` is
-    ///   shorter than one entry, or cursors became incoherent mid-read.
-    pub fn retire(&self, dst: &mut [u8]) -> Result<Option<usize>, SolError> {
-        self.validate_now()?;
+        let producer = self.header.load_producer(Ordering::Acquire);
+        let consumer = *local_consumer;
+        let distance = RingLayout::distance(producer, consumer);
+        if distance > self.layout.capacity() {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
+        }
         let expected = self.entry_bytes();
         if dst.len() < expected {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(expected as u32));
         }
-
-        let producer = self.header.load_producer(Ordering::Acquire);
-        let consumer = self.header.load_consumer(Ordering::Relaxed);
-        if RingLayout::distance(producer, consumer) == 0 {
+        if distance == 0 {
             return Ok(None);
         }
         if self
@@ -299,51 +317,47 @@ impl<'a> Ring<'a> {
         {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(PRODUCER_OFFSET));
         }
-        self.header
-            .store_consumer(consumer.wrapping_add(1), Ordering::Release);
+        let next_consumer = consumer.wrapping_add(1);
+        self.header.store_consumer(next_consumer, Ordering::Release);
+        *local_consumer = next_consumer;
         Ok(Some(expected))
     }
 
-    /// Consumer side: copy out and retire the oldest entry, then run `validate`
-    /// on the private copy `dst[..entry_bytes]`.
-    ///
-    /// Because the slot is retired before validation runs, a malformed peer
-    /// entry returns the validator's error without wedging entries behind it
-    /// (§3.4 rule one).
-    pub fn retire_validated<T, F>(&self, dst: &mut [u8], validate: F) -> Result<Option<T>, SolError>
-    where
-        F: FnOnce(&[u8]) -> Result<T, SolError>,
-    {
-        match self.retire(dst)? {
-            None => Ok(None),
-            Some(len) => validate(&dst[..len]).map(Some),
+    /// Consumer side (crate-internal): validate header and local cursor before
+    /// arming `NEED_WAKEUP`, issue the `SeqCst` fence, and re-check the
+    /// producer cursor with `Acquire` (§3.4 Dekker lost-wake-up guard).
+    pub(crate) fn arm_and_recheck_local(&self, local_consumer: u64) -> Result<u64, SolError> {
+        self.validate_header()?;
+        if self.header.load_consumer(Ordering::Relaxed) != local_consumer {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
         }
-    }
-
-    /// Consumer side before parking: arm `NEED_WAKEUP`, issue the `SeqCst`
-    /// fence, and re-check the producer cursor with `Acquire` (§3.4 Dekker
-    /// lost-wake-up guard). Returns the pending entry count; park only on `0`.
-    pub fn arm_and_recheck(&self) -> Result<u64, SolError> {
-        self.validate_now()?;
+        let pre_producer = self.header.load_producer(Ordering::Acquire);
+        if !self.layout.distance_ok(pre_producer, local_consumer) {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
+        }
         self.header.arm_need_wakeup();
+        if self.header.load_consumer(Ordering::Relaxed) != local_consumer {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
+        }
         let producer = self.header.load_producer(Ordering::Acquire);
-        let consumer = self.header.load_consumer(Ordering::Relaxed);
-        let distance = RingLayout::distance(producer, consumer);
+        let distance = RingLayout::distance(producer, local_consumer);
         if distance > self.layout.capacity() {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
         }
         Ok(distance)
     }
 
-    /// Consumer side: validate the header and clear `NEED_WAKEUP` after
-    /// discovering work post-arm. Returns `Ok(true)` iff the bit was still set.
-    ///
-    /// # Errors
-    ///
-    /// - `PEER_RESTARTED` if the header epoch moved (without mutating `flags`).
-    /// - `ARGUMENT_INVALID_FIELD` if the header or cursors were corrupted.
-    pub fn disarm(&self) -> Result<bool, SolError> {
-        self.validate_now()?;
+    /// Consumer side (crate-internal): validate header and local cursor before
+    /// clearing `NEED_WAKEUP`.
+    pub(crate) fn disarm_local(&self, local_consumer: u64) -> Result<bool, SolError> {
+        self.validate_header()?;
+        if self.header.load_consumer(Ordering::Relaxed) != local_consumer {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
+        }
+        let producer = self.header.load_producer(Ordering::Acquire);
+        if !self.layout.distance_ok(producer, local_consumer) {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
+        }
         Ok(self.header.flags.fetch_and(!NEED_WAKEUP, Ordering::Release) & NEED_WAKEUP != 0)
     }
 }
@@ -351,16 +365,21 @@ impl<'a> Ring<'a> {
 /// Exclusive SPSC producer handle over a [`Ring`].
 ///
 /// Non-`Copy`, non-`Clone`, with `&mut self` on publishing methods so Rust's
-/// borrow checker enforces single-producer access statically.
+/// borrow checker enforces single-producer access statically. Tracks a private
+/// `local_producer` cursor captured at attach and fails closed if a hostile
+/// peer tampers with the shared producer cursor.
 pub struct RingProducer<'a> {
     ring: Ring<'a>,
+    local_producer: u64,
 }
 
 impl<'a> RingProducer<'a> {
     /// Attach as the single producer of a shared-memory ring.
     pub fn attach(header: &'a RingHeader, region: &'a [AtomicU8]) -> Result<Self, SolError> {
+        let (ring, local_producer, _) = Ring::attach_with_cursors(header, region)?;
         Ok(Self {
-            ring: Ring::attach(header, region)?,
+            ring,
+            local_producer,
         })
     }
 
@@ -389,32 +408,50 @@ impl<'a> RingProducer<'a> {
     }
 
     /// Publish one entry; returns `true` iff a doorbell is owed.
+    ///
+    /// # Errors
+    ///
+    /// - `PEER_RESTARTED` if the header epoch moved.
+    /// - `ARGUMENT_INVALID_FIELD` if the header was corrupted, the shared
+    ///   producer cursor diverged from this producer's private cursor, cursors
+    ///   lapped, or `entry.len() != self.entry_bytes()`.
+    /// - `RESOURCE_RING_FULL` if the ring has no free slot.
     pub fn publish(&mut self, entry: &[u8]) -> Result<bool, SolError> {
-        self.ring.publish(entry)
+        self.ring.publish_local(&mut self.local_producer, entry)
     }
 
-    /// Publish one entry and call `doorbell` only when `NEED_WAKEUP` was set.
+    /// Publish one entry and call `doorbell` only when `NEED_WAKEUP` was set
+    /// (§3.4 rule six). Returns whether the doorbell ran.
     pub fn publish_and_notify<F>(&mut self, entry: &[u8], doorbell: F) -> Result<bool, SolError>
     where
         F: FnOnce() -> Result<(), SolError>,
     {
-        self.ring.publish_and_notify(entry, doorbell)
+        let should_ring = self.publish(entry)?;
+        if should_ring {
+            doorbell()?;
+        }
+        Ok(should_ring)
     }
 }
 
 /// Exclusive SPSC consumer handle over a [`Ring`].
 ///
 /// Non-`Copy`, non-`Clone`, with `&mut self` on retiring methods so Rust's
-/// borrow checker enforces single-consumer access statically.
+/// borrow checker enforces single-consumer access statically. Tracks a private
+/// `local_consumer` cursor captured at attach and fails closed if a hostile
+/// peer tampers with the shared consumer cursor.
 pub struct RingConsumer<'a> {
     ring: Ring<'a>,
+    local_consumer: u64,
 }
 
 impl<'a> RingConsumer<'a> {
     /// Attach as the single consumer of a shared-memory ring.
     pub fn attach(header: &'a RingHeader, region: &'a [AtomicU8]) -> Result<Self, SolError> {
+        let (ring, _, local_consumer) = Ring::attach_with_cursors(header, region)?;
         Ok(Self {
-            ring: Ring::attach(header, region)?,
+            ring,
+            local_consumer,
         })
     }
 
@@ -443,11 +480,22 @@ impl<'a> RingConsumer<'a> {
     }
 
     /// Copy the oldest entry into `dst` and retire it.
+    ///
+    /// # Errors
+    ///
+    /// - `PEER_RESTARTED` if the header epoch moved.
+    /// - `ARGUMENT_INVALID_FIELD` if the header was corrupted, the shared
+    ///   consumer cursor diverged from this consumer's private cursor, `dst`
+    ///   is shorter than one entry, or cursors became incoherent mid-read.
     pub fn retire(&mut self, dst: &mut [u8]) -> Result<Option<usize>, SolError> {
-        self.ring.retire(dst)
+        self.ring.retire_local(&mut self.local_consumer, dst)
     }
 
     /// Copy out, retire, and validate the private copy in `dst`.
+    ///
+    /// Because the slot is retired before validation runs, a malformed peer
+    /// entry returns the validator's error without wedging entries behind it
+    /// (§3.4 rule one).
     pub fn retire_validated<T, F>(
         &mut self,
         dst: &mut [u8],
@@ -456,17 +504,21 @@ impl<'a> RingConsumer<'a> {
     where
         F: FnOnce(&[u8]) -> Result<T, SolError>,
     {
-        self.ring.retire_validated(dst, validate)
+        match self.retire(dst)? {
+            None => Ok(None),
+            Some(len) => validate(&dst[..len]).map(Some),
+        }
     }
 
     /// Arm `NEED_WAKEUP`, fence, and re-check pending entry count.
     pub fn arm_and_recheck(&mut self) -> Result<u64, SolError> {
-        self.ring.arm_and_recheck()
+        self.ring.arm_and_recheck_local(self.local_consumer)
     }
 
-    /// Withdraw a previously armed `NEED_WAKEUP` after validating the header.
+    /// Withdraw a previously armed `NEED_WAKEUP` after validating the header
+    /// and local cursor.
     pub fn disarm(&mut self) -> Result<bool, SolError> {
-        self.ring.disarm()
+        self.ring.disarm_local(self.local_consumer)
     }
 }
 
@@ -661,36 +713,51 @@ mod tests {
     #[test]
     fn epoch_bump_and_wrap_reject_stale_ring_views() {
         let storage = RingStorage::new(1, 5, u32::MAX).expect("ring");
-        let ring = storage.as_ring().expect("attach at u32::MAX");
+        let ring = storage.as_ring().expect("attach view at u32::MAX");
+        let mut stale_prod =
+            RingProducer::attach(storage.header(), storage.region()).expect("attach prod");
+        let mut stale_cons =
+            RingConsumer::attach(storage.header(), storage.region()).expect("attach cons");
         assert_eq!(ring.epoch(), u32::MAX);
+        assert_eq!(stale_prod.epoch(), u32::MAX);
+        assert_eq!(stale_cons.epoch(), u32::MAX);
 
-        // Wrap u32::MAX -> 0: stale view must see PEER_RESTARTED(0).
+        // Wrap u32::MAX -> 0: stale endpoints and view must see PEER_RESTARTED(0).
         let new_epoch = storage.bump_epoch();
         assert_eq!(new_epoch, 0);
 
-        let err = ring.publish(&[1u8; 32]).expect_err("stale after wrap");
+        assert_eq!(ring.pending(), Err(PEER_RESTARTED.with_detail(0)));
+        let err = stale_prod
+            .publish(&[1u8; 32])
+            .expect_err("stale after wrap");
         assert_eq!(err.domain, DOMAIN_PEER);
         assert_eq!(err.code, PEER_RESTARTED.code);
         assert_eq!(err.detail, 0);
 
         let mut dst = [0u8; 32];
-        assert_eq!(ring.retire(&mut dst), Err(PEER_RESTARTED.with_detail(0)));
+        assert_eq!(
+            stale_cons.retire(&mut dst),
+            Err(PEER_RESTARTED.with_detail(0))
+        );
 
         // Re-attaching picks up the new epoch and succeeds.
-        let fresh = storage.as_ring().expect("re-attach");
-        assert_eq!(fresh.epoch(), 0);
-        assert_eq!(fresh.publish(&[0x55; 32]), Ok(false));
+        let mut fresh_prod =
+            RingProducer::attach(storage.header(), storage.region()).expect("re-attach prod");
+        assert_eq!(fresh_prod.epoch(), 0);
+        assert_eq!(fresh_prod.publish(&[0x55; 32]), Ok(false));
     }
 
     #[test]
     fn post_attach_header_tampering_fails_closed() {
         let storage = RingStorage::new(1, 5, 3).expect("ring");
-        let ring = storage.as_ring().expect("attach");
+        let ring = storage.as_ring().expect("attach view");
+        let mut prod =
+            RingProducer::attach(storage.header(), storage.region()).expect("attach prod");
 
         // Hostile peer mutates capacity_pow2 to another otherwise-valid value.
         storage.header().capacity_pow2.store(2, Ordering::Relaxed);
         assert_eq!(
-            ring.publish(&[0u8; 32]),
+            prod.publish(&[0u8; 32]),
             Err(ARGUMENT_INVALID_FIELD.with_detail(CAPACITY_OFFSET))
         );
 
@@ -728,11 +795,8 @@ mod tests {
         );
         assert_eq!(fresh_cons.disarm(), Ok(true));
 
-        // Lapped cursors (distance > capacity) must fail closed with
-        // ARGUMENT_INVALID_FIELD(CONSUMER_OFFSET) in both arm_and_recheck and
-        // publish (never clamped to Ok(capacity) or misreported as RING_FULL).
-        let mut fresh_prod =
-            RingProducer::attach(storage.header(), storage.region()).expect("attach prod");
+        // Hostile producer laps producer cursor (distance > capacity): consumer's
+        // arm_and_recheck must fail closed without arming NEED_WAKEUP.
         storage.header().store_producer(10, Ordering::Release);
         storage.header().store_consumer(0, Ordering::Release);
         assert_eq!(
@@ -744,8 +808,19 @@ mod tests {
             0,
             "lapped arm_and_recheck must not arm NEED_WAKEUP"
         );
+
+        // Hostile consumer corrupts consumer cursor so distance(local_producer, consumer)
+        // exceeds capacity: publish must fail closed with ARGUMENT_INVALID_FIELD
+        // rather than misreporting RESOURCE_RING_FULL.
+        let storage2 = RingStorage::new(2, 5, 1).expect("4 x 32 ring");
+        let mut fresh_prod =
+            RingProducer::attach(storage2.header(), storage2.region()).expect("attach prod");
+        fresh_prod.publish(&[0x11; 32]).expect("publish 1");
+        storage2
+            .header()
+            .store_consumer(u64::MAX - 5, Ordering::Release);
         assert_eq!(
-            fresh_prod.publish(&[0u8; 32]),
+            fresh_prod.publish(&[0x22; 32]),
             Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET))
         );
 
@@ -756,6 +831,64 @@ mod tests {
         assert_eq!(
             ring_full_error(max_layout),
             RESOURCE_RING_FULL.with_detail(u32::MAX)
+        );
+    }
+
+    #[test]
+    fn hostile_peer_cursor_rewind_or_jump_fails_closed() {
+        // 1. Hostile producer rewinds header.consumer to producer - 1 (which
+        //    still satisfies distance_ok) to force the honest consumer to
+        //    re-read an already-retired slot.
+        let storage = RingStorage::new(2, 5, 1).expect("4 x 32 ring");
+        let mut prod =
+            RingProducer::attach(storage.header(), storage.region()).expect("attach prod");
+        let mut cons =
+            RingConsumer::attach(storage.header(), storage.region()).expect("attach cons");
+
+        prod.publish(&[0xAA; 32]).expect("publish 0");
+        prod.publish(&[0xBB; 32]).expect("publish 1");
+        let mut dst = [0u8; 32];
+        assert_eq!(cons.retire(&mut dst), Ok(Some(32)));
+        assert_eq!(dst, [0xAA; 32]);
+        assert_eq!(cons.retire(&mut dst), Ok(Some(32)));
+        assert_eq!(dst, [0xBB; 32]);
+        // Honest cursors are now producer == 2, consumer == 2.
+        // Hostile producer rewinds shared consumer cursor to 1 (distance = 1 <= 4).
+        storage.header().store_consumer(1, Ordering::Release);
+        assert_eq!(
+            cons.retire(&mut dst),
+            Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET))
+        );
+        assert_eq!(
+            cons.arm_and_recheck(),
+            Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET))
+        );
+        assert_eq!(
+            cons.disarm(),
+            Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET))
+        );
+        // Consumer never re-read or overwrote dst after tamper.
+        assert_eq!(dst, [0xBB; 32]);
+
+        // 2. Hostile consumer rewinds or jumps header.producer (while keeping
+        //    distance_ok) to make the honest producer overwrite or skip slots.
+        let storage2 = RingStorage::new(2, 5, 1).expect("4 x 32 ring");
+        let mut prod2 =
+            RingProducer::attach(storage2.header(), storage2.region()).expect("attach prod2");
+        prod2.publish(&[0x11; 32]).expect("publish 0");
+        prod2.publish(&[0x22; 32]).expect("publish 1");
+        // Honest cursors are producer == 2, consumer == 0.
+        // Hostile consumer rewinds shared producer cursor to 1 (distance = 1 <= 4).
+        storage2.header().store_producer(1, Ordering::Release);
+        assert_eq!(
+            prod2.publish(&[0x33; 32]),
+            Err(ARGUMENT_INVALID_FIELD.with_detail(PRODUCER_OFFSET))
+        );
+        // Hostile consumer jumps shared producer cursor forward to 3 (distance = 3 <= 4).
+        storage2.header().store_producer(3, Ordering::Release);
+        assert_eq!(
+            prod2.publish(&[0x33; 32]),
+            Err(ARGUMENT_INVALID_FIELD.with_detail(PRODUCER_OFFSET))
         );
     }
 
