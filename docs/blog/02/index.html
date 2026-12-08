@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>02 — Segments After Segmentation: The Long-Mode GDT, TSS and the IST Double-Fault Stack · Soliton Journal</title>
+  <title>02 — Why Rust for an Operating System? Comparing Rust, C, and C++ on Bare Metal · Soliton Journal</title>
   <link rel="stylesheet" href="../css/style.css" />
 </head>
 <body>
@@ -32,1078 +32,683 @@
   <main id="main" class="shell article-wrap">
     <div class="breadcrumb">
       <a href="../index.html">&larr; Back to Index</a>
-      <span>Entry 02 · kernel/arch Part 1</span>
+      <span>Entry 02 · Foundations — Language Choice</span>
     </div>
 
     <header class="article-header">
-      <p class="eyebrow">Entry № 02 · kernel/arch — Part 1 of 4</p>
-      <h1>Segments After Segmentation: The Long-Mode GDT, TSS and the IST Double-Fault Stack</h1>
+      <p class="eyebrow">Entry № 02 · Foundations — Systems Languages</p>
+      <h1>Why Rust for an Operating System? Comparing Rust, C, and C++ on Bare Metal</h1>
       <p class="standfirst">
-        Long mode stripped segmentation of its memory job and kept its table. This entry walks the
-        five-entry GDT, the 104-byte TSS and the one 16 KiB stack that stands between a broken
-        kernel and a silent reset — every byte const-built, host-tested, and gated by serial
-        markers in QEMU.
+        Choosing a kernel programming language is not a matter of fashion; it dictates which bugs
+        become compile errors, which become silent memory corruption, and how hardware traps you
+        when no operating system exists underneath. This lecture compares Rust against C and C++
+        honestly, lays out every bare-metal Rust rule you must respect, and answers whether Rust is
+        merely a good choice or the best one.
       </p>
       <div class="article-meta">
-        <span>2026-12-05</span>
-        <span>Milestone M1.2</span>
-        <span>22 min read</span>
-        <span class="meta-pill">Implemented &amp; Verified</span>
+        <span>2026-12-08</span>
+        <span>Track · Foundations · ADR-006</span>
+        <span>24 min read</span>
+        <span class="meta-pill">Foundations &amp; Policy</span>
       </div>
     </header>
 
     <div class="article-grid">
       <article class="prose">
-        <!-- 01 · The mandate -->
-        <section id="mandate">
-          <h2><span class="sec-num">01</span>The Mandate — What Long Mode Still Asks of the Table</h2>
-          <p id="cite-1">
-            Long mode did not retire the GDT. It retired segmentation as a memory mechanism: the
-            processor ignores the base and limit fields of every code and data descriptor and
-            computes flat 64-bit linear addresses, handing translation work to the page tables
-            (Part 2 of this series). What survives is bookkeeping. Every segment register still
-            holds a 16-bit selector, and every selector names an entry in a descriptor table the
-            kernel must own.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
-          </p>
-          <aside class="margin-note"><span class="mn-num">M1</span>Long mode is x86-64's native 64-bit mode. It keeps segment selectors for privilege bookkeeping but ignores descriptor base and limit — addressing goes flat, and translation moves to the page tables (Part 2 of this series).</aside>
-          <p>
-            Three concrete jobs remain. Privilege: the low two bits of CS are the current privilege
-            level, and the CPU checks a descriptor's DPL, present bit and type on every
-            segment-register load and every far transfer — ring 0 cannot exist without a descriptor
-            that says ring 0. Mode: a far transfer reads the code descriptor's L bit, and L=1 is
-            what keeps the CPU in 64-bit long mode instead of dropping into 32-bit compatibility
-            mode. Both checks read the table; nothing in 64-bit mode reads a base or a limit out of
-            a code or data entry.
+        <!-- 01 · What is to be done -->
+        <section id="problem">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Picking a Language for Hostile Ground</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            In <a href="../01/index.html#p-1-1">Entry 01 (&para;1.1)</a> we saw that a kernel runs
+            directly on silicon with no operating system underneath it. That environment immediately
+            eliminates every language that requires a garbage collector, a runtime virtual machine,
+            or hidden background threads (such as Java, Go, Python, or JavaScript): you cannot run a
+            stop-the-world garbage collector inside an interrupt handler while hardware interrupts
+            are masked, and you cannot let a runtime silently allocate heap memory before your
+            physical memory allocator even exists.
           </p>
 
-          <figure class="margin-figure">
-            <svg viewBox="0 0 200 96" role="img" aria-labelledby="sel-f-t sel-f-d">
-              <title id="sel-f-t">Selector bit layout: index and RPL</title>
-              <desc id="sel-f-d">A 16-bit selector splits into a 13-bit table index in bits 15 to 3 and a 2-bit requested privilege level in bits 1 to 0; 0x08, 0x10 and 0x18 are indexes 1, 2 and 3 with RPL 0.</desc>
-              <text x="0" y="12" font-family="monospace" font-size="9.5" fill="#3b3b38">selector = index &lt;&lt; 3 | RPL</text>
-              <rect x="36" y="20" width="110" height="16" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
-              <text x="91" y="31" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#27536e">index (bits 15..3)</text>
-              <rect x="150" y="20" width="30" height="16" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
-              <text x="165" y="31" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">RPL</text>
-              <text x="0" y="52" font-family="monospace" font-size="9.5" fill="#141413">0x08 &rarr; index 1 · RPL 0</text>
-              <text x="0" y="68" font-family="monospace" font-size="9.5" fill="#141413">0x10 &rarr; index 2 · RPL 0</text>
-              <text x="0" y="84" font-family="monospace" font-size="9.5" fill="#141413">0x18 &rarr; index 3 · RPL 0</text>
-            </svg>
-            <figcaption>Fig. M1 — A selector indexes the table; entry N lives at byte N &times; 8.</figcaption>
-          </figure>
-
-          <p id="cite-2">
-            Stack state is the third job, and the subtle one. The task register points at a task
-            state segment (TSS) descriptor inside the same table. Hardware task switching is gone —
-            long mode removed it — so the TSS survives as a 104-byte data structure the CPU reads
-            rather than writes: RSP0, the stack pointer it loads on a ring transition into ring 0,
-            and seven interrupt stack pointers (IST1..IST7) it loads whenever an interrupt gate
-            asks for a stack switch.<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a>
-          </p>
-          <p id="cite-3">
-            The double fault is why Soliton arms one of those stacks on day one. A double fault
-            (#DF, vector 8) fires when a fault occurs while the CPU is already delivering another
-            exception — a page fault raised while entering the page-fault handler, a stack fault
-            with a broken stack. If delivering #DF itself cannot find a usable stack, the result is
-            a triple fault: an immediate, silent machine reset. Arming IST1 for vector 8 means the
-            CPU always enters the double-fault handler on a known-good stack, no matter what the
-            interrupted code did to RSP.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
-          </p>
-          <p>
-            Soliton's mandate for milestone M1.2 follows directly: kernel/arch must own the
-            selectors its own code runs under, load them before anything can fault, arm a TSS with
-            one IST stack for #DF, and pin every byte of all of it with host tests before a guest
-            boots. The module is named <code>gdt</code> because the table is the hardware's unit of
-            state; no Soliton abstraction above it is named after a segment.
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            For fifty years, that left serious operating-system authors with a very short list:
+            small slices of assembly language paired with <strong>C</strong> (Unix, Linux, FreeBSD,
+            xv6, seL4), <strong>C++</strong> (Fuchsia's Zircon kernel, Windows drivers, macOS IOKit,
+            SerenityOS), and — over the last decade — <strong>Rust</strong> (Redox, Hubris,
+            Asterinas, Theseus, DragonOS, edos, and Soliton). Our task in this lesson is to evaluate
+            those three real contenders without hype, understand every subtle constraint Rust
+            introduces on bare metal, and see how Soliton enforces language discipline mechanically
+            on every commit.
           </p>
         </section>
 
-        <!-- 02 · State of the art -->
-        <section id="state-of-art">
-          <h2><span class="sec-num">02</span>State of the Art — How Established Projects Run the GDT Today</h2>
-          <p>
-            Across serious x86-64 projects the story is convergent: a small table per CPU, a TSS
-            that spans two descriptor slots, IST stacks reserved for the faults that destroy
-            stacks, and no hardware task gates anywhere in 64-bit code. The differences are about
-            ownership and placement, not shape.
+        <!-- 02 · What we need: bare-metal constraints -->
+        <section id="bare-metal-rules">
+          <h2><span class="sec-num">02</span>What Does Bare-Metal Kernel Code Actually Demand?</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Before comparing languages, look at the six physical realities a kernel language must
+            handle cleanly:
           </p>
-          <ul>
-            <li id="cite-4">
-              <strong>Linux</strong> keeps one GDT per CPU as a page-aligned per-CPU variable and
-              loads it out of the CPU entry area — the KPTI-era per-CPU region that also holds the
-              TSS and the exception stacks. <code>cpu_init()</code> in
-              <code>arch/x86/kernel/cpu/common.c</code> picks the fixmap-mapped copy with
-              <code>load_fixmap_gdt()</code>, then calls <code>load_TR_desc()</code>. Context
-              switches never touch the hardware task mechanism:
-              <code>__switch_to()</code> in <code>arch/x86/kernel/process.c</code> writes the
-              software fields of the per-CPU TSS directly. Task gates: none.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
+          <ol>
+            <li>
+              <strong>Zero standard library at boot:</strong> there is no <code>printf</code>, no
+              file system, no heap, and no OS thread library. In C this is called a
+              <em>freestanding</em> environment (<code>-ffreestanding</code>); in Rust it is
+              <a class="term" href="#mn-1" id="t-mn-1"><code>#![no_std]</code></a>.
             </li>
-            <li id="cite-5">
-              <strong>FreeBSD</strong> gives every amd64 CPU its own GDT and TSS carved from
-              per-CPU storage. The assembly-facing offsets — TSS field positions, per-CPU slots —
-              are emitted by <code>sys/amd64/amd64/genassym.c</code>, and the AP startup path in
-              <code>sys/amd64/amd64/mp_machdep.c</code> loads a core's tables before it joins the
-              scheduler. The double-fault gate points at a per-CPU IST stack, as in Linux.<a class="cite" href="#ref-5" aria-label="Reference 5">[5]</a>
+            <li>
+              <strong>Bit-exact memory layouts:</strong> hardware tables such as the GDT, TSS, IDT,
+              and page-table entries require exact byte offsets and alignments specified by Intel
+              and AMD manuals. The compiler must never silently reorder fields inside those structs.
             </li>
-            <li id="cite-6">
-              <strong>xv6</strong> shows both ends of the history. The x64 branch of xv6-public
-              builds a per-CPU GDT in <code>seginit()</code> (<code>vm.c</code>) and rewrites the
-              TSS stack pointer plus <code>ltr</code> on every context switch in
-              <code>switchuvm()</code> (<code>proc.c</code>) — this entry's problem in miniature.
-              xv6-riscv needs none of it: RISC-V keeps privilege state in <code>mstatus</code> and
-              switches trap stacks by exchanging the <code>sscratch</code> register. The table is
-              an x86 tax, not a universal design cost.<a class="cite" href="#ref-6" aria-label="Reference 6">[6]</a>
+            <li>
+              <strong>Direct hardware instructions and MMIO:</strong> kernels must execute
+              privileged CPU instructions (<code>lgdt</code>, <code>lidt</code>, <code>rdtsc</code>,
+              <code>wrmsr</code>) and read/write
+              <a class="term" href="#mn-2" id="t-mn-2">memory-mapped I/O (MMIO)</a> registers where
+              every read or write has hardware side effects and must never be optimized away.
             </li>
-            <li id="cite-7">
-              <strong>Redox</strong> builds a per-CPU GDT at each core's init in its x86_64
-              architecture module (<code>src/arch/x86_64/gdt.rs</code> of the redox-os/kernel
-              tree), and <strong>Theseus</strong> keeps a per-core TSS with its embedded GDT in the
-              <code>kernel/cpu</code> crate. Both construct tables in Rust rather than in assembler,
-              for the same reason Soliton does: Rust bytes are testable bytes.<a class="cite" href="#ref-7" aria-label="Reference 7">[7]</a>
+            <li>
+              <strong>Deterministic control over memory and stack:</strong> kernel stacks are tiny
+              (often 16 KiB) with no automatic growth, and heap allocations can fail (OOM) and must
+              return an error rather than aborting the entire machine.
             </li>
-            <li id="cite-8">
-              The rust-osdev <code>x86_64</code> crate — the library under most Rust research and
-              hobby kernels — models the same shapes:
-              <code>structures::gdt::GlobalDescriptorTable</code>, a runtime builder for entries and
-              selectors, and <code>structures::tss::TaskStateSegment</code> with
-              <code>set_stack()</code> for RSP0 and the IST slots. It is good runtime ergonomics;
-              none of it is const, and nothing in it owns the <code>lgdt</code>/<code>ltr</code>
-              ordering. The ordering is the kernel's job, which is why Soliton keeps its own table
-              types.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
+            <li>
+              <strong>True multicore &amp; interrupt concurrency:</strong> an interrupt can preempt
+              a CPU core between any two machine instructions, and eight cores mutate shared rings
+              and run queues simultaneously under hardware memory-ordering rules.
             </li>
-          </ul>
-          <p>
-            Two axes separate these designs: when the tables are built (assembly templates, boot
-            code, or Rust constructors) and how many exist (one per CPU, always, once SMP is real).
-            Soliton's entry into that landscape is deliberately small: one BSP table, built in
-            const Rust, rebuilt once at arm time. Section 09 names the conditions that would change
-            it.
-          </p>
-          <aside class="margin-note"><span class="mn-num">M2</span>Linux arms IST slots for #DF, #NMI, #MC and #DB; since the 4.15 KPTI rework, the TSS and those exception stacks live in the per-CPU cpu_entry_area and the GDT is mapped there read-only for userspace.</aside>
-        </section>
-
-        <!-- 03 · The design -->
-        <section id="design">
-          <h2><span class="sec-num">03</span>The Design — Five Entries and a 16 KiB Stack</h2>
-          <p id="cite-9">
-            The boot table is five slots and 48 bytes: the mandatory null entry, kernel code at
-            selector 0x08, kernel data at 0x10, and the TSS descriptor at 0x18 — which spends two
-            slots, because a 64-bit system descriptor is 16 bytes wide and a selector's 8-byte
-            stride cannot express that. The struct says it in one screen.<a class="cite" href="#ref-9" aria-label="Reference 9">[9]</a>
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/gdt.rs · lines 163–177</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code><span class="tok-cm">/// The boot GDT layout: null | kernel code | kernel data | TSS (2 slots).</span>
-<span class="tok-kw">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
-<span class="tok-kw">#[repr(C, align(16))]</span>
-<span class="tok-kw">pub struct</span> <span class="tok-ty">KernelGdt</span> {<a class="code-mark" href="#cn-a1">01</a>
-    <span class="tok-cm">/// Entry 0 — must be null.</span>
-    <span class="tok-kw">pub</span> null: <span class="tok-ty">SegmentDescriptor</span>,
-    <span class="tok-cm">/// Entry 1 — 64-bit kernel code (`KERNEL_CODE_SELECTOR`).</span>
-    <span class="tok-kw">pub</span> kernel_code: <span class="tok-ty">SegmentDescriptor</span>,
-    <span class="tok-cm">/// Entry 2 — kernel data (`KERNEL_DATA_SELECTOR`).</span>
-    <span class="tok-kw">pub</span> kernel_data: <span class="tok-ty">SegmentDescriptor</span>,
-    <span class="tok-cm">/// Entry 3 — TSS lower half (`KERNEL_TSS_SELECTOR`).</span>
-    <span class="tok-kw">pub</span> tss_lower: <span class="tok-ty">SegmentDescriptor</span>,<a class="code-mark" href="#cn-a2">02</a>
-    <span class="tok-cm">/// Entry 4 — TSS upper half (no selector; part of entry 3's 16 bytes).</span>
-    <span class="tok-kw">pub</span> tss_upper: <span class="tok-ty">SystemDescriptorUpper</span>,<a class="code-mark" href="#cn-a3">03</a>
-}</code></pre>
-            <ol class="code-notes">
-              <li id="cn-a1">
-                <span class="note-num">01</span>
-                <span>Five slots, 48 bytes, 16-byte aligned: the null entry the CPU reserves, two flat long-mode segments, and one 16-byte system descriptor living in slots 3 and 4. The layout is asserted by <code>gdt_layout_holds_five_entries_with_tss_spanning_two</code>.</span>
-              </li>
-              <li id="cn-a2">
-                <span class="note-num">02</span>
-                <span>Selector 0x18 is not decoration: it is slot index 3 shifted left by 3 — the identity <code>selectors_match_gdt_slot_layout</code> pins.</span>
-              </li>
-              <li id="cn-a3">
-                <span class="note-num">03</span>
-                <span>The upper half must never get a selector: the CPU reads 16 bytes starting at entry 3's offset, so byte addresses 24..39 are one descriptor.</span>
-              </li>
-            </ol>
-          </figure>
+            <li>
+              <strong>Long-term maintainability without rot:</strong> an operating system lives for
+              years; if the language toolchain breaks your kernel every six months, engineering time
+              drains into fighting the compiler instead of building the OS.
+            </li>
+          </ol>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong><code>#![no_std]</code></strong> — a Rust crate
+            attribute that disconnects the OS-dependent standard library (<code>std</code>) and
+            links only the platform-independent <code>core</code> library.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term no_std">&hookleftarrow;</a>
+          </aside>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>MMIO</strong> — hardware device control registers
+            assigned physical RAM addresses (like the Local APIC at <code>0xfee0_0000</code>), so
+            ordinary load/store instructions talk to chips instead of DRAM.
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term MMIO">&hookleftarrow;</a>
+          </aside>
 
           <figure class="diagram">
             <div class="diagram-frame">
-              <svg viewBox="0 0 680 386" role="img" aria-labelledby="gdt-t gdt-d">
-                <title id="gdt-t">Boot GDT memory layout: five slots with the TSS spanning two, and the byte roles of the TSS descriptor</title>
-                <desc id="gdt-d">The 48-byte table has five 8-byte slots: null, kernel code with selector 0x08, kernel data with 0x10, TSS lower half with 0x18, and a TSS upper half with no selector; entries 3 and 4 form one 16-byte system descriptor. Below, entry 3's eight bytes are labeled: bytes 0-1 the limit, bytes 2-4 the low base, byte 5 the type 0x89, byte 6 the granularity and code bits, and byte 7 the base bits 24 to 31 that the first draft dropped.</desc>
+              <svg viewBox="0 0 680 210" role="img" aria-labelledby="nostd-t nostd-d">
+                <title id="nostd-t">Rust's three-layer library stack showing what survives in a bare-metal kernel</title>
+                <desc id="nostd-d">Three stacked horizontal bars: top layer std (files, threads, networking — NOT available in kernel), middle layer alloc (Vec, Box, BTreeMap — available only after a kernel global allocator is initialized), bottom layer core (primitives, Option, Result, slices, atomics, inline asm — always available in #![no_std] with zero OS assumptions).</desc>
 
-                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">BSP GLOBAL DESCRIPTOR TABLE · 48 BYTES · 16-BYTE ALIGNED</text>
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">RUST ON BARE METAL · WHAT EXISTS WHEN NO OS LIES UNDERNEATH</text>
 
-                <rect x="16" y="36" width="310" height="30" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <text x="28" y="56" font-family="sans-serif" font-size="12" fill="#141413">entry 0 · null</text>
-                <rect x="16" y="70" width="310" height="30" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="28" y="90" font-family="sans-serif" font-size="12" fill="#141413">entry 1 · kernel code · L=1</text>
-                <rect x="16" y="104" width="310" height="30" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="28" y="124" font-family="sans-serif" font-size="12" fill="#141413">entry 2 · kernel data · R/W</text>
-                <rect x="16" y="138" width="310" height="30" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-                <text x="28" y="158" font-family="sans-serif" font-size="12" fill="#141413">entry 3 · TSS lower half</text>
-                <rect x="16" y="172" width="310" height="30" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-                <text x="28" y="192" font-family="sans-serif" font-size="12" fill="#141413">entry 4 · TSS upper half</text>
+                <!-- Top: std (unavailable) -->
+                <rect x="20" y="38" width="430" height="44" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1.2" stroke-dasharray="4 3" />
+                <text x="34" y="57" font-family="monospace" font-size="11" font-weight="600" fill="#62625c">std (UNAVAILABLE IN KERNEL)</text>
+                <text x="34" y="73" font-family="sans-serif" font-size="11" fill="#62625c">Files, TCP sockets, OS threads, println!, Mutex (calls OS syscalls)</text>
+                <text x="466" y="64" font-family="monospace" font-size="10" fill="#62625c">&larr; Host tests &amp; M2+ userland</text>
 
-                <text x="340" y="56" font-family="monospace" font-size="11" fill="#62625c">&mdash;</text>
-                <text x="340" y="90" font-family="monospace" font-size="11" fill="#3b3b38">0x08</text>
-                <text x="340" y="124" font-family="monospace" font-size="11" fill="#3b3b38">0x10</text>
-                <text x="340" y="158" font-family="monospace" font-size="11" fill="#3b3b38">0x18</text>
-                <text x="340" y="192" font-family="monospace" font-size="11" fill="#62625c">&mdash;</text>
+                <!-- Middle: alloc (optional) -->
+                <rect x="20" y="92" width="430" height="44" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="34" y="111" font-family="monospace" font-size="11" font-weight="600" fill="#5e4b27">alloc (OPT-IN AFTER HEAP INIT)</text>
+                <text x="34" y="127" font-family="sans-serif" font-size="11" fill="#141413">Box, Vec, Arc, BTreeMap — needs #[global_allocator] + try_reserve</text>
+                <text x="466" y="118" font-family="monospace" font-size="10" fill="#5e4b27">&larr; Kernel heap / sol-core</text>
 
-                <line x1="408" y1="138" x2="408" y2="202" stroke="#25563b" stroke-width="1.1" />
-                <line x1="408" y1="138" x2="416" y2="138" stroke="#25563b" stroke-width="1.1" />
-                <line x1="408" y1="202" x2="416" y2="202" stroke="#25563b" stroke-width="1.1" />
-                <text x="424" y="162" font-family="monospace" font-size="10" fill="#25563b">one 16-byte system</text>
-                <text x="424" y="176" font-family="monospace" font-size="10" fill="#25563b">descriptor · 0x18 names</text>
-                <text x="424" y="190" font-family="monospace" font-size="10" fill="#25563b">its first byte</text>
-
-                <text x="16" y="248" font-family="monospace" font-size="10.5" fill="#3b3b38" letter-spacing="0.06em">ENTRY 3 BYTES — LOWER 8 OF THE 16</text>
-                <text x="396" y="248" font-family="monospace" font-size="10.5" fill="#3b3b38" letter-spacing="0.06em">ENTRY 4 BYTES</text>
-
-                <rect x="16" y="256" width="90" height="30" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <text x="61" y="275" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">0&ndash;1</text>
-                <rect x="106" y="256" width="135" height="30" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <text x="173" y="275" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">2&ndash;4</text>
-                <rect x="241" y="256" width="45" height="30" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <text x="263" y="275" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">5</text>
-                <rect x="286" y="256" width="45" height="30" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <text x="308" y="275" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">6</text>
-                <rect x="331" y="256" width="45" height="30" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
-                <text x="353" y="275" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">7</text>
-                <rect x="396" y="256" width="180" height="30" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-                <text x="486" y="275" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">base bits 32..63</text>
-
-                <text x="16" y="310" font-family="sans-serif" font-size="11" fill="#3b3b38">byte 5 = 0x89: available 64-bit TSS, present, DPL 0</text>
-                <text x="16" y="328" font-family="sans-serif" font-size="11" fill="#3b3b38">byte 6 = limit bits 16..19, G=0 (byte-granular), L=0</text>
-                <text x="16" y="346" font-family="sans-serif" font-size="11" fill="#5e4b27">byte 7 = base bits 24..31 — zeroed by the first draft; guarded by a test since</text>
-                <text x="16" y="368" font-family="monospace" font-size="10" fill="#62625c">values from SegmentDescriptor::KERNEL_CODE / KERNEL_DATA / tss64() in gdt.rs</text>
+                <!-- Bottom: core (always present) -->
+                <rect x="20" y="146" width="430" height="48" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="34" y="166" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">core (ALWAYS AVAILABLE · #![no_std])</text>
+                <text x="34" y="183" font-family="sans-serif" font-size="11" fill="#141413">Option, Result, iterators, slices, atomics, core::arch::asm!, fmt::Write</text>
+                <text x="466" y="174" font-family="monospace" font-size="10" fill="#25563b">&larr; sol-abi &amp; early sol-arch</text>
               </svg>
             </div>
             <figcaption>
-              <strong>Fig. 01</strong> — The boot table is five slots; the TSS descriptor spends
-              two of them because a 64-bit system descriptor is 16 bytes wide.
-            </figcaption>
-          </figure>
-
-          <p>
-            Selector values are the slot layout, literally: a selector's upper 13 bits index the
-            table and the byte offset is index &times; 8, so 0x08 is entry 1, 0x10 is entry 2, 0x18
-            is entry 3. That identity is why the constants live beside the struct —
-            <code>selectors_match_gdt_slot_layout</code> fails the build if the arithmetic and the
-            layout ever drift.
-          </p>
-          <p>
-            The code and data entries carry conventional long-mode values because their base and
-            limit are ignored: G=1 and L=1 for code (access byte 0x9A — present, ring 0,
-            executable, read allowed), G=1 and D/B=1 for data (access byte 0x92 — present, ring 0,
-            read/write). What matters in these words is exactly what the CPU still checks: the type
-            field, the privilege bits, the present bit.
-          </p>
-          <p>
-            The TSS descriptor is built by the const constructor <code>tss64(base, len)</code>:
-            access byte 0x89 (present, DPL 0, system, type 0x9 — an <em>available</em> 64-bit TSS),
-            a byte-granular limit of size minus one (G=0), and the 64-bit base split across both
-            slots — bits 0..23 in the lower slot, bits 24..31 in byte 7, bits 32..63 in the upper
-            slot. That split is not pedantry; Section 07 records the boot bug that lived in it.
-          </p>
-          <p id="cite-10">
-            One stack exists at boot: <code>DOUBLE_FAULT_STACK</code>, 16 KiB, backs IST1, and
-            exactly one gate uses it — vector 8, armed by the IDT module (Part 3's subject). Every
-            other vector runs on the interrupted stack. And no user segments: entries past 4 are
-            unwritten until ring 3 exists; the table grows by three entries when rings land, not by
-            redesign.<a class="cite" href="#ref-10" aria-label="Reference 10">[10]</a>
-          </p>
-          <aside class="margin-note"><span class="mn-num">M3</span>BSP — bootstrap processor: the first CPU out of reset. APs arrive later, started by software. Every table in this entry is BSP-only; Section 09 names when per-CPU tables become mandatory.</aside>
-        </section>
-
-        <!-- 04 · The method -->
-        <section id="method">
-          <h2><span class="sec-num">04</span>The Method — Spec Analysis, Host Bits, Guest Markers</h2>
-          <p id="cite-11">
-            The realization starts from the spec, not from a crate. Intel's SDM defines the
-            descriptor formats (Vol. 3A §3.2) and the TSS (§7.2); the AMD64 Architecture
-            Programmer's Manual, Volume 2, is the second authority, and its long-mode TSS
-            description states the layout fact this module leans on most cleanly: the 8-byte fields
-            sit at 4-mod-8 offsets. The method is to write Rust types shaped like the spec's own
-            figures, then pin every offset and access byte with tests that run on the host
-            toolchain.<a class="cite" href="#ref-11" aria-label="Reference 11">[11]</a>
-          </p>
-          <p>
-            Why the host can carry that weight: descriptor encodings, field offsets and operand
-            sizes are pure logic over plain data — no hardware, no allocator, no std — so they run
-            as ordinary stable-Rust unit tests in seconds, inside the T0 edit loop. Eight tests in
-            <code>gdt.rs</code> cover the whole surface before any boot. This is Soliton's
-            host-first rule doing quiet work: the guest is for the sequence, not the bytes.
-          </p>
-          <p id="cite-12">
-            What the host cannot see is whether the loading sequence works: whether
-            <code>lgdt</code> consumed a real address, whether the far return landed with the new
-            CS, whether <code>ltr</code> found an available TSS. Those are guest facts. The kernel
-            boots through the Limine boot protocol (base revision 3), which maps the kernel image
-            and hands control to <code>_start</code> on the bootstrap processor; from there, the
-            M1.2 bring-up function owns the swap.<a class="cite" href="#ref-12" aria-label="Reference 12">[12]</a>
-          </p>
-          <p id="cite-13">
-            The boot gate makes the swap observable. Every step writes a marker to the COM1 serial
-            line, and a missing marker names the exact step that never completed. For this module
-            the markers read <code>arch: tables armed</code>, <code>arch: lgdt ok</code>,
-            <code>arch: cs+data ok</code>, <code>arch: gdt+cs+tr ok</code> — one per load step, in
-            order.<a class="cite" href="#ref-13" aria-label="Reference 13">[13]</a> One deliberate
-            ordering decision guards them: the IDT loads <em>before</em> the GDT swap, so a bug in
-            the swap lands in our own exception entries — a named vector and a failure exit on
-            serial — instead of a triple fault that resets the VM into silence.
-          </p>
-          <p id="cite-14">
-            The same markers close the loop mechanically:
-            <code>tools/scripts/run.py --smoke</code> boots the built image headless, watches the
-            serial stream, and fails unless each expected marker arrives; the T3 landing tier runs
-            it on every merged change. Host tests prove the bytes; the boot gate proves the
-            sequence; neither is asked to do the other's job.<a class="cite" href="#ref-14" aria-label="Reference 14">[14]</a>
-          </p>
-        </section>
-
-        <!-- 05 · Key realization I -->
-        <section id="const-statics">
-          <h2><span class="sec-num">05</span>Key Realization I — Const Tables and the SyncCell Statics</h2>
-          <p>
-            The natural design — a GDT fully constructed at compile time — has one hole: the TSS
-            descriptor needs the TSS's link-time address, and Rust cannot cast a pointer to an
-            integer in const evaluation. The table static therefore starts as a zero-base
-            placeholder, <code>KernelGdt::new(0, TSS_LIMIT)</code>, and is rebuilt with the real
-            base at arm time, milliseconds before <code>lgdt</code> consumes it.
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/gdt.rs · lines 213–234</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code><span class="tok-cm">/// The boot CPU's double-fault IST1 stack (16 KiB, 16-byte aligned).</span>
-<span class="tok-kw">#[repr(C, align(16))]</span>
-<span class="tok-kw">pub struct</span> <span class="tok-ty">DoubleFaultStack</span> {
-    <span class="tok-cm">/// Guard-free backing bytes (boot stack; no overflow detection yet).</span>
-    <span class="tok-kw">pub</span> bytes: [<span class="tok-ty">u8</span>; <span class="tok-ty">DOUBLE_FAULT_IST_SIZE</span>],
-}
-
-<span class="tok-cm">/// The BSP's IST1 stack backing storage.</span>
-<span class="tok-kw">pub static</span> <span class="tok-ty">DOUBLE_FAULT_STACK</span>: <span class="tok-ty">DoubleFaultStack</span> = <span class="tok-ty">DoubleFaultStack</span> {
-    bytes: [<span class="tok-nu">0</span>; <span class="tok-ty">DOUBLE_FAULT_IST_SIZE</span>],
-};<a class="code-mark" href="#cn-b1">01</a>
-
-<span class="tok-cm">/// The BSP TSS. `SyncCell`-wrapped (limine.rs pattern) because link-time</span>
-<span class="tok-cm">/// addresses cannot be cast to integers in const eval — `load_kernel_gdt`</span>
-<span class="tok-cm">/// fills IST1 before the table is loaded, single-threaded with IF clear.</span>
-<span class="tok-kw">pub static</span> <span class="tok-ty">TASK_STATE_SEGMENT</span>: <span class="tok-ty">SyncCell</span>&lt;<span class="tok-ty">AlignedTaskStateSegment</span>&gt; =
-    <span class="tok-ty">SyncCell</span>::new(<span class="tok-ty">AlignedTaskStateSegment</span>(<span class="tok-ty">TaskStateSegment64</span>::zeroed()));<a class="code-mark" href="#cn-b2">02</a>
-
-<span class="tok-cm">/// The BSP GDT. SyncCell-wrapped for the same reason: the TSS descriptor needs</span>
-<span class="tok-cm">/// the TSS's link-time base, which only exists at runtime.</span>
-<span class="tok-kw">pub static</span> <span class="tok-ty">GLOBAL_DESCRIPTOR_TABLE</span>: <span class="tok-ty">SyncCell</span>&lt;<span class="tok-ty">KernelGdt</span>&gt; =
-    <span class="tok-ty">SyncCell</span>::new(<span class="tok-ty">KernelGdt</span>::new(<span class="tok-nu">0</span>, <span class="tok-ty">TSS_LIMIT</span>));<a class="code-mark" href="#cn-b3">03</a></code></pre>
-            <ol class="code-notes">
-              <li id="cn-b1">
-                <span class="note-num">01</span>
-                <span>The stack is a zero-filled static, so it costs RAM at runtime, not image bytes. 16 KiB is the smallest honest margin for a #DF handler that prints state and halts; Section 09 names what a guard page would add.</span>
-              </li>
-              <li id="cn-b2">
-                <span class="note-num">02</span>
-                <span><code>SyncCell</code> keeps the static immutable to Rust's type system while boot writes bytes through a raw pointer — the same wrapper the Limine bootloader writes through.</span>
-              </li>
-              <li id="cn-b3">
-                <span class="note-num">03</span>
-                <span>The zero-base placeholder is well-formed (type, limit, flags) and merely names no TSS yet; <code>arm_bsp_tables</code> rebuilds it with the real base before <code>lgdt</code> runs.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p id="cite-15">
-            Where the mutability lives is the deliberate part. Bare <code>static mut</code> is
-            forbidden in kernel code by Soliton's per-CPU lint.<a class="cite" href="#ref-15" aria-label="Reference 15">[15]</a>
-          </p>
-          <p id="cite-16">
-            So the tables reuse the pattern from <code>limine.rs</code>: <code>SyncCell</code>, a
-            <code>repr(transparent)</code> <code>UnsafeCell</code> wrapper with an explicit
-            <code>unsafe impl Sync</code> and two raw accessors, <code>as_ptr</code> and
-            <code>as_mut_ptr</code>.<a class="cite" href="#ref-16" aria-label="Reference 16">[16]</a>
-            The statics stay immutable to the type system; boot writes go through raw pointers
-            exactly once, single-threaded with interrupts clear — the same discipline the
-            bootloader-written Limine request records already follow.
-          </p>
-          <aside class="margin-note"><span class="mn-num">M4</span>SyncCell is Soliton's transparent UnsafeCell wrapper — the same type the bootloader's Limine request records use. Statics stay immutable to Rust; the per-CPU lint rejects bare static mut in kernel code.</aside>
-          <p>
-            <code>arm_bsp_tables()</code> fills the TSS first — IST1 gets the top of the 16 KiB
-            stack — then reads the TSS's own link-time address with
-            <code>&amp;raw const ... as u64</code> (legal at runtime, impossible in const) and
-            rebuilds the GDT around it. The code comment records the load-bearing detail: the
-            wrapper is <code>repr(C)</code> with a single field, so the wrapper's address
-            <em>is</em> the TSS's address.
-          </p>
-          <p>
-            <code>lgdt_kernel()</code> builds the operand the CPU actually reads:
-            <code>DescriptorTablePointer</code>, a packed <code>u16</code> limit plus a
-            <code>u64</code> base — 10 bytes, the exact GDTR image in 64-bit mode, asserted by its
-            own test. The limit field is size minus one (47 for the 48-byte table); the base is the
-            static's link-time address, taken at runtime.
-          </p>
-          <p>
-            The ordering is the contract: arm the descriptors before <code>lgdt</code> consumes
-            them; reload CS and the data selectors while the new table is live; load the task
-            register last, because <code>ltr</code> reads its descriptor out of the now-active
-            table, and the CPU then sets that descriptor's busy bit in memory the Rust abstract
-            machine never looks at again. Fig. 02 shows the sequence with the marker each step
-            emits.
-          </p>
-
-          <figure class="diagram">
-            <div class="diagram-frame">
-              <svg viewBox="0 0 680 192" role="img" aria-labelledby="flow-t flow-d">
-                <title id="flow-t">BSP bring-up order: IDT first, then arm, lgdt, CS reload, ltr, each with its serial marker</title>
-                <desc id="flow-d">Five boxes left to right: load_idt (step 2, guards the swap), arm_bsp_tables (IST1 plus real base), lgdt_kernel (10-byte GDTR image), reload CS and data selectors (far return to label 2), load_task_register (ltr 0x18, busy bit). Each box has its COM1 marker beneath: arch idt ok, arch tables armed, arch lgdt ok, arch cs+data ok, arch gdt+cs+tr ok.</desc>
-
-                <text x="16" y="20" font-family="monospace" font-size="10" fill="#27536e" letter-spacing="0.06em">BRING-UP ORDER · main.rs bring_up_m1_arch · ONE COM1 MARKER PER STEP</text>
-
-                <rect x="16" y="36" width="116" height="52" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
-                <text x="74" y="57" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">load_idt</text>
-                <text x="74" y="73" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#5e4b27">guards the swap</text>
-                <line x1="136" y1="62" x2="143" y2="62" stroke="#141413" stroke-width="1.1" />
-                <polygon points="143,58 148,62 143,66" fill="#141413" />
-
-                <rect x="148" y="36" width="116" height="52" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="206" y="57" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">arm_bsp_tables</text>
-                <text x="206" y="73" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#27536e">IST1 + real base</text>
-                <line x1="268" y1="62" x2="275" y2="62" stroke="#141413" stroke-width="1.1" />
-                <polygon points="275,58 280,62 275,66" fill="#141413" />
-
-                <rect x="280" y="36" width="116" height="52" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="338" y="57" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">lgdt_kernel</text>
-                <text x="338" y="73" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#27536e">10-byte GDTR image</text>
-                <line x1="400" y1="62" x2="407" y2="62" stroke="#141413" stroke-width="1.1" />
-                <polygon points="407,58 412,62 407,66" fill="#141413" />
-
-                <rect x="412" y="36" width="116" height="52" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="470" y="57" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">reload_cs + data</text>
-                <text x="470" y="73" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#27536e">far return · label 2:</text>
-                <line x1="532" y1="62" x2="539" y2="62" stroke="#141413" stroke-width="1.1" />
-                <polygon points="539,58 544,62 539,66" fill="#141413" />
-
-                <rect x="544" y="36" width="116" height="52" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="602" y="57" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">load_task_register</text>
-                <text x="602" y="73" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#27536e">ltr 0x18 · busy bit</text>
-
-                <text x="74" y="110" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">arch: idt ok</text>
-                <text x="206" y="110" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">arch: tables armed</text>
-                <text x="338" y="110" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">arch: lgdt ok</text>
-                <text x="470" y="110" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">arch: cs+data ok</text>
-                <text x="602" y="110" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">arch: gdt+cs+tr ok</text>
-
-                <line x1="16" y1="126" x2="664" y2="126" stroke="#efefea" stroke-width="1" />
-                <text x="16" y="148" font-family="sans-serif" font-size="11.5" fill="#3b3b38">IF stays clear: no interrupt may fire between lgdt and the CS reload.</text>
-                <text x="16" y="166" font-family="sans-serif" font-size="11.5" fill="#3b3b38">IDT first: a fault during the swap hits our own exception entry — a named</text>
-                <text x="16" y="184" font-family="sans-serif" font-size="11.5" fill="#3b3b38">vector and a failure exit on serial — instead of a silent QEMU reset.</text>
-              </svg>
-            </div>
-            <figcaption>
-              <strong>Fig. 02</strong> — Each bring-up step serializes its own COM1 marker, so the
-              boot gate can name the exact step that never completed.
+              <strong>Figure 01</strong> Unlike C's tiny freestanding headers, Rust's
+              <code>core</code> library gives a bare-metal kernel rich types, checked slices,
+              atomics, and formatting traits with zero OS dependencies and zero hidden allocations.
             </figcaption>
           </figure>
         </section>
 
-        <!-- 06 · Key realization II -->
-        <section id="tss-layout">
-          <h2><span class="sec-num">06</span>Key Realization II — The 104-Byte TSS and Its Aligned Wrapper</h2>
-          <p>
-            The AMD64 layout fixes the TSS's content: 104 hardware bytes, with every 8-byte field
-            placed at a 4-mod-8 offset — RSP0 at offset 4, IST1 at 36 — an inheritance from the
-            32-bit layout, where the segment opened with a 16-bit backlink. Natural alignment is
-            impossible, so the struct is <code>repr(C, packed)</code>.<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a>
+        <!-- 03 · History & head-to-head comparison: C vs C++ vs Rust -->
+        <section id="rust-vs-c-cpp">
+          <h2><span class="sec-num">03</span>Rust vs C vs C++: Historical Evidence, Pros, and Cons</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Why did Dennis Ritchie's <strong>C</strong> dominate operating systems for half a
+            century? Because C maps almost transparently to machine instructions, compiles rapidly
+            on every CPU ever built, and places no hidden machinery between your code and raw
+            memory. That transparency is still C's genuine superpower. Its historical cost, however,
+            has been measured repeatedly at industry scale: Microsoft Security Response Center
+            (2019), Chromium (2020), and Android (2022) independently reported that roughly
+            <strong>70% of all high-severity security vulnerabilities</strong> in large C and C++
+            codebases were memory-safety bugs — buffer overflows, use-after-free, double frees,
+            uninitialized reads, and data races.<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
           </p>
 
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/gdt.rs · lines 115–139</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code><span class="tok-kw">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
-<span class="tok-kw">#[repr(C, packed)]</span><a class="code-mark" href="#cn-c1">01</a>
-<span class="tok-kw">pub struct</span> <span class="tok-ty">TaskStateSegment64</span> {
-    <span class="tok-cm">/// Reserved, must be zero.</span>
-    <span class="tok-kw">pub</span> reserved: <span class="tok-ty">u32</span>,
-    <span class="tok-cm">/// Stack pointers used on ring-3 → ring-0 transitions (unused pre-SMP/user).</span>
-    <span class="tok-kw">pub</span> rsp: [<span class="tok-ty">u64</span>; <span class="tok-nu">3</span>],<a class="code-mark" href="#cn-c2">02</a>
-    <span class="tok-cm">/// Reserved, must be zero.</span>
-    <span class="tok-kw">pub</span> reserved2: <span class="tok-ty">u64</span>,
-    <span class="tok-cm">/// Interrupt stack table slots IST1..IST7.</span>
-    <span class="tok-kw">pub</span> ist: [<span class="tok-ty">u64</span>; <span class="tok-nu">7</span>],<a class="code-mark" href="#cn-c3">03</a>
-    <span class="tok-cm">/// Reserved, must be zero.</span>
-    <span class="tok-kw">pub</span> reserved3: <span class="tok-ty">u64</span>,
-    <span class="tok-cm">/// Reserved, must be zero.</span>
-    <span class="tok-kw">pub</span> reserved4: <span class="tok-ty">u16</span>,
-    <span class="tok-cm">/// I/O bitmap base offset; beyond the real fields means "none".</span>
-    <span class="tok-kw">pub</span> iopb_offset: <span class="tok-ty">u16</span>,
-}
-
-<span class="tok-cm">/// 16-byte-aligned placement wrapper so the TSS static satisfies the CPU's</span>
-<span class="tok-cm">/// alignment expectation (`repr(packed, align(16))` is not expressible on</span>
-<span class="tok-cm">/// stable Rust, so the alignment lives in this wrapper).</span>
-<span class="tok-kw">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
-<span class="tok-kw">#[repr(C, align(16))]</span>
-<span class="tok-kw">pub struct</span> <span class="tok-ty">AlignedTaskStateSegment</span>(<span class="tok-kw">pub</span> <span class="tok-ty">TaskStateSegment64</span>);<a class="code-mark" href="#cn-c4">04</a></code></pre>
-            <ol class="code-notes">
-              <li id="cn-c1">
-                <span class="note-num">01</span>
-                <span>Packed is not a convenience: RSP0 sits at offset 4, so the 8-byte fields cannot be naturally aligned. Packed also makes references to fields a compile error — reads must copy out, exactly what unaligned hardware memory wants.</span>
-              </li>
-              <li id="cn-c2">
-                <span class="note-num">02</span>
-                <span>RSP0 at offset 4: the ring-3 to ring-0 stack pointer. Zero today; the CPU consumes it only when user mode exists.</span>
-              </li>
-              <li id="cn-c3">
-                <span class="note-num">03</span>
-                <span>IST1..IST7 at offset 36: gated stack switches read these. Slot 0 — IST1 — is the only one Soliton arms, for vector 8.</span>
-              </li>
-              <li id="cn-c4">
-                <span class="note-num">04</span>
-                <span><code>repr(packed, align(16))</code> on one struct is not expressible on stable Rust, so placement alignment lives in this wrapper; <code>offset_of!</code> asserts the TSS stays at offset 0.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            Packed changes what the compiler allows, in a useful direction: a reference to a packed
-            field is a compile error, because references demand alignment. Every read is therefore
-            a copy — <code>ist_slot</code> copies the whole seven-slot array out and then indexes
-            it. That is exactly the discipline an unaligned hardware table wants: no unaligned
-            field aliased behind a reference, enforced by the compiler instead of by review.
-          </p>
-          <p>
-            Stable Rust cannot express <code>repr(packed, align(16))</code> on one struct — the two
-            attributes conflict — so the 16-byte alignment the CPU expects of TSS placement lives
-            in a wrapper, <code>AlignedTaskStateSegment</code>, a <code>repr(C, align(16))</code>
-            type whose single field keeps the TSS at offset 0. Placement totals 112 bytes, and the
-            descriptor limit is <code>TSS_LIMIT == 111</code>: size minus one, per the
-            <code>lgdt</code> contract, which still covers all 104 content bytes because the pad
-            lives behind them.
-          </p>
-          <p>
-            The last field settles the I/O question. <code>iopb_offset</code> is the base offset of
-            the I/O permission bitmap; setting it to <code>size_of::&lt;Self&gt;()</code> — 104 —
-            points it past the real fields, so no I/O bitmap is granted and the residual window
-            reads as denied. For a kernel that intends to hand out port access through explicit
-            capability grants later, no bitmap is the correct boot default, not a missing feature.
-          </p>
-          <p>
-            The two fields that matter for control flow sit at offsets the tests pin exactly. RSP0
-            is what the CPU will load on a ring-3 to ring-0 transition once user mode exists (it
-            stays zero today). IST1 is what it loads for a gated stack switch — and vector 8 is the
-            one gate that asks. Fig. 03 maps every byte.
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            <strong>C++</strong> improved on C's expressiveness dramatically: templates eliminate
+            type-unsafe <code>void*</code> casts, <code>constexpr</code> evaluates tables at compile
+            time, and RAII destructors (like Fuchsia Zircon's lock guards and smart pointers) stop
+            many resource leaks. Yet C++ carries two severe kernel liabilities: (1) its safety
+            guarantees are <em>opt-in conventions</em>, never compiler-enforced invariants — a
+            dangling reference, invalidated iterator, or unsynchronized write across two CPU cores
+            still compiles silently as
+            <a class="term is-long" href="#g-ub" id="t-g-ub">undefined behavior (UB)</a>; and
+            (2) kernel C++ must carve out a fragile custom dialect ("no exceptions, no RTTI, no
+            global constructors with hidden init order, no STL allocations"), leaving every project
+            to police its own subset manually.
           </p>
 
-          <figure class="diagram">
-            <div class="diagram-frame">
-              <svg viewBox="0 0 680 224" role="img" aria-labelledby="tss-t tss-d">
-                <title id="tss-t">TSS byte map: 104 hardware bytes plus 8 placement pad bytes, with RSP0 at 4 and IST1 at 36</title>
-                <desc id="tss-d">A 112-byte horizontal map: reserved 4 bytes at 0, rsp three slots at 4 through 27, reserved at 28, the seven IST slots at 36 through 91, reserved at 92, a reserved u16 at 100, iopb_offset at 102, and the 8-byte alignment pad from 104 to 112.</desc>
-
-                <text x="16" y="20" font-family="monospace" font-size="10" fill="#27536e" letter-spacing="0.06em">TASK STATE SEGMENT · 104 HARDWARE BYTES + 8 PLACEMENT PAD · REPR(C, PACKED)</text>
-
-                <rect x="16" y="44" width="23" height="40" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <rect x="39" y="44" width="139" height="40" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="108" y="61" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#27536e">rsp[0..2]</text>
-                <text x="108" y="75" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#27536e">4..27</text>
-                <rect x="178" y="44" width="46" height="40" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <text x="201" y="67" text-anchor="middle" font-family="monospace" font-size="9" fill="#62625c">rsv</text>
-                <rect x="224" y="44" width="324" height="40" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-                <text x="386" y="61" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">ist[0..6] · offsets 36..91</text>
-                <text x="386" y="75" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">IST1 = ist[0] · offset 36</text>
-                <rect x="548" y="44" width="46" height="40" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <text x="571" y="67" text-anchor="middle" font-family="monospace" font-size="9" fill="#62625c">rsv</text>
-                <rect x="594" y="44" width="12" height="40" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <rect x="606" y="44" width="12" height="40" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
-                <rect x="618" y="44" width="46" height="40" fill="#ffffff" stroke="#141413" stroke-width="1.1" stroke-dasharray="3 3" />
-                <text x="641" y="67" text-anchor="middle" font-family="monospace" font-size="9" fill="#62625c">pad</text>
-
-                <line x1="16" y1="84" x2="16" y2="92" stroke="#62625c" stroke-width="1" />
-                <line x1="39" y1="84" x2="39" y2="92" stroke="#62625c" stroke-width="1" />
-                <line x1="178" y1="84" x2="178" y2="92" stroke="#62625c" stroke-width="1" />
-                <line x1="224" y1="84" x2="224" y2="92" stroke="#62625c" stroke-width="1" />
-                <line x1="548" y1="84" x2="548" y2="92" stroke="#62625c" stroke-width="1" />
-                <line x1="594" y1="84" x2="594" y2="92" stroke="#62625c" stroke-width="1" />
-                <line x1="606" y1="84" x2="606" y2="92" stroke="#62625c" stroke-width="1" />
-                <line x1="618" y1="84" x2="618" y2="92" stroke="#62625c" stroke-width="1" />
-                <line x1="664" y1="84" x2="664" y2="92" stroke="#62625c" stroke-width="1" />
-                <text x="16" y="104" font-family="monospace" font-size="9.5" fill="#3b3b38">0</text>
-                <text x="178" y="104" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">28</text>
-                <text x="548" y="104" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">92</text>
-                <text x="606" y="104" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">102</text>
-                <text x="39" y="118" font-family="monospace" font-size="9.5" fill="#3b3b38">4</text>
-                <text x="224" y="118" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">36</text>
-                <text x="594" y="118" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">100</text>
-                <text x="664" y="118" text-anchor="end" font-family="monospace" font-size="9.5" fill="#3b3b38">112</text>
-
-                <text x="16" y="146" font-family="sans-serif" font-size="11.5" fill="#3b3b38">RSP0 at offset 4 — the ring-3 &rarr; ring-0 stack pointer, zero until rings exist</text>
-                <text x="16" y="164" font-family="sans-serif" font-size="11.5" fill="#3b3b38">IST1 at offset 36 — ist[0], armed by arm_bsp_tables with the 16 KiB stack top</text>
-                <text x="16" y="182" font-family="sans-serif" font-size="11.5" fill="#3b3b38">iopb_offset = 104 = size_of::&lt;Self&gt;() — past the real fields: no I/O bitmap</text>
-                <text x="16" y="204" font-family="monospace" font-size="10" fill="#25563b">pinned by tss_layout_matches_amd64_spec · content 104 · placement 112 · TSS_LIMIT 111</text>
-              </svg>
-            </div>
-            <figcaption>
-              <strong>Fig. 03</strong> — The AMD64 layout puts every 8-byte TSS field at a 4-mod-8
-              offset, so the content is 104 bytes while placement pads to 112.
-            </figcaption>
-          </figure>
-        </section>
-
-        <!-- 07 · Key realization III -->
-        <section id="cs-reload">
-          <h2><span class="sec-num">07</span>Key Realization III — The CS Far Return and Two Fixed Bugs</h2>
-          <p>
-            There is no <code>mov</code> to CS. The instruction set offers far call, far jump, or
-            far return to change the code selector, and the data segment registers must be reloaded
-            from the new table right after. Soliton's reload is a far return built inside a single
-            asm block: push the new selector, compute the landing label rip-relative, push it,
-            <code>retfq</code>, land on a local label, then reload DS, ES and SS from the kernel
-            data entry.
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/gdt.rs · lines 333–354</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code><span class="tok-kw">pub unsafe fn</span> <span class="tok-ty">reload_cs_and_load_data_selectors</span>() {
-    <span class="tok-cm">// SAFETY: Single asm block: `lgdt` is already done by the caller; the two</span>
-    <span class="tok-cm">// pushes build the far-return frame (selector in the low 16 bits of the</span>
-    <span class="tok-cm">// 8-byte slot, as retfq expects), `retfq` lands on label 2 with the new</span>
-    <span class="tok-cm">// CS, and DS/ES/SS are reloaded from the new GDT's kernel data entry.</span>
-    <span class="tok-cm">// `nomem` would be unsound here (lgdt reads memory), so none is given.</span>
-    <span class="tok-kw">unsafe</span> {
-        core::arch::asm!(
-            <span class="tok-st">"push {code}"</span>,
-            <span class="tok-st">"lea {tmp}, [rip + 2f]"</span>,<a class="code-mark" href="#cn-d1">01</a>
-            <span class="tok-st">"push {tmp}"</span>,
-            <span class="tok-st">"retfq"</span>,<a class="code-mark" href="#cn-d2">02</a>
-            <span class="tok-st">"2:"</span>,<a class="code-mark" href="#cn-d3">03</a>
-            <span class="tok-st">"mov ds, {data:x}"</span>,
-            <span class="tok-st">"mov es, {data:x}"</span>,
-            <span class="tok-st">"mov ss, {data:x}"</span>,<a class="code-mark" href="#cn-d4">04</a>
-            code = <span class="tok-kw">in</span>(reg) <span class="tok-ty">u64</span>::from(<span class="tok-ty">KERNEL_CODE_SELECTOR</span>),
-            tmp = <span class="tok-kw">out</span>(reg) _,
-            data = <span class="tok-kw">in</span>(reg) <span class="tok-ty">KERNEL_DATA_SELECTOR</span>,
-        );
-    }
-}</code></pre>
-            <ol class="code-notes">
-              <li id="cn-d1">
-                <span class="note-num">01</span>
-                <span>The far-return target is computed inside the block, rip-relative. The first draft popped the SysV return address out of <code>[rsp]</code> instead — silent garbage once the helper was inlined (fixed in 783912a).</span>
-              </li>
-              <li id="cn-d2">
-                <span class="note-num">02</span>
-                <span><code>retfq</code> is the 64-bit far return: it pops 8 bytes of RIP and the 16-bit selector, loading CS from the new GDT in one instruction.</span>
-              </li>
-              <li id="cn-d3">
-                <span class="note-num">03</span>
-                <span>Numeric local labels may repeat in the assembler output — <code>2f</code> resolves to the nearest forward <code>2:</code> — so inlined copies of this block can never collide.</span>
-              </li>
-              <li id="cn-d4">
-                <span class="note-num">04</span>
-                <span>A <code>mov</code> to SS inhibits interrupts for one instruction (architectural). Harmless here: IF is clear across the whole sequence.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            The single-block design exists because the first draft did not survive contact with the
-            optimizer. Commit <code>ba1c9be</code>'s version popped the SysV return address out of
-            <code>[rsp]</code> and pushed it back as the far-return target — correct only while the
-            helper is a real call frame. Once the optimizer inlined the helper, <code>[rsp]</code>
-            held no return address, and the far return jumped through whatever was there. Nothing
-            on the host could see it; the assembler was happy either way. The fix
-            (<code>783912a</code>) computes the target from a label inside the block, so the
-            sequence depends on nothing outside itself: immune to inlining and reordering, with the
-            segment loads ordered in the same block as the return.
-          </p>
-          <p>
-            The reason the label version is safe under duplication: <code>asm!</code> numeric local
-            labels may repeat in the assembler output — <code>2f</code> always resolves forward to
-            the nearest next <code>2:</code> — so two inlined copies of the block cannot collide.
-            Named labels would be a hard error here, which is precisely why <code>asm!</code>
-            disallows them.
-          </p>
-          <p>
-            Commit <code>783912a</code> fixed a second, quieter bug in the same file. The first
-            draft of <code>tss64</code> ended its OR chain at bit 48, so descriptor byte 7 — base
-            bits 24..31 — was silently zero, and <code>SystemDescriptorUpper</code> truncated base
-            bits 32..63 to 24 bits. Every assertion of the time passed, because no test looked at
-            byte 7 or the top byte of the upper half. In-guest, the descriptor simply no longer
-            named the TSS: <code>ltr</code> accepted it, and the boot died somewhere no serial
-            marker could name. Both bytes are regression-guarded now —
-            <code>tss_descriptor_encodes_base_limit_and_type</code> asserts byte 7 explicitly, and
-            the upper half carries the architecturally full 32 bits.
-          </p>
-          <p>
-            Two small facts complete the block. A <code>mov</code> to SS inhibits interrupts for
-            one instruction — an architectural quirk kept for old 16-bit stack updates — which is
-            harmless here because IF is already clear for the whole sequence. And the block
-            deliberately takes no <code>nomem</code> option: claiming "no memory access" would
-            license the optimizer to move stores across the sequence, and the CPU has just consumed
-            a memory-resident table. When a kernel's most careful asm is also its most
-            conservative, that is not an accident.
-          </p>
-        </section>
-
-        <!-- 08 · Verification & comparison -->
-        <section id="verification">
-          <h2><span class="sec-num">08</span>Verification and Comparison — Eight Host Tests, One Guest Gate</h2>
-          <p>
-            The host suite is eight tests in <code>gdt.rs</code>, all running under
-            <code>cargo test -p sol-arch</code> on the pinned stable toolchain (1.100.1). On the
-            machine that wrote this entry the command reports <strong>81 passed, 0 failed</strong>
-            for the whole <code>sol-arch</code> crate; filtered to the module,
-            <code>cargo test -p sol-arch gdt::</code> reports <strong>8 passed, 0 failed, 73
-            filtered out</strong>. The reproduction is the command itself; the workload is these
-            tests; there is no hardware and no allocation in the path.
+          <p id="p-3-3">
+            <a class="p-num" href="#p-3-3" aria-label="Link to paragraph 3.3">&para;3.3</a>
+            <strong>Rust</strong> flips the default: memory safety and data-race freedom are checked
+            by the compiler everywhere <em>except</em> inside explicit <code>unsafe { ... }</code>
+            blocks. Every value has a single owner; you may have either many shared readers
+            (<code>&amp;T</code>) or one exclusive writer (<code>&amp;mut T</code>), never both at
+            once; and cross-thread sharing is gated by the <code>Send</code> and <code>Sync</code>
+            traits. Crucially for an OS, Rust achieves this with <strong>zero runtime garbage
+            collector</strong> and the same LLVM machine code quality as C/C++.<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
           </p>
 
           <div class="spec-table-wrap">
             <table class="spec-table">
               <thead>
                 <tr>
-                  <th scope="col">Test (cargo test -p sol-arch gdt::)</th>
-                  <th scope="col">What it pins</th>
+                  <th scope="col">Engineering Dimension</th>
+                  <th scope="col">C (C11 / C23)</th>
+                  <th scope="col">C++ (Kernel Subset)</th>
+                  <th scope="col">Rust (<code>#![no_std]</code>)</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td class="num">selectors_match_gdt_slot_layout</td>
-                  <td>The selectors are the slot indices — 0x08, 0x10, 0x18 — and entry 4 is the TSS's upper half, not a slot.</td>
+                  <td><strong>Memory &amp; lifetime safety</strong></td>
+                  <td>None at compile time; relies on discipline, sanitizers, and audits.</td>
+                  <td>RAII reduces leaks, but dangling pointers/references still compile silently.</td>
+                  <td>Compile-time ownership &amp; borrow checking in all safe code; <code>unsafe</code> isolated.</td>
                 </tr>
                 <tr>
-                  <td class="num">kernel_code_and_data_access_bytes_match_long_mode</td>
-                  <td>Access bytes 0x9A and 0x92 decoded field by field: present, DPL 0, types A and 2, the G and L/D/B bits.</td>
+                  <td><strong>Data-race prevention</strong></td>
+                  <td>None; any thread can mutate any global without a lock.</td>
+                  <td>None enforced by type system.</td>
+                  <td><code>Send</code> / <code>Sync</code> traits prevent unsynchronized sharing across CPUs/threads.</td>
                 </tr>
                 <tr>
-                  <td class="num">tss_descriptor_encodes_base_limit_and_type</td>
-                  <td>Type 0x9, present, byte-granular limit, base split across byte 7 and the upper half — the byte-7 regression guard.</td>
+                  <td><strong>Error &amp; null handling</strong></td>
+                  <td>Sentinel integers (<code>-EINVAL</code>) and nullable pointers; easy to ignore.</td>
+                  <td>Exceptions disabled in kernels; ad-hoc <code>StatusOr</code> / error codes.</td>
+                  <td><code>Option&lt;T&gt;</code> &amp; <code>Result&lt;T, SolError&gt;</code> with <code>#[must_use]</code>; no null references.</td>
                 </tr>
                 <tr>
-                  <td class="num">tss_layout_matches_amd64_spec</td>
-                  <td>Every field offset — 0, 4, 28, 36, 92, 100, 102 — size 104, wrapper 112 at offset 0, and iopb_offset 104.</td>
+                  <td><strong>Intrusive lists &amp; cyclic graphs</strong></td>
+                  <td>Trivial with raw pointers (e.g., Linux <code>list_head</code>).</td>
+                  <td>Straightforward with templated intrusive hooks.</td>
+                  <td><strong>Harder:</strong> requires indices/arenas or carefully audited <code>unsafe</code> intrusive crates.</td>
                 </tr>
                 <tr>
-                  <td class="num">gdt_layout_holds_five_entries_with_tss_spanning_two</td>
-                  <td>Table size 48, alignment 16, five entries with the TSS spanning slots 3 and 4.</td>
+                  <td><strong>Inline assembly &amp; bit layout</strong></td>
+                  <td>Mature GCC/Clang inline asm; bitfields are ABI/endian fragile.</td>
+                  <td>Same as C, plus <code>constexpr</code> helpers.</td>
+                  <td>First-class <code>core::arch::asm!</code> &amp; stable <code>#[unsafe(naked)]</code> (1.88); explicit <code>#[repr(C)]</code>.</td>
                 </tr>
                 <tr>
-                  <td class="num">ist1_arming_points_at_top_of_double_fault_stack</td>
-                  <td>IST1 equals stack base + 16 KiB, the top is 16-byte aligned, the other IST slots stay zero.</td>
+                  <td><strong>Host testing &amp; UB checkers</strong></td>
+                  <td>C unit tests often coupled to kernel headers; UBSan/ASan runtime.</td>
+                  <td>Good host testing; ASan/UBSan/TSan.</td>
+                  <td><code>cargo test</code> runs <code>no_std</code> crates on host natively + Miri (UB interpreter) + <code>loom</code> + Kani.</td>
                 </tr>
                 <tr>
-                  <td class="num">static_gdt_placeholder_and_runtime_rebuild_agree</td>
-                  <td>Placeholder (zero base) and runtime rebuild encode the same shapes; limit is size - 1; TSS_LIMIT == 111.</td>
-                </tr>
-                <tr>
-                  <td class="num">descriptor_table_pointer_is_10_byte_lgdt_operand</td>
-                  <td>The GDTR image is exactly 10 packed bytes: u16 limit + u64 base.</td>
+                  <td><strong>Build speed &amp; ABI stability</strong></td>
+                  <td>Fastest compiles; universal stable C ABI.</td>
+                  <td>Slow template builds; complex ABI.</td>
+                  <td>Slower compiles (mitigated by <code>mold</code>/<code>sccache</code>); <code>"Rust"</code> ABI unstable (use <code>#[repr(C)]</code> at boundaries).</td>
                 </tr>
               </tbody>
             </table>
           </div>
 
-          <p>
-            The guest gate is one boot. <code>tools/scripts/run.py --smoke</code> boots the built
-            image headless and fails unless every expected marker arrives on serial; the T3 landing
-            tier runs it on merged changes. For this module the expected chain is
-            <code>arch: tables armed</code> &rarr; <code>arch: lgdt ok</code> &rarr;
-            <code>arch: cs+data ok</code> &rarr; <code>arch: gdt+cs+tr ok</code>, with
-            <code>arch: idt ok</code> ahead of them by design — the IDT-first ordering converts any
-            table bug into a named vector and a failure exit instead of a silent reset.<a class="cite" href="#ref-13" aria-label="Reference 13">[13]</a><a class="cite" href="#ref-14" aria-label="Reference 14">[14]</a>
-          </p>
-          <p>
-            Compared with the field, the split is the point. Linux and FreeBSD verify their GDT and
-            TSS loading by booting hardware; xv6 verifies nothing; the <code>x86_64</code> crate
-            unit-tests descriptor encodings but owns no loader. Soliton asserts both halves: bytes
-            and layouts proven on the host — so a failing boot gate can only be about the load
-            sequence — and the sequence proven in-guest with named markers. What we cannot yet
-            claim: no SMP (one table, one CPU), no runtime selector churn, no KPTI-style mapping,
-            and no performance numbers — <code>lgdt</code> runs once per boot, so there is nothing
-            honest to time.
-          </p>
-        </section>
-
-        <!-- 09 · Tradeoffs -->
-        <section id="tradeoffs">
-          <h2><span class="sec-num">09</span>Tradeoffs — Each With a Reversal Condition</h2>
-          <p id="cite-17">
-            Soliton records decisions with their reversal conditions, and the table choices are no
-            exception.<a class="cite" href="#ref-17" aria-label="Reference 17">[17]</a>
+          <p id="p-3-4">
+            <a class="p-num" href="#p-3-4" aria-label="Link to paragraph 3.4">&para;3.4</a>
+            <strong>Honest lessons from earlier Rust OS developers' faults and wins:</strong> Our
+            research dossier studied six real Rust operating systems and proved that simply picking
+            Rust does <em>not</em> automatically produce a great kernel:<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
           </p>
           <ul>
             <li>
-              <strong>Boot-mutable statics over pure const.</strong> A fully const table needs the
-              TSS's link-time address inside const evaluation, which Rust refuses. The
-              placeholder-and-rebuild costs one extra write at boot. What would reverse it:
-              stabilization of const pointer-to-integer casting, or building the table at link time
-              from linker-defined symbols — either collapses the placeholder and the SyncCell
-              writes.
+              <strong>Fault — "C written in Rust" (DragonOS):</strong> Mirroring Linux's tangled
+              global-state architecture inside one huge crate forced 155 <code>force_mut()</code>
+              bypasses and 158 <code>static mut</code> globals, throwing away Rust's ownership
+              benefits while keeping Rust's compile-time friction.
             </li>
             <li>
-              <strong>A guard-free IST1 stack.</strong> The 16 KiB stack has no guard page. A
-              double fault that faults again while entering its own handler is architecturally a
-              triple fault, so a guard page only buys a window if a nested handler exists to catch
-              it. What would reverse it: the frame allocator (Part 2's paging lands first), after
-              which a guard page and an overflow-dedicated entry become cheap and honest.
+              <strong>Fault — Nightly compiler lock-in (Theseus, Fomos):</strong> Depending on
+              unstable <code>#![feature(...)]</code> compiler flags froze Theseus on
+              <code>nightly-2023-10-27</code> and left Fomos failing to compile on modern toolchains.
             </li>
             <li>
-              <strong>One table for the BSP.</strong> Every mature project is per-CPU; building
-              per-CPU tables before the SMP milestone would mean solving allocation for a consumer
-              that does not exist yet. What would reverse it: SMP bring-up — the per-CPU module
-              already registers areas and round-trips GS-base at boot, so the design is sketched
-              even though the tables are not.
+              <strong>Fault — Assuming "safe Rust" means "cannot crash" (Asterinas):</strong> Safe
+              Rust stops memory corruption, <em>not</em> integer-overflow panics, slice
+              out-of-bounds panics, or deadlocks — a 2026 fuzzer still triggered 70 kernel panics
+              across Rust kernels. Safe Rust must be paired with hardware fault containment
+              (Ring-3 restartable components) and panic-free hot paths.
             </li>
             <li>
-              <strong>Hand-built const descriptors over a builder API.</strong> Less ergonomic than
-              the <code>x86_64</code> crate's <code>GlobalDescriptorTable</code>, more honest to
-              the hardware shape, and testable without a dependency. What would reverse it:
-              descriptor variety — user segments across rings, call gates, an LDT — at which point
-              a builder earns its complexity back.
+              <strong>Win — Confining <code>unsafe</code> to a tiny audited base (Asterinas OSTD &amp;
+              F):</strong> Enforcing <code>#![forbid(unsafe_code)]</code> across the entire
+              workspace outside a small kernel allow-list means 90%+ of the operating system —
+              every driver, filesystem, network stack, compositor, and app — gets mathematically
+              enforced memory safety.
             </li>
           </ul>
         </section>
 
-        <!-- 10 · Sufficient or more? -->
+        <!-- 04 · What you MUST take into account in bare-metal Rust -->
+        <section id="rust-pitfalls">
+          <h2><span class="sec-num">04</span>Six Things You Must Take Into Account When Writing a Rust OS</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Students coming from application Rust get surprised by six hardware-meets-compiler traps
+            the moment they enter Ring 0. Learn these six rules right now so they never bite you
+            later in the series:
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 236" role="img" aria-labelledby="unsafe-fw-t unsafe-fw-d">
+                <title id="unsafe-fw-t">Soliton unsafe-code firewall across workspace crates</title>
+                <desc id="unsafe-fw-d">Workspace lint forbid(unsafe_code) covers kernel/abi, kernel/sched, system/*, ui/*, apps/*, and tools/*. Exactly three kernel crates — kernel/arch, kernel/core, and kernel/mem — opt in, and every unsafe block requires a // SAFETY: comment verified by cargo xtask lint and PreToolUse hooks.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">SOLITON UNSAFE FIREWALL · ENFORCED BY WORKSPACE LINTS + XTASK + HOOKS</text>
+
+                <!-- Safe zone -->
+                <rect x="20" y="38" width="420" height="176" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="34" y="58" font-family="monospace" font-size="10.5" font-weight="600" fill="#25563b">100% SAFE RUST · workspace.lints: unsafe_code = "forbid"</text>
+                <rect x="34" y="72" width="184" height="58" fill="#ffffff" stroke="#bdd4c1" stroke-width="1" />
+                <text x="44" y="92" font-family="monospace" font-size="10" font-weight="600" fill="#141413">kernel/abi &amp; kernel/sched</text>
+                <text x="44" y="108" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Wire types, errors, EEVDF</text>
+                <text x="44" y="122" font-family="sans-serif" font-size="10.5" fill="#3b3b38">scheduler — zero unsafe!</text>
+
+                <rect x="232" y="72" width="194" height="58" fill="#ffffff" stroke="#bdd4c1" stroke-width="1" />
+                <text x="242" y="92" font-family="monospace" font-size="10" font-weight="600" fill="#141413">system/* (drivers, FS, net)</text>
+                <text x="242" y="108" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Talk to hardware through</text>
+                <text x="242" y="122" font-family="sans-serif" font-size="10.5" fill="#3b3b38">safe capability wrappers</text>
+
+                <rect x="34" y="142" width="392" height="56" fill="#ffffff" stroke="#bdd4c1" stroke-width="1" />
+                <text x="44" y="162" font-family="monospace" font-size="10" font-weight="600" fill="#141413">ui/*, apps/*, tools/*</text>
+                <text x="44" y="178" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Compositor, retained widgets, shell, apps, xtask — zero unsafe permitted</text>
+                <text x="44" y="192" font-family="monospace" font-size="9.5" fill="#25563b">Any Cargo.toml attempt to opt in is blocked by guard_edits.py &amp; xtask lint</text>
+
+                <!-- Trusted unsafe zone -->
+                <rect x="462" y="38" width="198" height="176" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="476" y="58" font-family="monospace" font-size="10.5" font-weight="600" fill="#27536e">ALLOW-LISTED (3 CRATES)</text>
+                <rect x="476" y="72" width="170" height="36" fill="#ffffff" stroke="#b9d0de" stroke-width="1" />
+                <text x="486" y="94" font-family="monospace" font-size="10.5" fill="#141413">kernel/arch</text>
+                <text x="636" y="94" text-anchor="end" font-family="sans-serif" font-size="9.5" fill="#62625c">asm, MMIO</text>
+                <rect x="476" y="114" width="170" height="36" fill="#ffffff" stroke="#b9d0de" stroke-width="1" />
+                <text x="486" y="136" font-family="monospace" font-size="10.5" fill="#141413">kernel/core</text>
+                <text x="636" y="136" text-anchor="end" font-family="sans-serif" font-size="9.5" fill="#62625c">rings, caps</text>
+                <rect x="476" y="156" width="170" height="36" fill="#ffffff" stroke="#b9d0de" stroke-width="1" />
+                <text x="486" y="178" font-family="monospace" font-size="10.5" fill="#141413">kernel/mem</text>
+                <text x="636" y="178" text-anchor="end" font-family="sans-serif" font-size="9.5" fill="#62625c">raw frames</text>
+                <text x="561" y="206" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">Every block needs // SAFETY:</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Soliton confines every <code>unsafe</code> block to three
+              audited crates. Even inside the kernel, <code>sol-abi</code> and
+              <code>sol-sched</code> remain 100% safe Rust.
+            </figcaption>
+          </figure>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            <strong>1. Never create a Rust reference (<code>&amp;T</code> or <code>&amp;mut T</code>)
+            to device MMIO or uninitialized RAM:</strong> In Rust's aliasing model, merely
+            <em>creating</em> an <code>&amp;mut u32</code> pointing at a hardware register tells
+            LLVM that nothing outside this thread can change that address and that the compiler may
+            speculatively read, merge, or elide accesses. As Theseus's own retrospective admitted,
+            safe references into DMA or MMIO memory are unsound.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
+            Always access MMIO through raw pointers and <code>read_volatile</code> /
+            <code>write_volatile</code> (or safe volatile wrappers), and wrap uninitialized buffers
+            in <code>MaybeUninit&lt;T&gt;</code>.
+          </p>
+
+          <p id="p-4-3">
+            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
+            <strong>2. Watch out for `.rodata` promotion on hardware-written statics:</strong> If
+            you declare a normal immutable <code>static DOUBLE_FAULT_STACK: [u8; 16384] = [0; 16384]</code>
+            because Rust code never writes to it directly, LLVM sees a constant zero array and puts
+            it in read-only memory (<code>.rodata</code>). When the CPU hardware later tries to push
+            an exception frame onto that stack during a double fault, it faults on the read-only
+            page and instantly triple-faults! In <a href="../06/index.html#p-5-2">Entry 06 (&para;5.2)</a>
+            you will see how Soliton wraps hardware-written statics in
+            <a class="term" href="#mn-3" id="t-mn-3"><code>SyncCell</code></a>
+            (<code>UnsafeCell</code>) so the linker always places them in writable RAM.
+          </p>
+          <aside class="margin-note" id="mn-3">
+            <span class="mn-num">M3</span><strong><code>UnsafeCell&lt;T&gt;</code></strong> — Rust's
+            sole primitive for interior mutability; tells the compiler that bytes inside may change
+            even through a shared pointer, blocking <code>.rodata</code> placement and unsafe caching.
+            <a class="ref-back" href="#t-mn-3" aria-label="Return to term SyncCell">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-4-4">
+            <a class="p-num" href="#p-4-4" aria-label="Link to paragraph 4.4">&para;4.4</a>
+            <strong>3. Understand <code>#[repr(C)]</code>, <code>packed</code>, and unaligned
+            references:</strong> By default, Rust is free to reorder struct fields to save padding.
+            Every hardware descriptor and ABI wire struct must declare <code>#[repr(C)]</code> (and
+            <code>#[repr(C, packed)]</code> where hardware puts 8-byte fields at 4-mod-8 offsets,
+            like the 104-byte TSS). Taking a direct Rust reference to a field of a
+            <code>packed</code> struct is instant undefined behavior because the pointer may be
+            misaligned — always copy the field out by value first!
+          </p>
+
+          <p id="p-4-5">
+            <a class="p-num" href="#p-4-5" aria-label="Link to paragraph 4.5">&para;4.5</a>
+            <strong>4. Design around indices, not cyclic pointers, and separate pure logic from
+            hardware:</strong> Instead of fighting the borrow checker with C-style doubly-linked
+            pointer spaghetti, idiomatic Rust kernels store handles, tasks, and ring entries in
+            fixed arrays or generation-tagged arenas indexed by integers — which also eliminates
+            pointer-dangling bugs across shared memory. Even better, wrap hardware instructions
+            behind tiny traits (such as Soliton's <code>CpuIdReader</code>, <code>PortIo</code>, and
+            <code>TscSource</code>) so 90% of your kernel logic compiles and runs under
+            <code>cargo test</code> on your Linux laptop in milliseconds!
+          </p>
+
+          <p id="p-4-6">
+            <a class="p-num" href="#p-4-6" aria-label="Link to paragraph 4.6">&para;4.6</a>
+            <strong>5. Disable stack unwinding and floating-point SSE in Ring 0, and supply a
+            <code>#[panic_handler]</code>:</strong> On bare metal, our kernel target disables SIMD
+            floating-point registers (<code>-mmx,-sse,+soft-float</code>) so every interrupt entry
+            does not have to waste hundreds of bytes saving and restoring user-space XMM/YMM
+            registers, sets <code>panic = "abort"</code>, and provides a deterministic
+            <code>#[panic_handler]</code> that prints diagnostics over COM1 serial and halts cleanly.
+          </p>
+
+          <p id="p-4-7">
+            <a class="p-num" href="#p-4-7" aria-label="Link to paragraph 4.7">&para;4.7</a>
+            <strong>6. Keep 100% of your source on stable Rust (ADR-006):</strong> Historically,
+            Rust OS tutorials demanded nightly Rust for inline assembly, naked functions, and custom
+            allocators. By <strong>Rust 1.100</strong>, all of those language features are stable:
+            <code>core::arch::asm!</code>, <code>#[unsafe(naked)]</code> (1.88),
+            <code>core::error::Error</code> (1.81), the <code>Allocator</code> trait (1.100), the
+            never type <code>!</code> (1.100), and built-in UB checks via
+            <code>debug-assertions</code>.<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+            Soliton therefore enforces <strong>zero <code>#![feature(...)]</code></strong> across
+            all source files, using one isolated nightly solely for Cargo's <code>-Z</code> flags
+            (<code>-Zbuild-std</code>, Miri, kernel sanitizers).
+          </p>
+
+          <!-- Toy-to-real code progression -->
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>Illustrative toy comparison — C pointer trap vs safe-by-default Rust boundary</span>
+              <span class="code-lang">C vs Rust (Toy Model)</span>
+            </div>
+            <pre><code><span class="tok-cm">/* C: compiles silently — misaligned address silently sets USER/WRITABLE bits! */</span>
+<span class="tok-ty">uint64_t</span> make_pte_c(<span class="tok-ty">uint64_t</span> phys_addr, <span class="tok-ty">uint64_t</span> flags) {
+    <span class="tok-kw">return</span> phys_addr | flags | <span class="tok-nu">1ULL</span>;
+}
+
+<span class="tok-cm">// Rust (Soliton style): refuses misaligned frames at the boundary via Option&lt;Pte&gt;</span>
+<span class="tok-kw">pub const fn</span> leaf_4k(frame: <span class="tok-ty">u64</span>, flags: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">Pte</span>&gt; {
+    <span class="tok-kw">if</span> frame &amp; (<span class="tok-nu">4096</span> - <span class="tok-nu">1</span>) != <span class="tok-nu">0</span> { <span class="tok-kw">return</span> <span class="tok-ty">None</span>; }
+    <span class="tok-ty">Some</span>(<span class="tok-ty">Pte</span>((frame &amp; <span class="tok-ty">FRAME_MASK_4K</span>) | flags | <span class="tok-ty">Pte</span>::<span class="tok-ty">PRESENT</span>))
+}</code></pre>
+            <ol class="code-notes">
+              <li id="cn-toy1">
+                <span class="note-num">01</span>
+                <span>In C, returning a bare integer lets a caller ignore alignment errors or silently OR low address bits into hardware privilege flags; in Rust, <code>Option&lt;Pte&gt;</code> forces every caller to handle rejection explicitly, and <code>const fn</code> lets both compile-time constants and host unit tests check it (real implementation in <code>kernel/arch/src/paging.rs:169–174</code>, <a href="../07/index.html">Entry 07</a>).</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 05 · Real Soliton realization: how our ABI crate looks -->
+        <section id="soliton-realization">
+          <h2><span class="sec-num">05</span>Real Soliton Realization: Safe, Zero-Alloc, Compile-Time Checked ABI</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Look at how these rules materialize in real Soliton code. Our shared wire crate
+            <code>kernel/abi</code> sits at the very bottom of the dependency graph: it inherits
+            <code>#![forbid(unsafe_code)]</code> from the workspace, runs <code>#![no_std]</code>
+            with zero allocations, shares one exact definition of capabilities, rings, and the
+            8-byte <code>SolError</code> between Ring 0 and Ring 3, and still runs full host unit
+            tests on Linux via <code>#[cfg(test)] extern crate std;</code>:<a class="cite" id="cite-5" href="#ref-5" aria-label="Reference 5">[5]</a>
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/abi/src/lib.rs · lines 23–46</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code><span class="tok-kw">#![no_std]</span><a class="code-mark" href="#cn-a1">01</a>
+
+<span class="tok-kw">#[cfg(test)]</span>
+<span class="tok-kw">extern crate</span> std;<a class="code-mark" href="#cn-a2">02</a>
+
+<span class="tok-kw">pub mod</span> diag;
+<span class="tok-kw">pub mod</span> error;
+<span class="tok-kw">pub mod</span> error_gen;
+<span class="tok-kw">pub mod</span> object;
+<span class="tok-kw">pub mod</span> reference;
+<span class="tok-kw">pub mod</span> syscall;
+<span class="tok-kw">pub mod</span> wire;
+
+<span class="tok-kw">#[cfg(kani)]</span><a class="code-mark" href="#cn-a3">03</a>
+<span class="tok-kw">#[path = <span class="tok-st">"kani_proofs.rs"</span>]</span>
+<span class="tok-kw">mod</span> kani_proofs;
+
+<span class="tok-kw">pub use</span> error::{<span class="tok-ty">FLAG_CANCELLED</span>, <span class="tok-ty">FLAG_PARTIAL</span>, <span class="tok-ty">INTERNAL</span>, <span class="tok-ty">MAX_WIRE_DOMAIN</span>, <span class="tok-ty">SolError</span>};</code></pre>
+            <ol class="code-notes">
+              <li id="cn-a1">
+                <span class="note-num">01</span>
+                <span>Zero OS dependencies and zero <code>unsafe</code>: the workspace lint enforces <code>unsafe_code = "forbid"</code> here, so the entire syscall/error/ring wire format compiles identically for Ring 0 bare metal and Ring 3 user space.</span>
+              </li>
+              <li id="cn-a2">
+                <span class="note-num">02</span>
+                <span>During <code>cargo nextest</code> on the development host, <code>std</code> attaches strictly to test harnesses — letting us verify wire layouts, bit packing, and error invariants in under a second without booting a VM.</span>
+              </li>
+              <li id="cn-a3">
+                <span class="note-num">03</span>
+                <span>Formal verification harnesses (Kani bounded model checking) compile against the <em>shipped</em> file itself rather than a separate textbook model that can drift out of sync (ADR-004).</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 06 · Verdict, how to check, and completeness -->
         <section id="verdict">
-          <h2><span class="sec-num">10</span>Sufficient or More? — An Honest Verdict</h2>
-          <p>
-            For a single-CPU long-mode kernel with a double-fault safety net: sufficient. Every
-            byte is pinned on the host, the load sequence is gated in the guest, and the two bugs
-            that actually happened — a dropped descriptor byte and a popped return address — are
-            regression tests now. Nothing above this module has to guess what the CPU is executing
-            under.
+          <h2><span class="sec-num">06</span>Is Rust a Good Choice — or the Best Choice? How We Check &amp; Revisit It</h2>
+          <p id="p-6-1">
+            <a class="p-num" href="#p-6-1" aria-label="Link to paragraph 6.1">&para;6.1</a>
+            <strong>Honest verdict:</strong> Is Rust a good choice for a greenfield operating system
+            in 2026? Unquestionably yes. Is it the <em>best</em> choice for Soliton?
+            <strong>Yes — with eyes wide open about where C/C++ still have an edge.</strong>
+            For a new OS built from scratch with a small core team and AI-assisted workflows, Rust
+            wins decisively because the compiler acts as an tireless, zero-negotiation auditor:
+            spatial and temporal memory safety across 90%+ of the codebase, <code>Send</code>/<code>Sync</code>
+            concurrency guards, exhaustive pattern matching over hardware states, first-class
+            <code>no_std</code> host testing, and built-in tools like Miri, <code>loom</code>, and
+            Kani.
           </p>
-          <p>
-            The gap to best-in-class is named, not vague. SMP needs per-CPU GDT/TSS and per-CPU IST
-            stacks — the Linux fixmap design is the reference. Per-CPU addressing wants FS/GS
-            kernel hints (<code>WRFSBASE</code>) for the hot path once the per-CPU registry stops
-            being boot-only. User mode adds CET shadow stacks and the <code>sysret</code> path —
-            <code>swapgs</code> discipline and RSP0 finally earning their keep. None of these
-            reverse the current design; they extend it.
+
+          <p id="p-6-2">
+            <a class="p-num" href="#p-6-2" aria-label="Link to paragraph 6.2">&para;6.2</a>
+            Where do C and C++ still hold practical advantages? First, <strong>existing ecosystem
+            gravity</strong>: Linux, Mesa GPU drivers, and LLVM are C/C++ giants, which is why
+            Soliton plans a clean POSIX/C platform via <code>relibc</code> in M2/M5 rather than
+            pretending C does not exist.<a class="cite" id="cite-6" href="#ref-6" aria-label="Reference 6">[6]</a>
+            Second, <strong>compile latency</strong>: C compiles faster on tiny edits, so Soliton
+            invests heavily in fast linkers (<code>mold</code>), <code>sccache</code>, and small
+            crates (<a href="../03/index.html">Entry 03</a>). Third, <strong>intrusive data
+            structures</strong> take slightly more upfront design in Rust — a cost we gladly pay
+            once in exchange for catching decades of use-after-free bugs before a kernel ever boots.
           </p>
-          <p>
-            The honest boundary: the GDT is the easy ten percent of ring-0 trust. Paging (Part 2)
-            and the IDT (Part 3) decide whether faults become names instead of resets; the TSC
-            (Part 4) decides whether time in the kernel means anything. This table earns exactly
-            one thing, and it is the right thing: the next milestones start from a machine whose
-            code, data and stack state are all named by bytes someone tested.
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 186" role="img" aria-labelledby="bug-catch-t bug-catch-d">
+                <title id="bug-catch-t">When common OS bug classes are caught in C versus Rust</title>
+                <desc id="bug-catch-d">Comparison showing C catching use-after-free, data races, and ignored error codes mostly at runtime crashes or audits, whereas Rust catches use-after-free, data races, null dereferences, and unhandled Option/Result at compile time while runtime/Miri/Kani catch logic panics and unsafe invariants.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WHEN KERNEL BUGS ARE CAUGHT · COMPILE TIME VS SILENT RUNTIME CORRUPTION</text>
+
+                <!-- Headers -->
+                <text x="20" y="48" font-family="monospace" font-size="10" fill="#62625c">BUG CLASS</text>
+                <text x="235" y="48" font-family="monospace" font-size="10" fill="#5e4b27">C / C++</text>
+                <text x="455" y="48" font-family="monospace" font-size="10" fill="#25563b">RUST (SOLITON)</text>
+                <line x1="16" y1="56" x2="664" y2="56" stroke="#141413" stroke-width="1" />
+
+                <!-- Row 1 -->
+                <text x="20" y="78" font-family="sans-serif" font-size="11.5" fill="#141413">Use-after-free / dangling ptr</text>
+                <rect x="235" y="64" width="196" height="20" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="333" y="78" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">Runtime crash / KASAN</text>
+                <rect x="455" y="64" width="205" height="20" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="557" y="78" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">Compile error (safe code)</text>
+
+                <!-- Row 2 -->
+                <text x="20" y="106" font-family="sans-serif" font-size="11.5" fill="#141413">Unsynchronized cross-CPU write</text>
+                <rect x="235" y="92" width="196" height="20" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="333" y="106" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">Rare race in production</text>
+                <rect x="455" y="92" width="205" height="20" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="557" y="106" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">Compile error (Send/Sync)</text>
+
+                <!-- Row 3 -->
+                <text x="20" y="134" font-family="sans-serif" font-size="11.5" fill="#141413">Ignored error / null pointer</text>
+                <rect x="235" y="120" width="196" height="20" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="333" y="134" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">Page fault / silent corrupt</text>
+                <rect x="455" y="120" width="205" height="20" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="557" y="134" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">Compile error (Option/Result)</text>
+
+                <!-- Row 4 -->
+                <text x="20" y="162" font-family="sans-serif" font-size="11.5" fill="#141413">Unsafe asm / logic panic / deadlock</text>
+                <rect x="235" y="148" width="196" height="20" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" />
+                <text x="333" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">Tests, fuzzing, proofs</text>
+                <rect x="455" y="148" width="205" height="20" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="557" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">Tests, Miri, Kani, isolation</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Rust shifts three major kernel bug classes to compile time,
+              while honest verification (tests, Miri, Kani, and Ring-3 fault isolation) still guards
+              the remaining <code>unsafe</code> and logic-bug boundary.
+            </figcaption>
+          </figure>
+
+          <p id="p-6-3">
+            <a class="p-num" href="#p-6-3" aria-label="Link to paragraph 6.3">&para;6.3</a>
+            <strong>How do we check that our Rust discipline actually holds?</strong> Mechanically,
+            not by code-review goodwill: <code>cargo xtask lint --selftest</code> runs AST and
+            manifest checks proving that (1) zero crates outside <code>kernel/{arch,core,mem}</code>
+            allow <code>unsafe</code>, (2) every <code>unsafe</code> block carries a
+            <code>// SAFETY:</code> justification, (3) zero files contain <code>#![feature(...)]</code>
+            (stable Rust source), and (4) zero <code>static mut</code> globals leak past the
+            per-CPU rule — and proves the linter itself by failing on 14 negative fixtures.<a class="cite" id="cite-7" href="#ref-7" aria-label="Reference 7">[7]</a>
+          </p>
+
+          <p id="p-6-4">
+            <a class="p-num" href="#p-6-4" aria-label="Link to paragraph 6.4">&para;6.4</a>
+            <strong>Reversal condition (ADR-006):</strong> If a future kernel requirement cannot be
+            expressed on stable Rust (for instance, a mandatory new hardware instruction or
+            calling convention unavailable via <code>asm!</code>), Soliton would still never fork
+            <code>rustc</code> or split compiler versions across crates; it would document a narrow,
+            isolated feature gate with an explicit sunset date and removal test. With our language
+            choice grounded, <a href="../03/index.html">Entry 03</a> builds the development workshop
+            that compiles, links, boots, and tests our Rust kernel in seconds.
           </p>
         </section>
 
-        <!-- 11 · References -->
+        <!-- 07 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">07</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-ub">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Undefined Behavior (UB)</strong> — In C, C++, and <code>unsafe</code> Rust,
+                UB does <em>not</em> mean "the program crashes cleanly" or "it produces a random
+                number." It means the language specification imposes <em>zero</em> requirements on
+                the compiled binary. Modern optimizing compilers (GCC, Clang, LLVM) mathematically
+                assume UB never occurs and use that assumption to delete null checks, remove loops,
+                or reorder memory writes across entire functions. In a Ring 0 kernel, a single UB
+                violation (such as dereferencing a misaligned pointer or aliasing two
+                <code>&amp;mut</code> references) can silently bypass security checks or corrupt
+                unrelated page tables. That is why Soliton runs <code>Miri</code> (Tree Borrows) and
+                <code>debug-assertions</code> UB checks on host tests before code ever touches bare
+                metal.
+                <a class="ref-back" href="#t-g-ub" aria-label="Return to term undefined behavior">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 08 · References -->
         <section id="references">
-          <h2><span class="sec-num">11</span>References</h2>
+          <h2><span class="sec-num">08</span>References &amp; Further Study</h2>
           <ol class="ref-list">
             <li id="ref-1">
               <span class="ref-id">[1]</span>
-              <span>
-                Intel, <em>Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3A:
-                System Programming Guide, Part 1</em> (order number 325384), §3.2 "Using Segments" —
-                segment selectors, segment registers, segment descriptors; base/limit ignored in
-                64-bit mode.
-                <a href="https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html">intel.com/sdm</a>
-                <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a>
-              </span>
+              <span>Matt Miller (Microsoft MSRC, BlueHat IL 2019), Chromium Security Memory Safety Report (2020), and Google Android Security Blog "Memory Safe Languages in Android 13" (2022) — empirical ~70% memory-safety vulnerability share in large C/C++ codebases. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
             </li>
             <li id="ref-2">
               <span class="ref-id">[2]</span>
-              <span>
-                Intel SDM (same manual as [1]), Vol. 3A, §7.2 "Task-State Segment (TSS)" — the
-                64-bit TSS layout, RSP0 and the IST fields, and the 16-byte system-descriptor
-                format.
-                <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a>
-              </span>
+              <span><em>The Rustonomicon: The Dark Arts of Unsafe Rust</em> (open Rust documentation) — aliasing rules, <code>#[repr(C)]</code>/<code>packed</code>, <code>UnsafeCell</code>, <code>MaybeUninit</code>, and FFI/MMIO soundness. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
             </li>
             <li id="ref-3">
               <span class="ref-id">[3]</span>
-              <span>
-                Intel SDM (same manual as [1]), Vol. 3A, Chapter 6 "Interrupt and Exception
-                Handling" — the gate IST field, stack switching on interrupt entry, and the
-                conditions that raise a double fault (#DF).
-                <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a>
-              </span>
+              <span>Soliton OS comparison dossier, <code>docs/research/15-comparison.md</code> and <code>docs/research/04-theseus.md</code> — measured lessons from Asterinas, Theseus, DragonOS, edos, Fomos, and Redox. <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
             </li>
             <li id="ref-4">
               <span class="ref-id">[4]</span>
-              <span>
-                Linux source tree: <code>arch/x86/kernel/cpu/common.c</code>
-                (<code>load_fixmap_gdt()</code>, <code>load_direct_gdt()</code>,
-                <code>cpu_init()</code>, <code>load_TR_desc()</code>),
-                <code>arch/x86/include/asm/cpu_entry_area.h</code> (per-CPU GDT/TSS/exception-stack
-                mapping), <code>arch/x86/kernel/process.c</code> (<code>__switch_to()</code>).
-                <a href="https://github.com/torvalds/linux">github.com/torvalds/linux</a>
-                <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a>
-              </span>
+              <span>Soliton ADR-006 (<code>docs/plan/18-decisions.md</code>) and <code>docs/research/18-dev-environment-and-testing.md</code> — direct source audit of <code>rust-lang/rust</code> (<code>75a3786a</code>) on stable Rust 1.100 kernel capabilities and sanitizers. <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
             </li>
             <li id="ref-5">
               <span class="ref-id">[5]</span>
-              <span>
-                FreeBSD source tree: <code>sys/amd64/amd64/genassym.c</code> (assembly offsets for
-                the per-CPU GDT/TSS) and <code>sys/amd64/amd64/mp_machdep.c</code> (AP startup
-                loads per-CPU tables).
-                <a href="https://github.com/freebsd/freebsd-src">github.com/freebsd/freebsd-src</a>
-                <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a>
-              </span>
+              <span>Soliton repository, <code>kernel/abi/src/lib.rs</code> (lines 23–46) and <code>kernel/abi/src/kani_proofs.rs</code> — <code>#![no_std]</code>, <code>#![forbid(unsafe_code)]</code> ABI crate with host tests and Kani proofs. <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a></span>
             </li>
             <li id="ref-6">
               <span class="ref-id">[6]</span>
-              <span>
-                xv6-public x64 branch: <code>vm.c</code> (<code>seginit()</code>, per-CPU GDT) and
-                <code>proc.c</code> (<code>switchuvm()</code>, TSS rewrite + <code>ltr</code>);
-                contrast <code>xv6-riscv</code> (no GDT/TSS; trap stacks switched via
-                <code>sscratch</code>).
-                <a href="https://github.com/mit-pdos/xv6-public">github.com/mit-pdos/xv6-public</a>
-                <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a>
-              </span>
+              <span>Soliton ADR-005 (<code>docs/plan/18-decisions.md</code>) — Redox-template <code>std</code> target and <code>relibc</code> POSIX/C platform strategy. <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a></span>
             </li>
             <li id="ref-7">
               <span class="ref-id">[7]</span>
-              <span>
-                Redox OS kernel: <code>src/arch/x86_64/gdt.rs</code> (per-CPU GDT built at each
-                core's init); Theseus OS: per-core TSS with embedded GDT in the
-                <code>kernel/cpu</code> crate (<code>theseus-os/Theseus</code>).
-                <a href="https://gitlab.redox-os.org/redox-os/kernel">gitlab.redox-os.org/redox-os/kernel</a>
-                <a class="ref-back" href="#cite-7" aria-label="Return to citation 7">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-8">
-              <span class="ref-id">[8]</span>
-              <span>
-                rust-osdev <code>x86_64</code> crate documentation:
-                <code>x86_64::structures::gdt</code> (<code>GlobalDescriptorTable</code>,
-                <code>SegmentSelector</code>) and <code>x86_64::structures::tss</code>
-                (<code>TaskStateSegment</code>, <code>set_stack()</code>).
-                <a href="https://docs.rs/x86_64">docs.rs/x86_64</a>
-                <a class="ref-back" href="#cite-8" aria-label="Return to citation 8">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-9">
-              <span class="ref-id">[9]</span>
-              <span>
-                Soliton: <code>kernel/arch/src/gdt.rs</code> (this entry's subject, 528 lines);
-                commit <code>ba1c9be</code> ("feat(arch): GDT/TSS with IST1 double-fault stack and
-                CS far-return reload") and commit <code>783912a</code> ("fix(arch): TSS descriptor
-                base bytes 24-31 and 32-63; label-based CS far return").
-                <a class="ref-back" href="#cite-9" aria-label="Return to citation 9">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-10">
-              <span class="ref-id">[10]</span>
-              <span>
-                Soliton: <code>kernel/arch/src/idt.rs</code> — <code>load_idt()</code> arms vector
-                8 with IST1 (<code>ist = 1</code>) and every other exception with IST0; the #DF
-                gate test asserts <code>entry.ist() == 1</code>.
-                <a class="ref-back" href="#cite-10" aria-label="Return to citation 10">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-11">
-              <span class="ref-id">[11]</span>
-              <span>
-                AMD, <em>AMD64 Architecture Programmer's Manual, Volume 2: System Programming</em>
-                (order number 24593) — long-mode segmentation and the TSS layout with 8-byte fields
-                at 4-mod-8 offsets.
-                <a href="https://developer.amd.com/resources/developer-guides-manuals/">developer.amd.com/apm</a>
-                <a class="ref-back" href="#cite-11" aria-label="Return to citation 11">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-12">
-              <span class="ref-id">[12]</span>
-              <span>
-                Limine Boot Protocol specification (<code>PROTOCOL.md</code>, base revision 3),
-                Limine repository — kernel mapping and handoff to higher-half
-                <code>_start</code>.
-                <a href="https://codeberg.org/Limine/Limine">codeberg.org/Limine/Limine</a>
-                <a class="ref-back" href="#cite-12" aria-label="Return to citation 12">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-13">
-              <span class="ref-id">[13]</span>
-              <span>
-                Soliton: <code>kernel/arch/src/main.rs</code> — <code>bring_up_m1_arch()</code>
-                steps 2-3 (IDT loaded before the GDT swap; arm, <code>lgdt</code>, CS reload,
-                <code>ltr</code>) and the serial markers at lines 186-209.
-                <a class="ref-back" href="#cite-13" aria-label="Return to citation 13">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-14">
-              <span class="ref-id">[14]</span>
-              <span>
-                Soliton: <code>tools/scripts/run.py</code> — <code>--smoke</code> headless boot
-                gate: watches the serial markers and exits 0/1 on the T3 landing tier.
-                <a class="ref-back" href="#cite-14" aria-label="Return to citation 14">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-15">
-              <span class="ref-id">[15]</span>
-              <span>
-                Soliton: <code>tools/xtask/src/lint.rs</code> — the
-                <code>percpu-and-determinism</code> lint: bare <code>static mut</code> forbidden in
-                kernel code.
-                <a class="ref-back" href="#cite-15" aria-label="Return to citation 15">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-16">
-              <span class="ref-id">[16]</span>
-              <span>
-                Soliton: <code>kernel/arch/src/limine.rs</code> — the <code>SyncCell</code>
-                pattern: <code>repr(transparent)</code> <code>UnsafeCell</code>,
-                <code>unsafe impl Sync</code>, raw <code>as_ptr</code>/<code>as_mut_ptr</code>
-                accessors.
-                <a class="ref-back" href="#cite-16" aria-label="Return to citation 16">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-17">
-              <span class="ref-id">[17]</span>
-              <span>
-                Soliton: <code>docs/plan/18-decisions.md</code> — the ADR convention that every
-                decision records the condition under which it would be reversed.
-                <a class="ref-back" href="#cite-17" aria-label="Return to citation 17">&hookleftarrow;</a>
-              </span>
+              <span>Soliton policy linter, <code>tools/xtask/src/lint.rs</code> — 6 lint families and 14 negative fixtures enforcing unsafe allow-list, zero <code>#![feature]</code>, layering, and per-CPU rules. <a class="ref-back" href="#cite-7" aria-label="Return to citation 7">&hookleftarrow;</a></span>
             </li>
           </ol>
         </section>
 
         <nav class="post-pager" aria-label="Entry navigation">
           <a class="pager-link" href="../01/index.html">
-            <span class="pager-dir">&larr; Part 0 · Tooling Foundations</span>
-            <span class="pager-title">Building a Best-in-Class Rust OS Development Environment</span>
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">01 — The Soliton Master Plan &amp; Curriculum</span>
           </a>
           <a class="pager-link is-next" href="../03/index.html">
-            <span class="pager-dir">Part 2 · Canonical Bits &rarr;</span>
-            <span class="pager-title">Canonical Bits: Four-Level Paging as Host-Testable Pure Logic</span>
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">03 — Building the Workshop: Toolchain, QEMU &amp; T0–T5</span>
           </a>
         </nav>
       </article>
 
-      <aside class="toc-rail" aria-label="Article contents">
+      <aside class="toc-rail" aria-label="Table of contents">
         <p class="toc-title">Contents</p>
         <ol class="toc-list">
-          <li><a href="#mandate"><span class="toc-n">01</span><span>The Mandate</span></a></li>
-          <li><a href="#state-of-art"><span class="toc-n">02</span><span>State of the Art</span></a></li>
-          <li><a href="#design"><span class="toc-n">03</span><span>The Design: Five Entries</span></a></li>
-          <li><a href="#method"><span class="toc-n">04</span><span>Spec, Host Bits, Guest Markers</span></a></li>
-          <li><a href="#const-statics"><span class="toc-n">05</span><span>Realization I: Const Statics</span></a></li>
-          <li><a href="#tss-layout"><span class="toc-n">06</span><span>Realization II: The TSS</span></a></li>
-          <li><a href="#cs-reload"><span class="toc-n">07</span><span>Realization III: CS Reload</span></a></li>
-          <li><a href="#verification"><span class="toc-n">08</span><span>Verification &amp; Comparison</span></a></li>
-          <li><a href="#tradeoffs"><span class="toc-n">09</span><span>Tradeoffs &amp; Reversals</span></a></li>
-          <li><a href="#verdict"><span class="toc-n">10</span><span>Sufficient or More?</span></a></li>
-          <li><a href="#references"><span class="toc-n">11</span><span>References</span></a></li>
+          <li><a href="#problem"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#bare-metal-rules"><span class="toc-n">02</span>Bare-Metal Demands</a></li>
+          <li><a href="#rust-vs-c-cpp"><span class="toc-n">03</span>Rust vs C vs C++</a></li>
+          <li><a href="#rust-pitfalls"><span class="toc-n">04</span>Six Bare-Metal Rust Rules</a></li>
+          <li><a href="#soliton-realization"><span class="toc-n">05</span>Real Soliton ABI Code</a></li>
+          <li><a href="#verdict"><span class="toc-n">06</span>Verdict, Checks &amp; Limits</a></li>
+          <li><a href="#glossary"><span class="toc-n">07</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">08</span>References</a></li>
         </ol>
         <div class="toc-foot">
-          <a href="#main">&uarr; Top of page</a>
+          <a href="../index.html">&larr; All entries</a>
         </div>
       </aside>
     </div>
@@ -1111,7 +716,7 @@
 
   <footer class="site-footer">
     <div class="shell footer-inner">
-      <span>Soliton OS · Entry 02</span>
+      <span>Soliton OS · Entry 02 · Foundations</span>
       <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
     </div>
   </footer>

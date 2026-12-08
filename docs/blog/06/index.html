@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>06 — The Global Descriptor Table, TSS, and Double-Fault Safety Net (gdt.rs) · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 06 · kernel/arch — Part 1 of 4</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 06 · kernel/arch — Part 1 of 4</p>
+      <h1>The Global Descriptor Table, TSS, and Double-Fault Safety Net (<code>gdt.rs</code>)</h1>
+      <p class="standfirst">
+        With x86-64 modes and boot handoff clear from Entries 04 and 05, we build our first
+        hardware table: Soliton's 7-entry GDT, 104-byte packed TSS, 16 KiB emergency double-fault
+        stack, and 8-CPU AP table banks — starting from a simple selector array and walking through
+        two real boot bugs caught on the way.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Milestone M1.2 · kernel/arch</span>
+        <span>26 min read</span>
+        <span class="meta-pill">Implemented &amp; Verified</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Owning Privilege Selectors and Emergency Stacks</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            In <a href="../04/index.html#p-2-4">Entry 04 (&para;2.4)</a> we saw that 64-bit Long
+            Mode stripped segmentation of its memory-translation job (handing that to 4-level
+            paging) while keeping the Global Descriptor Table (GDT) and Task State Segment (TSS)
+            for three load-bearing hardware jobs:
+          </p>
+          <ol>
+            <li>
+              <strong>Privilege &amp; 64-bit mode selection:</strong> Every code-segment reload
+              reads a descriptor's <code>DPL</code> (Ring 0 vs Ring 3), Present bit, and
+              <code>L=1</code> bit (keeping the CPU in 64-bit Long Mode instead of dropping into
+              32-bit compatibility mode).
+            </li>
+            <li>
+              <strong>Ring-3 to Ring-0 kernel stack handoff (<code>RSP0</code>):</strong> Whenever
+              a Ring-3 user program takes a hardware interrupt or page fault, the CPU reads
+              <code>RSP0</code> out of the active core's TSS so it never pushes kernel frames onto
+              an untrusted user stack!
+            </li>
+            <li>
+              <strong>The Double-Fault emergency stack (<code>IST1</code>):</strong> If Ring-0
+              code overflows its own stack and triggers a
+              <a class="term" href="#mn-1" id="t-mn-1">Double Fault (<code>#DF</code>)</a>, the
+              CPU reads <code>IST1</code> out of the TSS and switches onto a dedicated, known-good
+              16 KiB stack — turning an un-debuggable silent triple-fault reset into a clean serial
+              crash report (<a href="../05/index.html#p-3-3">Entry 05, &para;3.3</a>).<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+            </li>
+          </ol>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>Double Fault (#DF, vector 8)</strong> — a CPU
+            exception fired when a second fault occurs while hardware is still delivering an
+            earlier exception (such as a bad stack during <code>#PF</code>).
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term Double Fault">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            Our job in <code>kernel/arch/src/gdt.rs</code> is to replace Limine's temporary boot
+            table with our own permanent GDT and TSS on the bootstrap processor (BSP) — and give
+            each secondary core (AP) its own private GDT, TSS, and double-fault stack once SMP
+            brings up eight cores.
+          </p>
+        </section>
+
+        <!-- 02 · Simple toy model first -->
+        <section id="simple-model">
+          <h2><span class="sec-num">02</span>What Do We Need? Starting From a Simple Selector Mental Model</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Forget 64-bit bit-packing for thirty seconds and picture the GDT as an ordinary Rust
+            array of 8-byte slots: <code>let gdt: [u64; 7]</code>. A 16-bit
+            <a class="term" href="#mn-2" id="t-mn-2">segment selector</a> stored in
+            <code>CS</code>, <code>DS</code>, <code>SS</code>, or <code>TR</code> is simply a tiny
+            packed index into that array: bits <code>15..3</code> hold the slot number
+            <code>N</code>, bit <code>2</code> selects GDT (<code>0</code>) vs legacy LDT
+            (<code>1</code>), and bits <code>1..0</code> hold the Requested Privilege Level
+            (<code>RPL</code>, <code>0</code> for kernel or <code>3</code> for user).
+          </p>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>Segment selector</strong> — a 16-bit value
+            <code>(index &lt;&lt; 3) | RPL</code>. Because each slot is 8 bytes wide, shifting left
+            by 3 directly yields the byte offset inside the GDT!
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term segment selector">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            Check the arithmetic yourself! Because each normal descriptor is 8 bytes
+            (<code>2<sup>3</sup></code>), shifting slot index <code>N</code> left by 3 bits equals
+            <code>N &times; 8</code>:
+          </p>
+          <ul>
+            <li>Slot <code>0</code> (offset <code>0x00</code>): mandatory <strong>null</strong> entry (catches uninitialized zero selectors).</li>
+            <li>Slot <code>1</code> (<code>1 &lt;&lt; 3 | 0 = 0x08</code>): 64-bit <strong>kernel code</strong> (Ring 0, <code>L=1</code>).</li>
+            <li>Slot <code>2</code> (<code>2 &lt;&lt; 3 | 0 = 0x10</code>): <strong>kernel data</strong> (Ring 0, read/write).</li>
+            <li>Slots <code>3..4</code> (<code>3 &lt;&lt; 3 | 0 = 0x18</code>): <strong>64-bit TSS descriptor</strong> — spends <em>two</em> 8-byte slots (16 bytes total) because a 64-bit TSS address does not fit in a single 8-byte 1980s entry!</li>
+            <li>Slot <code>5</code> (<code>5 &lt;&lt; 3 | 3 = 0x2b</code>, base <code>0x28</code>): 64-bit <strong>user code</strong> (Ring 3, <code>L=1</code>).</li>
+            <li>Slot <code>6</code> (<code>6 &lt;&lt; 3 | 3 = 0x33</code>, base <code>0x30</code>): <strong>user data / stack</strong> (Ring 3, read/write).</li>
+          </ul>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 398" role="img" aria-labelledby="gdt-t gdt-d">
+                <title id="gdt-t">Soliton 7-entry GDT layout (64 bytes, 16-byte aligned) and 16-byte TSS descriptor byte breakdown</title>
+                <desc id="gdt-d">Seven 8-byte GDT slots (56 bytes plus 8 bytes alignment padding = 64 bytes): slot 0 null, slot 1 kernel code 0x08, slot 2 kernel data 0x10, slots 3 and 4 forming one 16-byte TSS descriptor at 0x18, slot 5 user code 0x28 (0x2b in Ring 3), and slot 6 user data 0x30 (0x33 in Ring 3). Below, the 16 bytes of the TSS descriptor highlight byte 7 (base bits 24 to 31) that the first draft dropped.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">SOLITON KERNEL GDT · 7 SLOTS (56 B + 8 B ALIGN PAD = 64 B · VERIFIED ON MAIN)</text>
+
+                <!-- 7 slots -->
+                <rect x="16" y="34" width="316" height="26" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="26" y="51" font-family="sans-serif" font-size="11.5" fill="#141413">slot 0 · null (mandatory zero)</text>
+                <text x="346" y="51" font-family="monospace" font-size="10.5" fill="#62625c">0x00</text>
+
+                <rect x="16" y="64" width="316" height="26" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="26" y="81" font-family="sans-serif" font-size="11.5" fill="#141413">slot 1 · kernel code · DPL=0, L=1 (0x9A)</text>
+                <text x="346" y="81" font-family="monospace" font-size="10.5" fill="#27536e">0x08</text>
+
+                <rect x="16" y="94" width="316" height="26" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="26" y="111" font-family="sans-serif" font-size="11.5" fill="#141413">slot 2 · kernel data · DPL=0, R/W (0x92)</text>
+                <text x="346" y="111" font-family="monospace" font-size="10.5" fill="#27536e">0x10</text>
+
+                <rect x="16" y="124" width="316" height="26" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="26" y="141" font-family="sans-serif" font-size="11.5" fill="#141413">slot 3 · TSS lower half (type 0x89)</text>
+                <text x="346" y="141" font-family="monospace" font-size="10.5" fill="#25563b">0x18</text>
+
+                <rect x="16" y="154" width="316" height="26" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="26" y="171" font-family="sans-serif" font-size="11.5" fill="#141413">slot 4 · TSS upper half (base 32..63)</text>
+                <text x="346" y="171" font-family="monospace" font-size="10.5" fill="#62625c">(part of 0x18)</text>
+
+                <rect x="16" y="184" width="316" height="26" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="26" y="201" font-family="sans-serif" font-size="11.5" fill="#141413">slot 5 · user code · DPL=3, L=1 (0xEA)</text>
+                <text x="346" y="201" font-family="monospace" font-size="10.5" fill="#5e4b27">0x28 | 3 = 0x2b</text>
+
+                <rect x="16" y="214" width="316" height="26" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="26" y="231" font-family="sans-serif" font-size="11.5" fill="#141413">slot 6 · user data · DPL=3, R/W (0xF2)</text>
+                <text x="346" y="231" font-family="monospace" font-size="10.5" fill="#5e4b27">0x30 | 3 = 0x33</text>
+
+                <!-- Bracket on TSS -->
+                <line x1="454" y1="126" x2="454" y2="178" stroke="#25563b" stroke-width="1.1" />
+                <line x1="446" y1="126" x2="454" y2="126" stroke="#25563b" stroke-width="1.1" />
+                <line x1="446" y1="178" x2="454" y2="178" stroke="#25563b" stroke-width="1.1" />
+                <text x="466" y="148" font-family="monospace" font-size="9.5" fill="#25563b">16-byte system descriptor</text>
+                <text x="466" y="164" font-family="monospace" font-size="9.5" fill="#25563b">loaded by ltr 0x18</text>
+
+                <!-- TSS 16-byte breakdown -->
+                <text x="16" y="268" font-family="monospace" font-size="10.5" fill="#3b3b38" letter-spacing="0.06em">SLOT 3 BYTES (LOWER 8 OF TSS DESCRIPTOR)</text>
+                <text x="404" y="268" font-family="monospace" font-size="10.5" fill="#3b3b38" letter-spacing="0.06em">SLOT 4 BYTES (UPPER 8)</text>
+
+                <rect x="16" y="278" width="84" height="30" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="58" y="297" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">0..1 lim</text>
+                <rect x="100" y="278" width="126" height="30" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="163" y="297" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">2..4 base[0..23]</text>
+                <rect x="226" y="278" width="54" height="30" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="253" y="297" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">5: 0x89</text>
+                <rect x="280" y="278" width="54" height="30" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="307" y="297" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#3b3b38">6: lim</text>
+                <rect x="334" y="278" width="58" height="30" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.3" />
+                <text x="363" y="297" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">7: 24..31</text>
+
+                <rect x="404" y="278" width="144" height="30" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="476" y="297" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">8..11: base[32..63]</text>
+                <rect x="548" y="278" width="116" height="30" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="606" y="297" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">12..15: zero</text>
+
+                <text x="16" y="334" font-family="sans-serif" font-size="10" fill="#3b3b38">Byte 5 = 0x89: Present, DPL 0, system bit 0, type 0x9 (Available 64-bit TSS; CPU flips to 0xB Busy on ltr).</text>
+                <text x="16" y="354" font-family="sans-serif" font-size="10" fill="#5e4b27">Byte 7 = base bits 24..31 — dropped in Soliton's first draft (Bug 1, Section 05); now pinned by host test.</text>
+                <text x="16" y="376" font-family="sans-serif" font-size="9.5" fill="#62625c">Early M1.2 booted with 5 slots (Ring 0 only); Ring-3 support appended slots 5 &amp; 6 without redesigning slots 0..4.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> Soliton's current 7-entry GDT and the scattered 64-bit base
+              encoding inside the 16-byte TSS descriptor.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · Why Soliton does it this way: history & state of the art -->
+        <section id="why-this-way">
+          <h2><span class="sec-num">03</span>Why Const Rust Tables and <code>SyncCell</code>? Comparing Real OSes</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Across mature x86-64 kernels, everyone converges on the same hardware shape — one GDT
+            and one TSS per CPU core, IST stacks for stack-destroying faults, and zero hardware
+            task switching (which AMD64 deleted). Where kernels differ is <em>ownership and
+            testability</em>:<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+          <ul>
+            <li>
+              <strong>Linux</strong> maps each core's GDT read-only inside its KPTI
+              <code>cpu_entry_area</code> alongside the TSS and IST stacks (<code>#DF</code>,
+              <code>#NMI</code>, <code>#MC</code>, <code>#DB</code>), loaded via
+              <code>load_fixmap_gdt()</code> and <code>load_TR_desc()</code>.
+            </li>
+            <li>
+              <strong>FreeBSD</strong> allocates per-CPU GDT/TSS structures and generates assembly
+              struct offsets via <code>genassym.c</code>.
+            </li>
+            <li>
+              <strong>The rust-osdev <code>x86_64</code> crate</strong> provides convenient runtime
+              builders (<code>GlobalDescriptorTable</code>, <code>TaskStateSegment</code>), but its
+              builders are not <code>const</code>, and it cannot enforce the exact
+              <code>lidt &rarr; lgdt &rarr; retfq &rarr; ltr</code> boot ordering.
+            </li>
+          </ul>
+
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            Soliton writes its own small <code>const</code>-constructed structs in
+            <code>kernel/arch/src/gdt.rs</code> for two reasons: (1) every descriptor bit, field
+            offset, and selector constant is verified by <strong>host unit tests</strong> before a
+            VM ever boots, and (2) zero hidden dependencies or runtime allocations touch early boot.
+          </p>
+        </section>
+
+        <!-- 04 · Real Soliton realization: TSS, Aligned wrapper, SyncCell & AP banks -->
+        <section id="real-code">
+          <h2><span class="sec-num">04</span>What Result We Build: Packed TSS, <code>.rodata</code> Protection, and 8-CPU Banks</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Look closely at the 104-byte 64-bit TSS specified by Intel SDM Vol. 3A §7.2 and AMD APM
+            Vol. 2 §12.2: the first field is a 4-byte <code>reserved: u32</code>, which forces
+            <strong>every single 8-byte pointer field (<code>RSP0..2</code> and
+            <code>IST1..7</code>) to sit at a 4-mod-8 byte offset</strong> (<code>RSP0</code> at
+            byte 4, <code>IST1</code> at byte 36)!<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+            If you write an ordinary <code>#[repr(C)]</code> Rust struct, the compiler inserts 4
+            bytes of alignment padding after <code>reserved</code>, sliding every stack pointer off
+            by 4 bytes and corrupting the CPU!
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 176" role="img" aria-labelledby="tss-t tss-d">
+                <title id="tss-t">104-byte packed TaskStateSegment64 wrapped in 112-byte 16-byte-aligned AlignedTaskStateSegment</title>
+                <desc id="tss-d">Horizontal memory strip showing byte offsets of TaskStateSegment64: 0..3 reserved (4 B), 4..27 RSP0..RSP2 (24 B, highlighting RSP0 at offset 4), 28..35 reserved2 (8 B), 36..91 IST1..IST7 (56 B, highlighting IST1 at offset 36 pointing to 16 KiB DoubleFaultStack top), 92..101 reserved (10 B), 102..103 iopb_offset = 104 (denying Ring-3 port I/O), followed by 8 bytes of outer alignment padding from AlignedTaskStateSegment (total 112 B, TSS_LIMIT = 111).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">64-BIT TASK STATE SEGMENT · 104 PACKED BYTES + 8-BYTE ALIGNMENT WRAPPER</text>
+
+                <rect x="16" y="38" width="38" height="50" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="35" y="59" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">res</text>
+                <text x="35" y="76" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">0..3</text>
+
+                <rect x="54" y="38" width="126" height="50" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="117" y="59" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">RSP0..2 (24 B)</text>
+                <text x="117" y="76" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#27536e">offset 4 (4 mod 8!)</text>
+
+                <rect x="180" y="38" width="44" height="50" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="202" y="59" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">res2</text>
+                <text x="202" y="76" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">28..35</text>
+
+                <rect x="224" y="38" width="212" height="50" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="330" y="59" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">IST1..IST7 (56 B) · IST1 = #DF stack top</text>
+                <text x="330" y="76" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">offset 36..91 (4 mod 8!)</text>
+
+                <rect x="436" y="38" width="54" height="50" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="463" y="59" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">res3,4</text>
+                <text x="463" y="76" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">92..101</text>
+
+                <rect x="490" y="38" width="96" height="50" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="538" y="59" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">iopb = 104</text>
+                <text x="538" y="76" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">102..103</text>
+
+                <rect x="586" y="38" width="78" height="50" fill="#ffffff" stroke="#b6b6ae" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="625" y="59" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">align pad</text>
+                <text x="625" y="76" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">104..111</text>
+
+                <text x="16" y="116" font-family="sans-serif" font-size="9.5" fill="#141413">Why two structs? Stable Rust forbids #[repr(C, packed, align(16))] on one type, so AlignedTaskStateSegment wraps the TSS.</text>
+                <text x="16" y="136" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Setting iopb_offset = 104 (past the real fields) denies any I/O permission bitmap &rarr; Ring 3 cannot touch I/O ports.</text>
+                <text x="16" y="156" font-family="monospace" font-size="9" fill="#62625c">Byte sum: 4 + 24 + 8 + 56 + 10 + 2 = 104 B packed; outer align(16) pads to 112 B (TSS_LIMIT = 111).</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> The exact 104-byte hardware TSS layout and its 112-byte
+              16-byte-aligned Rust wrapper.
+            </figcaption>
+          </figure>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            Now read Soliton's real <code>KernelGdt</code> and statics from
+            <code>kernel/arch/src/gdt.rs</code> — paying special attention to Note 03, one of the
+            subtlest bare-metal Rust traps you will ever encounter:<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/gdt.rs · lines 185–202 &amp; 247–265 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code><span class="tok-kw">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span class="tok-kw">#[repr(C, align(16))]</span>
+<span class="tok-kw">pub struct</span> <span class="tok-ty">KernelGdt</span> {<a class="code-mark" href="#cn-a1">01</a>
+    <span class="tok-kw">pub</span> null: <span class="tok-ty">SegmentDescriptor</span>,
+    <span class="tok-kw">pub</span> kernel_code: <span class="tok-ty">SegmentDescriptor</span>,
+    <span class="tok-kw">pub</span> kernel_data: <span class="tok-ty">SegmentDescriptor</span>,
+    <span class="tok-kw">pub</span> tss_lower: <span class="tok-ty">SegmentDescriptor</span>,
+    <span class="tok-kw">pub</span> tss_upper: <span class="tok-ty">SystemDescriptorUpper</span>,
+    <span class="tok-kw">pub</span> user_code: <span class="tok-ty">SegmentDescriptor</span>,<a class="code-mark" href="#cn-a2">02</a>
+    <span class="tok-kw">pub</span> user_data: <span class="tok-ty">SegmentDescriptor</span>,
+}
+
+<span class="tok-kw">pub static</span> <span class="tok-ty">DOUBLE_FAULT_STACK</span>: <span class="tok-ty">SyncCell</span>&lt;<span class="tok-ty">DoubleFaultStack</span>&gt; = <span class="tok-ty">SyncCell</span>::new(<span class="tok-ty">DoubleFaultStack</span> {<a class="code-mark" href="#cn-a3">03</a>
+    bytes: [<span class="tok-nu">0</span>; <span class="tok-ty">DOUBLE_FAULT_IST_SIZE</span>],
+});
+<span class="tok-kw">pub static</span> <span class="tok-ty">TASK_STATE_SEGMENT</span>: <span class="tok-ty">SyncCell</span>&lt;<span class="tok-ty">AlignedTaskStateSegment</span>&gt; =
+    <span class="tok-ty">SyncCell</span>::new(<span class="tok-ty">AlignedTaskStateSegment</span>(<span class="tok-ty">TaskStateSegment64</span>::zeroed()));
+<span class="tok-kw">pub static</span> <span class="tok-ty">GLOBAL_DESCRIPTOR_TABLE</span>: <span class="tok-ty">SyncCell</span>&lt;<span class="tok-ty">KernelGdt</span>&gt; =
+    <span class="tok-ty">SyncCell</span>::new(<span class="tok-ty">KernelGdt</span>::new(<span class="tok-nu">0</span>, <span class="tok-ty">TSS_LIMIT</span>));</code></pre>
+            <ol class="code-notes">
+              <li id="cn-a1">
+                <span class="note-num">01</span>
+                <span>Seven 8-byte slots (56 bytes) rounded to 16-byte alignment = 64 bytes (`byte_len() = 63`). Const-initialized with base 0 because Rust const eval cannot cast a static's runtime address to <code>u64</code>; <code>arm_bsp_tables()</code> fills in the real TSS address right before <code>lgdt</code>.</span>
+              </li>
+              <li id="cn-a2">
+                <span class="note-num">02</span>
+                <span>User code (<code>0x28 | 3 = 0x2b</code>) and user data (<code>0x30 | 3 = 0x33</code>) were added cleanly when Ring-3 guests landed on <code>main</code> — ordered back-to-back to satisfy <code>syscall</code>/<code>sysret</code>'s <code>STAR</code> register contract.</span>
+              </li>
+              <li id="cn-a3">
+                <span class="note-num">03</span>
+                <span><strong>Crucial bare-metal Rust lesson:</strong> even though Rust code never writes to <code>DOUBLE_FAULT_STACK</code>, the <em>CPU hardware</em> pushes exception frames onto it! Without <code>SyncCell</code> (<code>UnsafeCell</code>), LLVM promotes a zeroed immutable static into read-only <code>.rodata</code> — turning the very first real <code>#DF</code> into a page fault and instant triple fault!</span>
+              </li>
+            </ol>
+          </figure>
+
+          <p id="p-4-3">
+            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
+            <strong>Scaling to 8 CPU cores (SMP banks):</strong> On a multicore machine, two cores
+            cannot share one TSS — otherwise simultaneous interrupts on Core 0 and Core 1 would
+            overwrite each other's emergency stack, and each AP needs its own <code>RSP0</code> when
+            hosting Ring-3 guests. On current <code>main</code>, <code>gdt.rs</code> declares
+            per-AP static banks of size <code>MAX_AP_BANKS = 8</code>
+            (<code>AP_GLOBAL_DESCRIPTOR_TABLE</code>, <code>AP_TASK_STATE_SEGMENT</code>,
+            <code>AP_DOUBLE_FAULT_STACK</code>), armed per core by
+            <code>arm_ap_tables(slot, rsp0)</code>. Why 8 banks instead of 64? Do the math:
+            <code>64 &times; 16 KiB = 1 MiB</code> of static <code>.bss</code> would eat half of
+            Soliton's hard <strong>2 MiB</strong> <code>minimal</code> kernel budget! Dynamic
+            per-CPU allocation replaces the static bank once the heap expands in later milestones.
+          </p>
+        </section>
+
+        <!-- 05 · Two real boot bugs caught and fixed -->
+        <section id="two-bugs">
+          <h2><span class="sec-num">05</span>Two Real Bugs Caught in Bringing Up <code>gdt.rs</code></h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Nothing teaches systems engineering better than real postmortems from the repository's
+            own git history. Loading the GDT produced two classic bugs in commit <code>ba1c9be</code>
+            (both fixed in <code>783912a</code>):
+          </p>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            <strong>Bug 1 — Silently zeroing TSS base byte 7 &amp; upper-half truncation:</strong>
+            The first draft of <code>SegmentDescriptor::tss64(base, len)</code> ended its bitwise
+            OR chain at bit 48, forgetting <code>(((base &gt;&gt; 24) &amp; 0xff) &lt;&lt; 56)</code>
+            (byte 7 = base bits <code>24..31</code>), and <code>SystemDescriptorUpper</code> masked
+            bits <code>32..63</code> to only 24 bits! Because Soliton lives in the higher half
+            (<code>0xffff_ffff_8000_0000</code>), <code>ltr</code> loaded a corrupted base pointing
+            nowhere — and boot died without a message until we added
+            <code>tss_descriptor_encodes_base_limit_and_type</code> to pin every single byte!
+          </p>
+
+          <p id="p-5-3">
+            <a class="p-num" href="#p-5-3" aria-label="Link to paragraph 5.3">&para;5.3</a>
+            <strong>Bug 2 — Optimizer-inlined <code>retfq</code> jumping to garbage:</strong> On
+            x86-64, you cannot write <code>mov cs, 0x08</code> — the CPU only reloads
+            <code>CS</code> through a far jump or a <a class="term is-long" href="#g-far-return" id="t-g-far-return">far return (<code>retfq</code>)</a>.
+            An early draft tried to pop the Rust caller's return address off <code>[rsp]</code> and
+            feed it to <code>retfq</code>. In debug builds that happened to work; the moment
+            LLVM inlined the helper in release builds, <code>[rsp]</code> no longer held a return
+            address and <code>retfq</code> jumped straight into garbage! Here is the rock-solid
+            inline-safe fix shipped in <code>gdt.rs</code> today:
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/gdt.rs · lines 458–479 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code><span class="tok-kw">pub unsafe fn</span> reload_cs_and_load_data_selectors() {
+    <span class="tok-kw">unsafe</span> {
+        core::arch::asm!(
+            <span class="tok-st">"push {code}"</span>,<a class="code-mark" href="#cn-b1">01</a>
+            <span class="tok-st">"lea {tmp}, [rip + 2f]"</span>,<a class="code-mark" href="#cn-b2">02</a>
+            <span class="tok-st">"push {tmp}"</span>,
+            <span class="tok-st">"retfq"</span>,
+            <span class="tok-st">"2:"</span>,
+            <span class="tok-st">"mov ds, {data:x}"</span>,<a class="code-mark" href="#cn-b3">03</a>
+            <span class="tok-st">"mov es, {data:x}"</span>,
+            <span class="tok-st">"mov ss, {data:x}"</span>,
+            code = <span class="tok-kw">in</span>(reg) <span class="tok-ty">u64</span>::from(<span class="tok-ty">KERNEL_CODE_SELECTOR</span>),
+            tmp = <span class="tok-kw">out</span>(reg) _,
+            data = <span class="tok-kw">in</span>(reg) <span class="tok-ty">KERNEL_DATA_SELECTOR</span>,
+        );
+    }
+}</code></pre>
+            <ol class="code-notes">
+              <li id="cn-b1">
+                <span class="note-num">01</span>
+                <span><code>retfq</code> pops <code>RIP</code> first, then <code>CS</code> — so we push the 64-bit padded code selector (<code>0x08</code>) first, then the target address second.</span>
+              </li>
+              <li id="cn-b2">
+                <span class="note-num">02</span>
+                <span><code>lea {tmp}, [rip + 2f]</code> computes the exact RIP-relative address of the numeric local label <code>2:</code> right inside the same <code>asm!</code> block — completely immune to inlining, code motion, or multiple instantiations!</span>
+              </li>
+              <li id="cn-b3">
+                <span class="note-num">03</span>
+                <span>Once execution lands on <code>2:</code> with our new <code>CS = 0x08</code>, reloading <code>DS</code>, <code>ES</code>, and <code>SS</code> with <code>0x10</code> clears Limine's stale cached descriptors. Notice <code>nomem</code> is intentionally omitted because <code>push</code>/<code>retfq</code> touch stack memory.</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 06 · Verification & completeness -->
+        <section id="check-and-complete">
+          <h2><span class="sec-num">06</span>How We Check It &amp; How We Know It Is Complete</h2>
+          <p id="p-6-1">
+            <a class="p-num" href="#p-6-1" aria-label="Link to paragraph 6.1">&para;6.1</a>
+            Verification splits cleanly between host and guest:
+          </p>
+          <ol>
+            <li>
+              <strong>Host byte proof (<code>cargo nextest run -p sol-arch gdt::</code>):</strong>
+              <strong>9 unit tests</strong> verify selector-to-slot identities
+              (<code>0x08</code>/<code>0x10</code>/<code>0x18</code>/<code>0x2b</code>/<code>0x33</code>),
+              kernel &amp; user access bytes (<code>0x9A</code>, <code>0x92</code>,
+              <code>0xEA</code>, <code>0xF2</code>), every byte of the 16-byte TSS descriptor
+              including byte 7, exact 104-byte packed TSS offsets (`RSP0` @ 4, `IST1` @ 36,
+              `iopb_offset` @ 102), and 16-byte alignment of the GDT and TSS wrappers.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
+            </li>
+            <li>
+              <strong>Live QEMU/KVM sequence proof (<code>python3 -I tools/scripts/run.py --smoke</code>):</strong>
+              COM1 prints <code>arch: tables armed</code> &rarr; <code>arch: lgdt ok</code> &rarr;
+              <code>arch: cs+data ok</code> &rarr; <code>arch: gdt+cs+tr ok</code>, followed in the
+              8-vCPU T3 gate by all 7 APs arming their own per-CPU GDT/TSS/<code>RSP0</code> banks
+              and running Ring-3 guests without faulting.
+            </li>
+          </ol>
+
+          <p id="p-6-2">
+            <a class="p-num" href="#p-6-2" aria-label="Link to paragraph 6.2">&para;6.2</a>
+            <strong>Honest limits &amp; reversal conditions:</strong> Two known limitations stay
+            explicit: (1) <code>DOUBLE_FAULT_STACK</code> is currently guard-free (no unmapped
+            guard page below its 16 KiB buffer yet), and (2) the static <code>MAX_AP_BANKS = 8</code>
+            cap will switch to frame-allocated per-CPU GDT/TSS pages once Soliton boots on
+            &gt; 8-core hardware. Also note one minor stale doc comment in
+            <code>gdt.rs:138</code> saying <code>rsp</code> is unused — <code>RSP0</code> is now
+            actively armed on both BSP and APs for Ring-3 transitions! Next, if you have not read
+            it yet, continue to <a href="../07/index.html">Entry 07 (Four-Level Paging)</a>.
+          </p>
+        </section>
+
+        <!-- 07 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">07</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-far-return">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Far Return (<code>retfq</code>) to Reload <code>CS</code></strong> — Every
+                segment register has a <em>hidden descriptor cache</em> inside the CPU core so the
+                processor does not have to re-read the GDT in RAM on every instruction fetch.
+                Executing <code>lgdt</code> updates only the <code>GDTR</code> pointer; it does
+                <em>not</em> refresh the hidden cache of <code>CS</code>! Because x86-64 forbids
+                <code>mov cs, ax</code> (and lacks an immediate 64-bit far-jump encoding), kernels
+                synthesize a 2-qword far-call stack frame (<code>[CS_selector, target_RIP]</code>)
+                and execute <code>retfq</code> ("return far, 64-bit"). The CPU atomically pops
+                <code>RIP</code> and <code>CS</code>, reads slot <code>1</code> from the newly
+                loaded GDT into <code>CS</code>'s hidden cache, and resumes at the next line!
+                <a class="ref-back" href="#t-g-far-return" aria-label="Return to term far return">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 08 · References -->
+        <section id="references">
+          <h2><span class="sec-num">08</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Intel SDM Vol. 3A §3.2–3.5 (Descriptors &amp; Selectors), §6.14.5 (Interrupt Stack Table), and §7.2.3 (TSS in 64-Bit Mode). <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Linux <code>arch/x86/kernel/cpu/common.c</code> (<code>cpu_entry_area</code>), FreeBSD <code>sys/amd64/amd64/genassym.c</code>, and rust-osdev <code>x86_64</code> crate — comparative GDT/TSS ownership patterns. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>AMD64 Architecture Programmer's Manual Vol. 2 §12.2.5 "64-Bit Task-State Segment" — 104-byte layout and 4-mod-8 alignment of <code>RSP0..2</code> and <code>IST1..7</code>. <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>Soliton repository, <code>kernel/arch/src/gdt.rs</code> (680 LOC, 9 host tests; bug fixes in commit <code>783912a</code>; AP guest <code>RSP0</code> preconditions in <code>a216031</code>). <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../05/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">05 — x86-64 Foundations, Part 2: How Structures Connect</span>
+          </a>
+          <a class="pager-link is-next" href="../07/index.html">
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">07 — Virtual Memory and Four-Level Paging (paging.rs)</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#simple-model"><span class="toc-n">02</span>Selectors &amp; 7-Slot Table</a></li>
+          <li><a href="#why-this-way"><span class="toc-n">03</span>Why Const Rust &amp; SyncCell?</a></li>
+          <li><a href="#real-code"><span class="toc-n">04</span>TSS, .rodata &amp; AP Banks</a></li>
+          <li><a href="#two-bugs"><span class="toc-n">05</span>Two Real Caught Bugs</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">06</span>Checks, Limits &amp; Reversal</a></li>
+          <li><a href="#glossary"><span class="toc-n">07</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">08</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 06 · kernel/arch Part 1</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>

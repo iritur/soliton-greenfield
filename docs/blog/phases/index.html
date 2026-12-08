@@ -126,14 +126,17 @@
             <article class="milestone-card is-now">
               <div class="milestone-top">
                 <h3 class="milestone-title"><span class="milestone-code">Phase II</span>Capability Kernel &amp; Isolation</h3>
-                <span class="milestone-meta"><span>M1</span><span class="status-tag is-now">Active · 4/8 landed</span></span>
+                <span class="milestone-meta"><span>M1</span><span class="status-tag is-now">Active · M1.1–1.4 + SMP live</span></span>
               </div>
               <p>
                 Brings up the generated capability ABI, per-CPU scheduler and memory objects,
                 lockless SPSC hot-path rings, and isolated virtio components backed by 11 negative
-                escape boots and weak-memory litmus verification. Landed: wave 1 (ABI tables, arch
-                BSP bring-up, EEVDF scheduler/memory) and both M1.3 waves (object model, dispatcher,
-                IPC kinds, ADR-028 escape suite); efficiency gates open.
+                escape boots and weak-memory litmus verification. Landed on <code>main</code>:
+                ABI + 4 Kani proofs, 8-vCPU SMP + AP guest preconditions, all 11 Ring-3 ADR-028
+                negative boots and 22 syscalls, multi-task Ring-3 EEVDF/BORE + buddy frames,
+                <code>loom</code>/<code>Miri</code>/<code>herd7</code> ring checks, and laptop
+                syscall (0.24&times;) / IPC (0.40&times;) baselines; reference-VM claims and M1.5–1.8
+                ahead.
               </p>
             </article>
 
@@ -197,22 +200,25 @@
                 </tr>
                 <tr>
                   <td class="num"><strong>II</strong> (M1)</td>
-                  <td class="num">Partial — cap escapes + mutation gates + boot markers live; litmus/sim/Kani land with 1.7</td>
+                  <td class="num">Active — 11 Ring-3 escapes, 8-vCPU SMP, loom/Miri/herd7 &amp; 4 Kani proofs live in T2–T4</td>
                   <td><code>Miri</code> Tree Borrows, <code>herd7</code> + <code>loom</code>, hostile-peer rings, <code>tools/sim</code> DST, 11 cap escapes, <code>lockdep</code>, <code>Kani</code>, <code>gungraun</code>.</td>
                   <td>Verus, IDL ABI fuzzer, HIL, UI E2E.</td>
                 </tr>
                 <tr>
                   <td class="num"><strong>III</strong> (M2)</td>
+                  <td class="num">Planned (M2)</td>
                   <td><code>Labgrid</code> bare-metal HIL, RedoxFS 1,000 power cuts, VT-d fault boots, 100× driver-kill soak, <code>debug-kasan</code>, <code>cargo-fuzz</code>, <code>cargo-vet</code>.</td>
                   <td>Verus, UI goldens, HDR/audio.</td>
                 </tr>
                 <tr>
                   <td class="num"><strong>IV</strong> (M3–M4)</td>
+                  <td class="num">Planned (M3–M4)</td>
                   <td>Pixel goldens (&Delta; &le; 2 / 1%), zero-idle-wakeup, byte-identical images, 50-cut update test, signed-boot bit-flip, Wasm escapes, CTF compat, 120 Hz/HDR HIL.</td>
                   <td>Verus, self-hosting CI, IDL ABI fuzzer.</td>
                 </tr>
                 <tr>
                   <td class="num"><strong>V</strong> (M5)</td>
+                  <td class="num">Planned (M5)</td>
                   <td><code>Verus</code> dual-CI stats, <code>RustMC</code>/<code>GenMC</code>, IDL ABI fuzzer, Ref B suspend/resume HIL, hardening cost table, T5 release gate.</td>
                   <td>Post-1.0 (ARM64/RISC-V, bare-metal GPU 3D).</td>
                 </tr>

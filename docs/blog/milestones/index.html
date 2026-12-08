@@ -36,7 +36,7 @@
     </div>
 
     <header class="article-header is-wide">
-      <p class="eyebrow">Work Progress · Snapshot 2026-12-05</p>
+      <p class="eyebrow">Work Progress · Snapshot 2026-12-08</p>
       <h1>Milestones &amp; Progress</h1>
       <p class="standfirst">
         A quiet, single-glance map of what is built and verified, where development stands today,
@@ -54,7 +54,7 @@
       <div class="stat-cell">
         <span class="stat-label">Where We Are</span>
         <span class="stat-value is-accent">M1 · Kernel</span>
-        <span class="stat-sub">M0 5/6 done · M1.3 wave 2 merged · M1 gates pending</span>
+        <span class="stat-sub">M0 5/6 done · M1.1–1.4 + 8-CPU SMP + 11 escapes landed</span>
       </div>
       <div class="stat-cell">
         <span class="stat-label">Research &amp; Plan</span>
@@ -63,13 +63,13 @@
       </div>
       <div class="stat-cell">
         <span class="stat-label">Dev &amp; Gate Suite</span>
-        <span class="stat-value">24 / 24</span>
-        <span class="stat-sub">T2 green · 15 no_skip guards · doctor 43/43</span>
+        <span class="stat-value">T3 · 40 / 40</span>
+        <span class="stat-sub">T2 27–30 · T4 43 · 15 no_skip · doctor 43/43</span>
       </div>
       <div class="stat-cell">
-        <span class="stat-label">Ahead (M0 &rarr; M5)</span>
-        <span class="stat-value">290–465 d</span>
-        <span class="stat-sub">Estimated active days to 1.0</span>
+        <span class="stat-label">Early Laptop Ratios</span>
+        <span class="stat-value">0.24&times; / 0.40&times;</span>
+        <span class="stat-sub">Syscall / IPC vs Linux (pre-Ref-VM, &lt; 2&times; gate)</span>
       </div>
     </section>
 
@@ -236,45 +236,49 @@
                 (<code>vello_cpu</code> behind a command-stream trait), the <code>M0 ok</code>
                 UEFI boot gate, and three-profile boots on every T3 run. The one open M0 gate is
                 skill eval Round 1 (M0.6); the VMware and reference-hardware boot checks are
-                human gates. M1 wave 1 merged (<code>sol-abi</code> wire/syscalls/rights,
-                <code>sol-arch</code> BSP bring-up, EEVDF <code>sol-sched</code>/<code>sol-mem</code>,
-                the <code>M1 abi ok</code> boot gate), and both M1.3 waves merged: the kernel
-                object model, wrap-safe handle table, syscall dispatcher, IPC object kinds
-                (channels, ports, events, futexes, ring adoption), and the ADR-028 ten-escape
-                negative suite — with both review findings fixed (transferred-lineage revoke,
-                self-pin cycle). Kernel posts: <a href="../02/index.html">Entries 02–05</a>.
+                human gates. On <code>main</code> (<code>324afb4</code>), M1.1–M1.4 core bring-up
+                is live in QEMU/KVM: all 22 declared syscalls dispatch, all 11 ADR-028 Ring-3
+                negative escape boots pass (<code>M1 boots ok</code>), 8-vCPU SMP boots with
+                per-AP timers/IPIs and AP guest preconditions (<code>RSP0</code>, syscall MSRs),
+                multi-task Ring-3 EEVDF/BORE scheduling runs on buddy-backed frames, and early
+                laptop-host comparisons record syscall refusal at 0.24&times; Linux
+                <code>getpid</code> and crossed-port IPC ping-pong at 0.40&times; a pinned Linux
+                pipe (sanctioned reference-VM claim and scheduler p99 tail still ahead).
+                Foundations &amp; kernel tutorials:
+                <a href="../01/index.html">Entries 01–05</a> and
+                <a href="../06/index.html">Entries 06–09</a>.
               </p>
 
               <ol class="wp-list">
-                <li class="wp-row is-now">
+                <li class="wp-row is-done">
                   <span class="wp-id">1.3</span>
                   <span>
-                    <span class="wp-title">Core Objects, Handles &amp; IPC — Waves 1 + 2 Merged</span>
-                    <span class="wp-desc">Object model, generations, dispatcher, channels/ports/events/futex, ring adoption, ten-escape suite (host), <code>M1 core ok</code> gate. Open: threads, processes, jobs; guest negative boots.</span>
+                    <span class="wp-title">Core Objects, Handles, IPC &amp; 11 Ring-3 Escape Boots — Exited</span>
+                    <span class="wp-desc">All 22 declared syscalls live (empty stub ledger), per-process address spaces, <code>syscall</code>/<code>sysretq</code> + SMEP/SMAP/NXE, all 11 ADR-028 negative boots T3-gated (<code>M1 boots ok</code>).</span>
                   </span>
-                  <span class="status-tag is-now">Finishing</span>
+                  <span class="status-tag is-done">Exited</span>
                 </li>
-                <li class="wp-row">
+                <li class="wp-row is-done">
                   <span class="wp-id">1.1</span>
                   <span>
-                    <span class="wp-title">ABI &amp; Diagnostics Core — Landed</span>
-                    <span class="wp-desc">Wire/syscall/rights tables generated and boot-asserted (<code>M1 abi ok</code>, T3), 8-byte <code>SolError</code> const-pinned. Gate open: diag latency budgets (&le; 2 ns off / &le; 50 ns on).</span>
+                    <span class="wp-title">ABI &amp; Diagnostics Core — Exited</span>
+                    <span class="wp-desc">Wire/syscall/rights tables generated and boot-asserted (<code>M1 abi ok</code>, T3), 8-byte <code>SolError</code> const-pinned, 4 Kani universal proofs in <code>kernel/abi/src/kani_proofs.rs</code>.</span>
                   </span>
-                  <span class="status-tag is-now">Gate Open</span>
+                  <span class="status-tag is-done">Exited</span>
                 </li>
-                <li class="wp-row">
+                <li class="wp-row is-now">
                   <span class="wp-id">1.2</span>
                   <span>
-                    <span class="wp-title">Arch Bring-Up — Landed</span>
-                    <span class="wp-desc">GDT/TSS, full IDT, paging logic, LAPIC, per-CPU GS, TSC (<a href="../02/index.html">Entries 02–05</a>). Gate open: eight cores each running their own timer and IPI loop.</span>
+                    <span class="wp-title">Arch Bring-Up &amp; 8-Core SMP — Landed</span>
+                    <span class="wp-desc">7-entry GDT/TSS + 8 AP banks, 256-gate IDT (incl. <code>0x50</code> IPI), paging, LAPIC, 8-vCPU SMP boot (<code>arch: smp ok</code>), AP guest preconditions (<a href="../06/index.html">Entries 06–09</a>). Open: AP guest execution polish.</span>
                   </span>
-                  <span class="status-tag is-now">Gate Open</span>
+                  <span class="status-tag is-now">Active</span>
                 </li>
-                <li class="wp-row">
+                <li class="wp-row is-now">
                   <span class="wp-id">1.4</span>
                   <span>
-                    <span class="wp-title">Scheduler &amp; Memory — Landed</span>
-                    <span class="wp-desc">EEVDF with per-CPU queues, buddy/caches hardened, accounts bound to owners. Gate open: schbench-style tail budget on the reference VM.</span>
+                    <span class="wp-title">Scheduler &amp; Memory — Ring-3 Integrated</span>
+                    <span class="wp-desc">Multi-task Ring-3 EEVDF + BORE burst + buddy-backed <code>MemArena</code> live in guest wave; laptop IPC 0.40&times; Linux pipe. Gate open: scheduler p99 tail on reference VM.</span>
                   </span>
                   <span class="status-tag is-now">Gate Open</span>
                 </li>
