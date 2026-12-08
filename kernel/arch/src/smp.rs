@@ -628,8 +628,10 @@ pub unsafe fn bsp_bring_up(hhdm: u64) -> Result<SmpReport, &'static str> {
         unsafe {
             ptr::write_volatile(&raw const (*info).extra_argument as *mut u64, slot as u64);
         }
-        let entry_addr = ap_entry as usize as u64;
-        let published = &raw const (*info).goto_address;
+        let entry_addr = ap_entry as *const () as usize as u64;
+        // SAFETY: `info` is a non-null Limine-populated `MpInfo` alive for the
+        // kernel's lifetime; taking the address of `goto_address` does not read it.
+        let published = unsafe { &raw const (*info).goto_address };
         // SAFETY: the protocol's wake handshake — an atomic release store
         // to `goto_address`; the parked AP reads it with acquire semantics
         // in bootloader code and jumps. The field is 8-byte aligned and
@@ -700,7 +702,7 @@ pub unsafe fn bsp_bring_up(hhdm: u64) -> Result<SmpReport, &'static str> {
 /// every boot-time write the APs' interrupt handlers could race with.
 #[cfg(target_os = "none")]
 pub unsafe fn release_and_collect() -> Result<SmpReport, &'static str> {
-    let mut report = {
+    let report = {
         // SAFETY: exclusive boot read of the stored bring-up report.
         let stored = unsafe { ptr::read_volatile(STORED_REPORT.as_ptr()) };
         stored.ok_or("the SMP bring-up report was never stored")?
@@ -760,7 +762,6 @@ pub unsafe fn release_and_collect() -> Result<SmpReport, &'static str> {
 /// boot log stays a fixture.
 #[cfg(target_os = "none")]
 fn stage_timeout(slot: usize, reached: u8, what: &'static str) -> &'static str {
-    use crate::serial::PortIo as _;
     use crate::serial::{COM1_PORT, UART_PORT_LEN, Uart16550, X86PortRange};
     use core::fmt::Write as _;
     // The AP's bank carries the diagnosis: reserved[1] = the directed IPI
@@ -981,75 +982,82 @@ extern "sysv64" fn ap_main(slot: usize, top: u64, info: &'static MpInfo) -> ! {
 
     // This CPU's LAPIC: enable, then arm the periodic timer whose ticks are
     // the bring-up evidence.
-    //
-    // SAFETY: ring 0; the window was mapped on the BSP through the shared
-    // page tables this AP runs on.
+    let Ok(self_id) = apic::cpu_enable(hhdm) else {
+        ap_fail(slot, "AP LAPIC enable failed");
+    };
+    // The AP's own LAPIC id, for the BSP's evidence timeout: the bank
+    // records what this physical LAPIC reports, versus what Limine's
+    // MP table claimed and what the directed IPI addressed.
+    let bank0 = (&raw const AP_PER_CPU[slot]) as *mut KernelPerCpu;
+    // SAFETY: this AP's own bank.
     unsafe {
-        let Ok(self_id) = apic::cpu_enable(hhdm) else {
-            ap_fail(slot, "AP LAPIC enable failed");
-        };
-        // The AP's own LAPIC id, for the BSP's evidence timeout: the bank
-        // records what this physical LAPIC reports, versus what Limine's
-        // MP table claimed and what the directed IPI addressed.
-        let bank0 = (&raw const AP_PER_CPU[slot]) as *mut KernelPerCpu;
-        // SAFETY: this AP's own bank.
-        unsafe {
-            (*bank0).reserved[2] = u64::from(self_id);
-        }
-        let Ok(_) = with_current_cpu_lapic(hhdm, |lapic| {
+        (*bank0).reserved[2] = u64::from(self_id);
+    }
+    // SAFETY: ring 0; the LAPIC window is mapped and exclusive to this CPU.
+    let Ok(_) = (unsafe {
+        with_current_cpu_lapic(hhdm, |lapic| {
             lapic.arm_timer_periodic(LAPIC_TIMER_VECTOR, TIMER_PERIOD_COUNT);
             Ok(())
-        }) else {
-            ap_fail(slot, "AP LAPIC timer arm failed");
-        };
-        record_stage(slot, stage::LAPIC);
+        })
+    }) else {
+        ap_fail(slot, "AP LAPIC timer arm failed");
+    };
+    record_stage(slot, stage::LAPIC);
 
-        // The kernel's IDT is shared; only this CPU's IDTR needs arming.
+    // The kernel's IDT is shared; only this CPU's IDTR needs arming.
+    // SAFETY: ring 0; the shared IDT static stays mapped for the kernel lifetime.
+    unsafe {
         idt::load_idt_register();
-        record_stage(slot, stage::IDT);
+    }
+    record_stage(slot, stage::IDT);
 
-        // Publish readiness with IF still CLEAR: the BSP's bounded waits
-        // see the AP alive while it holds. Interrupts enable only at the
-        // go signal — a tick landing during the BSP's boot-time writes
-        // races them, and the race was observed as a not-present fault in
-        // the BSP's pool-init copy.
-        READY[slot].store(
-            SLOT_LAPIC_ID[slot].load(Ordering::Relaxed) + 1,
-            Ordering::Release,
-        );
-        record_stage(slot, stage::HOLDING);
+    // Publish readiness with IF still CLEAR: the BSP's bounded waits
+    // see the AP alive while it holds. Interrupts enable only at the
+    // go signal — a tick landing during the BSP's boot-time writes
+    // races them, and the race was observed as a not-present fault in
+    // the BSP's pool-init copy.
+    READY[slot].store(
+        SLOT_LAPIC_ID[slot].load(Ordering::Relaxed) + 1,
+        Ordering::Release,
+    );
+    record_stage(slot, stage::HOLDING);
 
-        // Hold: interrupts stay disabled until the BSP releases the APs.
-        // While holding, sample this LAPIC's IRR for the directed vector:
-        // a pending-but-unserved IPI is a delivery-side finding, and the
-        // bank records it for the BSP's timeout line.
-        loop {
-            if SMP_GO.load(Ordering::Acquire) == 1 {
-                break;
-            }
-            let pending = irr_has(hhdm, LAPIC_IPI_VECTOR);
-            let bank = (&raw const AP_PER_CPU[slot]) as *mut KernelPerCpu;
-            // SAFETY: this AP's own bank.
-            unsafe {
-                (*bank).reserved[1] = pending as u64;
-            }
-            core::hint::spin_loop();
+    // Hold: interrupts stay disabled until the BSP releases the APs.
+    // While holding, sample this LAPIC's IRR for the directed vector:
+    // a pending-but-unserved IPI is a delivery-side finding, and the
+    // bank records it for the BSP's timeout line.
+    loop {
+        if SMP_GO.load(Ordering::Acquire) == 1 {
+            break;
         }
+        let pending = irr_has(hhdm, LAPIC_IPI_VECTOR);
+        let bank = (&raw const AP_PER_CPU[slot]) as *mut KernelPerCpu;
+        // SAFETY: this AP's own bank.
+        unsafe {
+            (*bank).reserved[1] = pending as u64;
+        }
+        core::hint::spin_loop();
+    }
+    // SAFETY: ring 0; IDT and per-CPU LAPIC/GDT/TSS are armed above.
+    unsafe {
         core::arch::asm!("sti", options(nomem, nostack));
-        record_stage(slot, stage::LIVE);
+    }
+    record_stage(slot, stage::LIVE);
 
-        // The bin's idle loop takes over if installed (APs hosting
-        // guests): it posts work via the mailbox and resumes tasks on
-        // this CPU. Uninstalled, the AP parks as the SMP slice left it.
-        let addr = AP_IDLE_ENTRY.load(Ordering::Acquire);
-        if addr != 0 {
-            // SAFETY: the installer wrote a valid bin-owned fn address.
-            let hook: extern "sysv64" fn(usize) -> ! = unsafe { core::mem::transmute(addr) };
-            hook(slot);
-        }
-        // Park: the timer and the directed IPI are serviced by the IDT on
-        // this stack; no AP work exists for this build.
-        loop {
+    // The bin's idle loop takes over if installed (APs hosting
+    // guests): it posts work via the mailbox and resumes tasks on
+    // this CPU. Uninstalled, the AP parks as the SMP slice left it.
+    let addr = AP_IDLE_ENTRY.load(Ordering::Acquire);
+    if addr != 0 {
+        // SAFETY: the installer wrote a valid bin-owned fn address.
+        let hook: extern "sysv64" fn(usize) -> ! = unsafe { core::mem::transmute(addr) };
+        hook(slot);
+    }
+    // Park: the timer and the directed IPI are serviced by the IDT on
+    // this stack; no AP work exists for this build.
+    loop {
+        // SAFETY: ring 0 idle halt with interrupts enabled.
+        unsafe {
             core::arch::asm!("hlt", options(nomem, nostack));
         }
     }

@@ -249,7 +249,7 @@ mod kernel_entry {
         //
         // SAFETY: boot context (single BSP, IF clear), LAPIC mapped above,
         // IDT armed; runs exactly once.
-        let report = unsafe { smp::bsp_bring_up(hhdm)? };
+        let _report = unsafe { smp::bsp_bring_up(hhdm)? };
 
         // 5. Per-CPU: register the BSP area and verify the GS-base round trip.
         let mut gs = percpu::NativeGsBase;

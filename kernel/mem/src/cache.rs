@@ -75,11 +75,20 @@ struct SpanSlot {
     buddy: NodeBuddy,
 }
 
+impl SpanSlot {
+    const fn empty() -> Self {
+        Self {
+            node: NodeId(0),
+            buddy: NodeBuddy::empty(),
+        }
+    }
+}
+
 /// The frame allocator: per-NUMA-node buddy spans with per-CPU caches above
 /// them. Generic parameters: `S` buddy spans (each plan span is chunked into
 /// `1 << BUDDY_ORDER_CAP`-frame buddies), `C` CPUs, `K` per-CPU cache capacity.
 pub struct MemArena<const S: usize, const C: usize, const K: usize> {
-    spans: [Option<SpanSlot>; S],
+    spans: [SpanSlot; S],
     spans_len: usize,
     /// Which NUMA node each CPU draws from (`None` = unbound).
     cpu_node: [Option<NodeId>; C],
@@ -90,12 +99,40 @@ pub struct MemArena<const S: usize, const C: usize, const K: usize> {
 }
 
 impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
+    /// An empty arena suitable for `static` / in-place storage (all-zero
+    /// representation so it lands in `.bss`), completed by
+    /// [`MemArena::init_from_plan`].
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            spans: [const { SpanSlot::empty() }; S],
+            spans_len: 0,
+            cpu_node: [const { None }; C],
+            caches: [const { CacheStack::new() }; C],
+            stats: [CacheStats {
+                hits: 0,
+                misses: 0,
+                refills: 0,
+                drains: 0,
+            }; C],
+            refill_batch: 0,
+        }
+    }
+
     /// Build the arena from a region plan: each plan span is chunked into
     /// `1 << BUDDY_ORDER_CAP`-frame buddies (one buddy per chunk), in plan order.
     ///
     /// Refusal: the chunking produces more spans than `S` holds →
     /// `ARGUMENT_INVALID_FIELD` (detail: the span count needed).
     pub fn from_plan<const M: usize>(plan: &RegionPlan<M>) -> Result<Self, SolError> {
+        let mut arena = Self::empty();
+        arena.init_from_plan(plan)?;
+        Ok(arena)
+    }
+
+    /// Populate `self` in place from `plan` without staging the buddy bitmaps
+    /// on the caller's stack.
+    pub fn init_from_plan<const M: usize>(&mut self, plan: &RegionPlan<M>) -> Result<(), SolError> {
         let per_buddy = 1u64 << BUDDY_ORDER_CAP;
         let mut needed = 0usize;
         for span in plan.spans().iter().flatten() {
@@ -104,14 +141,13 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
         if needed > S {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(needed as u32));
         }
-        let mut arena = Self {
-            spans: core::array::from_fn(|_| None),
-            spans_len: 0,
-            cpu_node: core::array::from_fn(|_| None),
-            caches: core::array::from_fn(|_| CacheStack::new()),
-            stats: core::array::from_fn(|_| CacheStats::default()),
-            refill_batch: (K / 4).max(1),
-        };
+        self.spans_len = 0;
+        self.cpu_node.fill(None);
+        for cache in &mut self.caches {
+            cache.len = 0;
+        }
+        self.stats.fill(CacheStats::default());
+        self.refill_batch = (K / 4).max(1);
         for span in plan.spans().iter().flatten() {
             let mut first = span.base_frame;
             let mut remaining = span.frames;
@@ -122,17 +158,18 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
                     base_frame: first,
                     frames: chunk,
                 };
-                let span_buddy: NodeBuddy = NodeBuddy::new(chunk_span)?;
-                arena.spans[arena.spans_len] = Some(SpanSlot {
-                    node: span.node,
-                    buddy: span_buddy,
-                });
-                arena.spans_len += 1;
+                let slot = &mut self.spans[self.spans_len];
+                slot.node = span.node;
+                if let Err(err) = slot.buddy.init(chunk_span) {
+                    self.spans_len = 0;
+                    return Err(err);
+                }
+                self.spans_len += 1;
                 first += chunk;
                 remaining -= chunk;
             }
         }
-        Ok(arena)
+        Ok(())
     }
 
     /// Bind a CPU to a NUMA node. The CPU must exist and the node must have at
@@ -141,11 +178,7 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
         if cpu >= C {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(cpu as u32));
         }
-        if !self.spans[..self.spans_len]
-            .iter()
-            .flatten()
-            .any(|s| s.node == node)
-        {
+        if !self.spans[..self.spans_len].iter().any(|s| s.node == node) {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(node.0 as u32));
         }
         self.cpu_node[cpu] = Some(node);
@@ -171,7 +204,7 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
     #[must_use]
     pub fn free_frames_on(&self, node: NodeId) -> u64 {
         let mut total = 0;
-        for slot in self.spans[..self.spans_len].iter().flatten() {
+        for slot in &self.spans[..self.spans_len] {
             if slot.node == node {
                 total += slot.buddy.free_frames();
             }
@@ -237,7 +270,7 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
         let Some(slot_idx) = self.span_of(frame) else {
             return Err(INTERNAL_CORRUPT_STATE.with_detail(frame as u32));
         };
-        let slot = self.spans[slot_idx].as_ref().expect("index from span_of");
+        let slot = &self.spans[slot_idx];
         // Validate against both the buddy's leaf state (catches frames never
         // allocated, already drained/freed back to the buddy, or reserved/padding)
         // and every CPU's cache (catches in-cache and cross-CPU double frees)
@@ -283,11 +316,7 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
         if order == 0 {
             return self.free_frame(cpu, frame);
         }
-        let order_max = self.spans[slot_idx]
-            .as_ref()
-            .expect("index from span_of")
-            .buddy
-            .order_max();
+        let order_max = self.spans[slot_idx].buddy.order_max();
         if order > order_max {
             return Err(ARGUMENT_INVALID_FIELD.with_detail(order as u32));
         }
@@ -313,11 +342,7 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
                     .span_of(frame)
                     .expect("cached frame must belong to a span");
                 assert!(
-                    self.spans[slot_idx]
-                        .as_ref()
-                        .expect("index from span_of")
-                        .buddy
-                        .is_frame_allocated(frame),
+                    self.spans[slot_idx].buddy.is_frame_allocated(frame),
                     "cached frame {frame} on cpu {cpu} is not allocated in its buddy"
                 );
                 for &dup in &cache.slots[(i + 1)..cache.len()] {
@@ -333,7 +358,7 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
                 }
             }
         }
-        for slot in self.spans[..self.spans_len].iter().flatten() {
+        for slot in &self.spans[..self.spans_len] {
             slot.buddy.assert_invariants();
         }
     }
@@ -344,10 +369,8 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
     /// order; deterministic. Refusal: every span refused.
     fn alloc_from_node(&mut self, node: NodeId, order: u8) -> Result<u64, SolError> {
         let mut first_err: Option<SolError> = None;
-        for i in 0..self.spans_len {
-            let slot_is_node = self.spans[i].as_ref().expect("spans_len bound").node == node;
-            if slot_is_node {
-                let slot = self.spans[i].as_mut().expect("spans_len bound");
+        for slot in &mut self.spans[..self.spans_len] {
+            if slot.node == node {
                 match slot.buddy.alloc_order(order) {
                     Ok(frame) => return Ok(frame),
                     Err(err) if first_err.is_none() => first_err = Some(err),
@@ -359,20 +382,12 @@ impl<const S: usize, const C: usize, const K: usize> MemArena<S, C, K> {
     }
 
     fn free_in_span(&mut self, slot_idx: usize, frame: u64, order: u8) -> Result<(), SolError> {
-        self.spans[slot_idx]
-            .as_mut()
-            .expect("index from span_of")
-            .buddy
-            .free_order(frame, order)
+        self.spans[slot_idx].buddy.free_order(frame, order)
     }
 
     /// Index of the span whose real frames contain `frame`, if any.
     fn span_of(&self, frame: u64) -> Option<usize> {
-        for (i, slot) in self.spans[..self.spans_len]
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i, s.as_ref().expect("spans_len bound")))
-        {
+        for (i, slot) in self.spans[..self.spans_len].iter().enumerate() {
             let end = slot.buddy.base_frame() + slot.buddy.span_frames();
             if frame >= slot.buddy.base_frame() && frame < end {
                 return Some(i);
@@ -679,6 +694,21 @@ mod tests {
             arena.free_frame(1, taken[0]),
             Err(INTERNAL_CORRUPT_STATE.with_detail(taken[0] as u32))
         );
+        arena.assert_invariants();
+    }
+
+    #[test]
+    fn init_from_plan_populates_empty_arena_in_place() {
+        let mut map = RegionMap::<4>::new();
+        map.add(region(0, 64 * FRAME_BYTES, 0)).unwrap();
+        let plan = map.plan();
+        let mut arena = MemArena::<2, 1, 16>::empty();
+        assert_eq!(arena.free_frames_on(NodeId(0)), 0);
+        arena.init_from_plan(&plan).expect("fits");
+        arena.bind_cpu(0, NodeId(0)).expect("node 0 exists");
+        assert_eq!(arena.free_frames_on(NodeId(0)), 64);
+        let f = arena.alloc_frame(0).expect("frame");
+        arena.free_frame(0, f).expect("return");
         arena.assert_invariants();
     }
 

@@ -38,9 +38,10 @@ SECTIONS
         /* The guest-wave payloads live in their own sections so the copy
          * into the user code page is bound to exactly these bytes (the
          * interpreter for the escapes, the measurement loop for the
-         * bench). */
+         * bench, the ping-pong loop for IPC). */
         KEEP(*(.guest.payload))
         KEEP(*(.guest.bench_payload))
+        KEEP(*(.guest.pingpong_payload))
     } :text
 
     . = ALIGN(0x1000);
@@ -55,6 +56,10 @@ SECTIONS
 
     .data : {
         *(.data .data.*)
+        /* Keep any linker-synthesized GOT before NOBITS (.bss/.guest_trampoline):
+         * an orphan PROGBITS section after NOBITS forces the RW PT_LOAD's file
+         * size to cover the entire zeroed .bss + trampoline span on disk. */
+        *(.got .got.*)
     } :data
 
     .bss : {

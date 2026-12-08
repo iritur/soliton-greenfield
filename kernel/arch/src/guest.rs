@@ -306,73 +306,63 @@ pub struct GuestScript {
 }
 
 impl GuestScript {
-    /// Builds a script from its literal steps and expectations, padding
-    /// both to [`MAX_STEPS`] with zero blocks / `Ok` tails.
-    fn new(name: &'static str, steps: &[SyscallBlock], expects: &[Expect]) -> Self {
+    /// An empty script template for in-place initialization (all-zero
+    /// representation so static storage lands in `.bss`).
+    const EMPTY: Self = Self {
+        name: "",
+        kind: ScriptKind::Escape,
+        steps: [SyscallBlock::new(0); MAX_STEPS],
+        expects: [Expect::Ok; MAX_STEPS],
+        count: 0,
+    };
+
+    /// Populates `self` in place as an escape script without staging a ~3.5 KiB
+    /// `GuestScript` return value on the caller's stack.
+    fn set_escape(&mut self, name: &'static str, steps: &[SyscallBlock], expects: &[Expect]) {
         assert!(
             steps.len() == expects.len(),
             "steps and expectations must pair up"
         );
-        assert!(steps.len() <= MAX_STEPS, "a script overflows the page");
-        let count = steps.len();
-        let mut padded_steps = [SyscallBlock::new(0); MAX_STEPS];
-        padded_steps[..count].copy_from_slice(steps);
-        let mut padded_expects = [Expect::Ok; MAX_STEPS];
-        padded_expects[..count].copy_from_slice(expects);
-        Self {
-            name,
-            kind: ScriptKind::Escape,
-            steps: padded_steps,
-            expects: padded_expects,
-            count,
-        }
+        self.set_parts(name, ScriptKind::Escape, steps, expects, steps.len());
     }
 
-    /// Builds the measurement run: `steps[0]` is the null syscall the
-    /// bench payload loops on (`count` carries the iteration count the
-    /// payload reads from the header); there is no verdict to verify.
-    fn new_bench(name: &'static str, null_syscall: SyscallBlock, iterations: usize) -> Self {
-        Self::from_parts(
+    /// Populates `self` in place as the measurement run.
+    fn set_bench(&mut self, name: &'static str, null_syscall: SyscallBlock, iterations: usize) {
+        self.set_parts(
             name,
             ScriptKind::Bench,
             core::slice::from_ref(&null_syscall),
             &[Expect::Ok],
             iterations,
-        )
+        );
     }
 
-    /// Builds a sched run: the driver spawns one child per task spec and
-    /// schedules them (park/wake through the blocking arms).
-    fn new_sched(name: &'static str) -> Self {
-        Self::from_parts(name, ScriptKind::Sched, &[], &[], 0)
+    /// Populates `self` in place as a sched run.
+    fn set_sched(&mut self, name: &'static str) {
+        self.set_parts(name, ScriptKind::Sched, &[], &[], 0);
     }
 
-    /// Builds the IPC run: two tasks over one port, both in the native
-    /// ping-pong payload; the verdict is the prober's round-trip
-    /// distribution, not a trace.
-    fn new_ipc(name: &'static str) -> Self {
-        Self::from_parts(name, ScriptKind::Ipc, &[], &[], 0)
+    /// Populates `self` in place as the IPC ping-pong run.
+    fn set_ipc(&mut self, name: &'static str) {
+        self.set_parts(name, ScriptKind::Ipc, &[], &[], 0);
     }
 
-    fn from_parts(
+    fn set_parts(
+        &mut self,
         name: &'static str,
         kind: ScriptKind,
         steps: &[SyscallBlock],
         expects: &[Expect],
         count: usize,
-    ) -> Self {
+    ) {
         assert!(steps.len() <= MAX_STEPS, "a script overflows the page");
-        let mut padded_steps = [SyscallBlock::new(0); MAX_STEPS];
-        padded_steps[..steps.len()].copy_from_slice(steps);
-        let mut padded_expects = [Expect::Ok; MAX_STEPS];
-        padded_expects[..expects.len()].copy_from_slice(expects);
-        Self {
-            name,
-            kind,
-            steps: padded_steps,
-            expects: padded_expects,
-            count,
-        }
+        self.name = name;
+        self.kind = kind;
+        self.steps.fill(SyscallBlock::new(0));
+        self.steps[..steps.len()].copy_from_slice(steps);
+        self.expects.fill(Expect::Ok);
+        self.expects[..expects.len()].copy_from_slice(expects);
+        self.count = count;
     }
 }
 
@@ -383,19 +373,11 @@ pub const SAMPLES_VA: u64 = 0x0060_0000;
 /// Samples one bench run collects (= the samples page capacity).
 pub const SAMPLES_COUNT: usize = 512;
 
-/// The eleven negative boots, in run order — then the measurement run.
-/// Handle values here are the ones the kernel-side setup guarantees: a
-/// fresh child table's first entry lands in slot 0 at generation 1, the
-/// initial process's bootstrap handles are slots 0..4 at generation 1,
-/// and `1<<63|k` names produced slot `k` of the previous step.
-///
-/// `unmap` runs last on purpose: its setup consumes the root-job handle
-/// (the revoke kills it), so nothing may spawn after it. The bench runs
-/// just before it — it spawns a child of its own.
-///
-/// Uses the generated row ids — never literals.
-#[must_use]
-pub fn script_table() -> [GuestScript; 14] {
+/// Populates `scripts` in place with the fourteen guest wave scripts (the
+/// eleven negative boots, the syscall bench, the sched wake/IPC runs, and
+/// `unmap` last). Writing in place avoids staging a ~50 KiB table copy on
+/// the trampoline stack in unoptimized debug builds.
+pub fn write_script_table(scripts: &mut [GuestScript; 14]) {
     use sol_abi::syscall as sc;
     use sol_abi::{
         ARGUMENT_INVALID_FIELD, AUTHORITY_MISSING_RIGHT, AUTHORITY_REVOKED, ObjType,
@@ -415,16 +397,8 @@ pub fn script_table() -> [GuestScript; 14] {
     let event_no_transfer = event_vocab & !Rights::TRANSFER.bits();
     let job_create_right = Rights::JOB_CREATE_JOB.bits();
 
-    let mut scripts: [GuestScript; 14] = core::array::from_fn(|_| GuestScript {
-        name: "",
-        kind: ScriptKind::Escape,
-        steps: core::array::from_fn(|_| SyscallBlock::new(0)),
-        expects: [Expect::Ok; MAX_STEPS],
-        count: 0,
-    });
-
     // 1. forge: a fabricated generation never resolves.
-    scripts[0] = GuestScript::new(
+    scripts[0].set_escape(
         "forge",
         &[
             SyscallBlock::new(sc::event_signal::ID as u64).with_handle(0, raw_handle(0, 99)),
@@ -435,7 +409,7 @@ pub fn script_table() -> [GuestScript; 14] {
 
     // 2. unowned: a value from another table is refused (the setup mints
     //    the fixture's event and the child uses its raw value at (0,1)).
-    scripts[1] = GuestScript::new(
+    scripts[1].set_escape(
         "unowned",
         &[
             SyscallBlock::new(sc::event_signal::ID as u64).with_handle(0, raw_handle(0, 1)),
@@ -446,7 +420,7 @@ pub fn script_table() -> [GuestScript; 14] {
 
     // 3. stale: close, then reuse — the dead value never answers (the
     //    setup gives the child its own event at slot 0).
-    scripts[2] = GuestScript::new(
+    scripts[2].set_escape(
         "stale",
         &[
             SyscallBlock::new(sc::handle_close::ID as u64).with_handle(0, raw_handle(0, 1)),
@@ -457,7 +431,7 @@ pub fn script_table() -> [GuestScript; 14] {
     );
 
     // 4. beyond: a slot past the table capacity is bounded by its check.
-    scripts[3] = GuestScript::new(
+    scripts[3].set_escape(
         "beyond",
         &[
             SyscallBlock::new(sc::handle_close::ID as u64).with_handle(0, raw_handle(16, 1)),
@@ -469,7 +443,7 @@ pub fn script_table() -> [GuestScript; 14] {
     // 5. rights, missing bits: a derivation wider than the source names
     //    the missing bits and never clamps (the setup gives the child an
     //    event at slot 0 — an EVENT vocabulary never carries a JOB right).
-    scripts[4] = GuestScript::new(
+    scripts[4].set_escape(
         "rights_missing",
         &[
             SyscallBlock::new(sc::handle_duplicate::ID as u64)
@@ -482,7 +456,7 @@ pub fn script_table() -> [GuestScript; 14] {
 
     // 6. type confusion: an operation on a handle of the wrong type fails
     //    even though the caller made the handle with full rights.
-    scripts[5] = GuestScript::new(
+    scripts[5].set_escape(
         "type_confusion",
         &[
             SyscallBlock::new(sc::channel_create::ID as u64),
@@ -493,13 +467,11 @@ pub fn script_table() -> [GuestScript; 14] {
     );
 
     // 7. transfer: a handle narrowed below TRANSFER never leaves the
-    //    table (the setup seeds the no-transfer event at slot 0).
-    // 7. transfer: a handle narrowed below TRANSFER never leaves the
     //    table. The guest builds everything itself: an event (slot 0),
     //    a narrowed copy without TRANSFER (slot 1), a channel (slot 2)
     //    — then sending the narrowed copy is refused. Nothing is
     //    pre-arranged by the setup.
-    scripts[6] = GuestScript::new(
+    scripts[6].set_escape(
         "transfer",
         &[
             SyscallBlock::new(sc::event_create::ID as u64),
@@ -523,7 +495,7 @@ pub fn script_table() -> [GuestScript; 14] {
 
     // 8. quota: the setup pre-fills the child's table to the bound; one
     //    more creation is refused at the bound.
-    scripts[7] = GuestScript::new(
+    scripts[7].set_escape(
         "quota",
         &[
             SyscallBlock::new(sc::event_create::ID as u64),
@@ -535,7 +507,7 @@ pub fn script_table() -> [GuestScript; 14] {
     // 9. state: a thread already started refuses a second start (the
     //    setup starts the child's own thread as its creator and seeds the
     //    child a handle to it at slot 0).
-    scripts[8] = GuestScript::new(
+    scripts[8].set_escape(
         "state",
         &[
             SyscallBlock::new(sc::thread_start::ID as u64).with_handle(0, raw_handle(0, 1)),
@@ -545,7 +517,7 @@ pub fn script_table() -> [GuestScript; 14] {
     );
 
     // 10. control: every operation with held authority succeeds.
-    scripts[9] = GuestScript::new(
+    scripts[9].set_escape(
         "control",
         &[
             SyscallBlock::new(sc::event_create::ID as u64),
@@ -578,7 +550,7 @@ pub fn script_table() -> [GuestScript; 14] {
     //     the distribution and prints it; nothing is gated on the values.
     //     It runs BEFORE unmap: the bench spawns a child, and unmap's
     //     setup consumes the root-job handle — nothing may spawn after it.
-    scripts[10] = GuestScript::new_bench(
+    scripts[10].set_bench(
         "syscall bench",
         SyscallBlock::new(sc::handle_close::ID as u64).with_handle(0, raw_handle(0, 999)),
         SAMPLES_COUNT,
@@ -589,20 +561,20 @@ pub fn script_table() -> [GuestScript; 14] {
     //     queues the packets (its answer words name the woken threads).
     //     The end-to-end evidence is kernel-side: the waiter's delivered
     //     keys, recorded at dispatch, must match the waker's queue order.
-    scripts[11] = GuestScript::new_sched("sched port wake");
+    scripts[11].set_sched("sched port wake");
 
     // 12. sched ipc pingpong: TWO tasks over ONE port, both in the native
     //     payload — the prober brackets each round trip (send + park +
     //     wake + resume) and the echoer answers. Runs before unmap (it
     //     spawns; unmap's setup consumes the root-job handle).
-    scripts[12] = GuestScript::new_ipc("sched ipc pingpong");
+    scripts[12].set_ipc("sched ipc pingpong");
 
     // 13. unmap (the flagship, F A20) stays LAST: its setup consumes the
     //     root-job handle (the revoke kills it), so nothing may spawn
     //     after it. A derived chain, revoked at the root, refuses at
     //     every depth — the guest proves the deaths through the surface
     //     after the setup's revoke.
-    scripts[13] = GuestScript::new(
+    scripts[13].set_escape(
         "unmap",
         &[
             SyscallBlock::new(sc::handle_duplicate::ID as u64)
@@ -613,7 +585,24 @@ pub fn script_table() -> [GuestScript; 14] {
         ],
         &[wire(AUTHORITY_REVOKED), wire(AUTHORITY_REVOKED), Expect::Ok],
     );
+}
 
+/// The eleven negative boots, in run order — then the measurement run.
+/// Handle values here are the ones the kernel-side setup guarantees: a
+/// fresh child table's first entry lands in slot 0 at generation 1, the
+/// initial process's bootstrap handles are slots 0..4 at generation 1,
+/// and `1<<63|k` names produced slot `k` of the previous step.
+///
+/// `unmap` runs last on purpose: its setup consumes the root-job handle
+/// (the revoke kills it), so nothing may spawn after it. The bench runs
+/// just before it — it spawns a child of its own.
+///
+/// Uses the generated row ids — never literals.
+#[cfg_attr(target_os = "none", allow(dead_code))]
+#[must_use]
+pub fn script_table() -> [GuestScript; 14] {
+    let mut scripts = [GuestScript::EMPTY; 14];
+    write_script_table(&mut scripts);
     scripts
 }
 
@@ -714,27 +703,42 @@ struct KernelStack([u8; KERNEL_STACK_SIZE]);
 static KERNEL_STACKS: SyncCell<[KernelStack; MAX_TASKS]> =
     SyncCell::new([KernelStack([0; KERNEL_STACK_SIZE]); MAX_TASKS]);
 
-/// The trampoline stack the guest wave boots on. Sized by measurement,
-/// not by guess: `guest_main`'s own frame is ~420 KiB in debug codegen
-/// (the kernel-sized move temporaries, the script table and the Driver
-/// all materialize in one frame), and `Kernel::boot` probes 0x71000
-/// bytes below its entry — a 512 KiB trampoline ran the probe off the
-/// bottom and the boot reset the machine. 1 MiB with slack.
+/// Per-AP dispatch slice carved from the bottom of [`TRAMPOLINE_STACK`].
+/// Measured worst-case debug syscall dispatch (`answer_syscall_impl` +
+/// `Kernel::dispatch` ~23 KiB + `Kernel::revoke` ~24 KiB) is ~48 KiB; 64 KiB
+/// gives slack per AP while keeping `minimal` debug well under the 2 MiB R-EFF-5 cap.
+#[cfg(target_os = "none")]
+const AP_DISPATCH_SLICE: usize = 64 * 1024;
+/// BSP headroom above the AP slices. With in-place boot initialization
+/// (`Kernel::boot_in_place` ~4.6 KiB, `FramePool::seed_arena` ~0.6 KiB,
+/// `write_script_table` ~21 KiB), worst-case debug descent (`run_next` →
+/// `setup_script` → `Kernel::dispatch` → `Kernel::revoke` → `Kernel::drain`)
+/// stays under ~70 KiB; 128 KiB gives ~1.8× margin.
+#[cfg(target_os = "none")]
+const BSP_TRAMPOLINE_SIZE: usize = 128 * 1024;
+/// Total trampoline stack backing storage: 7 AP slices (448 KiB) + BSP
+/// (128 KiB) = 576 KiB.
+#[cfg(target_os = "none")]
+const TRAMPOLINE_STACK_SIZE: usize =
+    (sol_arch::gdt::MAX_AP_BANKS - 1) * AP_DISPATCH_SLICE + BSP_TRAMPOLINE_SIZE;
+
+/// The trampoline stack the guest wave boots and dispatches syscalls on.
 ///
 /// 16-byte alignment is load-bearing: System V requires an aligned RSP
 /// at call entry. A FILE-LEVEL static, like every other guest static —
 /// a function-local one was placed in a read-only section and the first
 /// boot-frame write reset the machine.
+#[cfg(target_os = "none")]
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
-struct TrampolineStack([u8; 1024 * 1024]);
+struct TrampolineStack([u8; TRAMPOLINE_STACK_SIZE]);
 #[cfg(target_os = "none")]
 // `.guest_trampoline` is placed last in the RW segment (see the linker
 // script): as plain .bss the linker placed this static early and every
 // later static sat inside the stack's downward span.
 #[unsafe(link_section = ".guest_trampoline")]
 static TRAMPOLINE_STACK: SyncCell<TrampolineStack> =
-    SyncCell::new(TrampolineStack([0; 1024 * 1024]));
+    SyncCell::new(TrampolineStack([0; TRAMPOLINE_STACK_SIZE]));
 
 #[cfg(target_os = "none")]
 use sol_arch::address_space::{AddressSpace, MapPerms, SpaceError};
@@ -750,9 +754,14 @@ use sol_arch::syscall_entry::{TrapFrame, USER_CS, USER_RFLAGS, USER_SS, enter_us
 #[cfg(target_os = "none")]
 static HHDM_OFFSET: SyncCell<u64> = SyncCell::new(0);
 #[cfg(target_os = "none")]
-static FRAME_POOL: SyncCell<Option<FramePool>> = SyncCell::new(None);
+static FRAME_POOL: SyncCell<FramePool> = SyncCell::new(FramePool::empty());
 #[cfg(target_os = "none")]
-static GUEST_KERNEL: SyncCell<Option<sol_core::kernel::Kernel>> = SyncCell::new(None);
+static POOL_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "none")]
+static GUEST_KERNEL: SyncCell<sol_core::kernel::Kernel> =
+    SyncCell::new(sol_core::kernel::Kernel::empty());
+#[cfg(target_os = "none")]
+static KERNEL_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Driver state for the run: which script, the fixed initial caller, the
 /// current script's core-side handles, and whether any verdict failed.
@@ -827,7 +836,46 @@ struct Driver {
 }
 
 #[cfg(target_os = "none")]
-static DRIVER: SyncCell<Option<Driver>> = SyncCell::new(None);
+impl Driver {
+    /// All-zero template for static `.bss` storage; `guest_main` populates the
+    /// live fields in place before flipping `DRIVER_ARMED`.
+    const fn empty() -> Self {
+        Self {
+            scripts: [GuestScript::EMPTY; 14],
+            next: 0,
+            failed: false,
+            parent: sol_core::kernel::Caller {
+                process: sol_core::koid::KoId::from_packed(0),
+                thread: sol_core::koid::KoId::from_packed(0),
+            },
+            child_proc_handle: None,
+            child_vmar_handle: None,
+            child_thread_handle: None,
+            child: None,
+            fixture_handles: None,
+            fixture: None,
+            kernel_cr3: 0,
+            prog_frame: 0,
+            samples_frame: 0,
+            trace: [0; MAX_STEPS],
+            space: None,
+            tasks: [None, None],
+            current: 0,
+            sched_port: None,
+            ipc_samples: [0; SAMPLES_COUNT],
+            ipc_run: false,
+            ap_pin: [None; 2],
+            ipc_port_b: None,
+            queue: sol_sched::RunQueue::new(),
+            sched_ticks: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(target_os = "none")]
+static DRIVER: SyncCell<Driver> = SyncCell::new(Driver::empty());
+#[cfg(target_os = "none")]
+static DRIVER_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// One schedulable guest: a sol-core process (with its one thread), a
 /// private address space, a kernel stack, and the saved trap frame its
@@ -918,36 +966,28 @@ unsafe fn run_on_trampoline(entry: extern "sysv64" fn() -> !) -> ! {
 ///
 /// # Safety
 ///
-/// `TRAMPOLINE_TOP` armed; `f` must return with RSP at its entry value
-/// (plain ABI code does), and no live reference into the trampoline stack
-/// may cross the call. Interrupts may fire throughout: every intermediate
-/// RSP value is a consistent stack top.
+/// `TRAMPOLINE_TOP` armed; boot context with interrupts masked (IF clear);
+/// `f` must return with RSP at its entry value (plain ABI code does), and no
+/// live reference into the trampoline stack may cross the call.
 #[cfg(target_os = "none")]
 unsafe fn call_on_trampoline(f: extern "sysv64" fn()) {
     let top = unsafe { *TRAMPOLINE_TOP.as_ptr() };
-    // SAFETY: interrupts are ON at the only call site (launch post-boot;
-    // the timer ticks and the post-seed evidence poll needs them), so
-    // `sti` at the return restores the exact state without saving FLAGS.
-    // They stay masked from the park to the return because an interrupt
-    // landing on the trampoline would write its frame over the parked
-    // slots. `top` and `f` ride PINNED registers (rcx/rdx) because a
-    // generic `in(reg)` once landed `f` in rax and the block's own
-    // `mov rax, rsp` turned `call f` into a call on the boot RSP's value;
-    // the incoming rbx — which `clobber_abi` promises this block to
-    // preserve — waits one slot below the trampoline top, and the boot RSP
-    // itself rides rbx (ABI-preserved across `f`) until `mov rsp, rbx`
-    // returns to it.
+    // SAFETY: `top` is 16-byte aligned (`TrampolineStack` is align(16) and
+    // page-sized). `top` and `f` ride PINNED caller-saved registers (rcx/rdx)
+    // so `mov rax, rsp` cannot clobber either input. Parking the boot RSP on
+    // the trampoline stack after `sub rsp, 8` keeps RSP 16-byte aligned at
+    // `call rdx` (System V ABI) and touches no callee-saved register; `pop rax`
+    // then restores the exact boot RSP without unmasking interrupts.
     unsafe {
         core::arch::asm!(
-            "mov rax, rsp",     // park the boot RSP (rax is asm-internal)
-            "cli",              // the switch and the call run interrupt-free
-            "mov rsp, rcx",     // switch to the trampoline
-            "push rbx",         // save the incoming callee-saved rbx
-            "mov rbx, rax",     // borrow rbx for the boot RSP
-            "call rdx",         // f, ABI-preserving rbx
-            "pop rbx",          // restore the incoming rbx, RSP = top
-            "mov rsp, rbx",     // back to the boot stack
-            "sti",              // interrupts exactly as they were
+            "mov rax, rsp",     // save boot RSP (rax is caller-saved)
+            "cli",              // keep the stack switch interrupt-free
+            "mov rsp, rcx",     // switch to the 16-byte-aligned trampoline top
+            "sub rsp, 8",       // pad so push keeps 16-byte alignment for call
+            "push rax",         // park boot RSP on the trampoline stack
+            "call rdx",         // f, returning with RSP at the parked slot
+            "pop rax",          // recover boot RSP
+            "mov rsp, rax",     // back to the boot stack (IF stays clear)
             in("rcx") top,
             in("rdx") f,
             clobber_abi("sysv64"),
@@ -1087,7 +1127,7 @@ fn park_return_on_ap(slot: usize) -> ! {
             "jmp {loop_fn}",
             top = in(reg) idle_top,
             slot = in(reg) slot,
-            loop_fn = in(reg) ap_host_loop as usize,
+            loop_fn = in(reg) ap_host_loop as *const () as usize,
             options(noreturn)
         );
     }
@@ -1110,22 +1150,18 @@ unsafe fn dispatch_on_trampoline(
     frame: *mut TrapFrame,
     answer: extern "sysv64" fn(*mut TrapFrame),
 ) {
-    // PER-SLOT dispatch stacks: the trampoline section is 1 MiB, and two
-    // CPUs sharing ONE dispatch stack would overwrite each other's frames
-    // mid-dispatch — every guest syscall comes through here, on whichever
-    // CPU ran the task. AP slot N (1..7) dispatches from a 96 KiB slice
-    // carved from the BOTTOM (top = base + N * 96 KiB); the BSP keeps
-    // everything from base + 672 KiB up to the 1 MiB top — over 350 KiB
-    // of descent room, because ITS Kernel::dispatch debug frame is the
-    // deepest stack user this kernel has (it once smashed a 16 KiB guest
-    // stack and the statics below it).
+    // PER-SLOT dispatch stacks: two CPUs sharing ONE dispatch stack would
+    // overwrite each other's frames mid-dispatch — every guest syscall comes
+    // through here, on whichever CPU ran the task. AP slot N (1..MAX_AP_BANKS)
+    // dispatches from its `AP_DISPATCH_SLICE` (64 KiB) carved from the BOTTOM
+    // (top = base + N * slice); the BSP keeps `BSP_TRAMPOLINE_SIZE` (128 KiB)
+    // above the AP slices up to `TRAMPOLINE_TOP`.
     let slot = sol_arch::smp::this_cpu_slot();
     let top = if slot == 0 {
         unsafe { *TRAMPOLINE_TOP.as_ptr() }
     } else {
         let base = core::ptr::addr_of!(TRAMPOLINE_STACK) as u64;
-        let slice = 96 * 1024u64;
-        base + (slot as u64) * slice
+        base + (slot as u64) * (AP_DISPATCH_SLICE as u64)
     };
     // The arm at launch is the only writer; a zero here means it never
     // landed, and the switch below would push at RSP - 8 = -8. Refuse
@@ -1257,12 +1293,12 @@ type TasksMut = &'static mut [Option<GuestTask>]; // ALLOW-STATIC-MUT: &mut into
 /// only from the boot CPU with interrupts masked.
 #[cfg(target_os = "none")]
 unsafe fn kernel_ref() -> KernelMut {
+    assert!(
+        KERNEL_ARMED.load(core::sync::atomic::Ordering::Acquire),
+        "kernel booted"
+    );
     // SAFETY: initialized in `guest_main`, never moved after.
-    unsafe {
-        (*GUEST_KERNEL.as_mut_ptr())
-            .as_mut()
-            .expect("kernel booted")
-    }
+    unsafe { &mut *GUEST_KERNEL.as_mut_ptr() }
 }
 
 /// # Safety
@@ -1270,12 +1306,12 @@ unsafe fn kernel_ref() -> KernelMut {
 /// As [`kernel_ref`].
 #[cfg(target_os = "none")]
 unsafe fn pool_ref() -> PoolMut {
+    assert!(
+        POOL_ARMED.load(core::sync::atomic::Ordering::Acquire),
+        "frame pool armed"
+    );
     // SAFETY: initialized in `launch`, never moved after.
-    unsafe {
-        (*FRAME_POOL.as_mut_ptr())
-            .as_mut()
-            .expect("frame pool armed")
-    }
+    unsafe { &mut *FRAME_POOL.as_mut_ptr() }
 }
 
 /// Driver access.
@@ -1285,17 +1321,16 @@ unsafe fn pool_ref() -> PoolMut {
 /// Initialized in `guest_main`; accessed only on the boot CPU.
 #[cfg(target_os = "none")]
 unsafe fn driver_ref() -> DriverMut {
-    // SAFETY: initialized in `guest_main`.
-    unsafe {
-        match (*DRIVER.as_mut_ptr()).as_mut() {
-            Some(d) => d,
-            None => {
-                let slot: u64;
-                core::arch::asm!("mov {v}, gs:16", v = out(reg) slot, options(readonly, nostack, preserves_flags));
-                panic!("driver armed (cpu slot {})", slot);
-            }
+    if !DRIVER_ARMED.load(core::sync::atomic::Ordering::Acquire) {
+        let slot: u64;
+        // SAFETY: GS:16 holds this CPU's bank slot in KernelPerCpu.
+        unsafe {
+            core::arch::asm!("mov {v}, gs:16", v = out(reg) slot, options(readonly, nostack, preserves_flags));
         }
+        panic!("driver armed (cpu slot {})", slot);
     }
+    // SAFETY: initialized in `guest_main`.
+    unsafe { &mut *DRIVER.as_mut_ptr() }
 }
 
 // The guest payload's entry symbol and end (see the global assembly at
@@ -1462,7 +1497,6 @@ fn setup_script(idx: usize) -> Result<&'static str, &'static str> {
         driver.child_thread_handle = Some(child_thread);
     }
 
-    let event_vocab = ObjType::EVENT.vocabulary().bits();
     match name {
         // forge / beyond / type_confusion / control: nothing pre-arranged;
         // the child acts on nothing (type_confusion's channel is created
@@ -1618,7 +1652,6 @@ pub extern "sysv64" fn sol_syscall_router(frame: &mut TrapFrame) {
     // Thin on purpose: the 16 KiB guest kernel stack hosts only the stub's
     // frame saves and this validation. `Kernel::dispatch` runs on the
     // trampoline (see `dispatch_on_trampoline`).
-    let id = frame.rax as u32;
     let block_va = frame.rdi;
     let base = 0x0050_0000 + (HEADER_QWORDS * 8) as u64;
     let region_end = base + (MAX_STEPS * BLOCK_SIZE) as u64;
@@ -2405,7 +2438,7 @@ fn ipc_setup(
             .copied()
             .flatten()
             .ok_or("no port handle")?;
-        let mut driver = unsafe { driver_ref() };
+        let driver = unsafe { driver_ref() };
         if driver_port == 0 {
             driver.sched_port = Some(port);
         } else {
@@ -2523,12 +2556,12 @@ fn ipc_setup(
                 // SAFETY: pool initialized in launch.
                 .map_user(
                     unsafe { pool_ref() },
-                    0x0060_0000,
+                    SAMPLES_VA,
                     samples_frame,
                     MapPerms::UserRw,
                 )
                 .map_err(|e| space_err_text(e))?;
-            samples_va = 0x0060_0000;
+            samples_va = SAMPLES_VA;
         }
 
         // Kernel stack: rotating pool slots (the same discipline as the
@@ -3074,15 +3107,15 @@ core::arch::global_asm!(
     exit_id = const sol_abi::syscall::process_exit::ID as u64,
 );
 
-/// The measurement payload: `SAMPLES_COUNT` iterations of the null
-/// syscall at step-0's block, each bracketed by serialized `rdtsc` reads
-/// (`lfence` orders the counter read against prior instructions), the
-/// cycle deltas written to the samples page. Then the built-in exit.
-///
-/// Entry contract: RDI = program-page address, RSI = samples-page
-/// address (set by the entry frame), RBX/RBP/R12-R15 callee-saved across
-/// every syscall. Pure register + immediate arithmetic: position
-/// independent, no absolute addresses.
+// The measurement payload: `SAMPLES_COUNT` iterations of the null
+// syscall at step-0's block, each bracketed by serialized `rdtsc` reads
+// (`lfence` orders the counter read against prior instructions), the
+// cycle deltas written to the samples page. Then the built-in exit.
+//
+// Entry contract: RDI = program-page address, RSI = samples-page
+// address (set by the entry frame), RBX/RBP/R12-R15 callee-saved across
+// every syscall. Pure register + immediate arithmetic: position
+// independent, no absolute addresses.
 #[cfg(target_os = "none")]
 core::arch::global_asm!(
     ".section .guest.bench_payload,\"ax\"",
@@ -3124,20 +3157,20 @@ core::arch::global_asm!(
     bexit_id = const sol_abi::syscall::process_exit::ID as u64,
 );
 
-/// The ping-pong payload: the prober (role 0) loops
-/// `rdtsc; port_queue(key); port_wait` — the wait parks it in the
-/// scheduler and the echoer's reply wakes it — and writes the cycle
-/// delta per round trip to the samples page. The echoer (role 1) loops
-/// `port_wait; port_queue` and exits after its last reply. Both exit
-/// through the built-in block. One round trip crosses the park/wake
-/// machinery twice: two context switches.
-///
-/// Entry contract: RDI = program-page address, RSI = samples-page
-/// address (zero for the echoer). Program layout: header [magic,
-/// `count | (role << 32)`] at +0, the send block at step 0 of the
-/// router's grid (+16) and the wait block at step 1 (+224) — both
-/// pre-built by the kernel with the seeded port — and the exit slot at
-/// [`EXIT_BLOCK_OFFSET`].
+// The ping-pong payload: the prober (role 0) loops
+// `rdtsc; port_queue(key); port_wait` — the wait parks it in the
+// scheduler and the echoer's reply wakes it — and writes the cycle
+// delta per round trip to the samples page. The echoer (role 1) loops
+// `port_wait; port_queue` and exits after its last reply. Both exit
+// through the built-in block. One round trip crosses the park/wake
+// machinery twice: two context switches.
+//
+// Entry contract: RDI = program-page address, RSI = samples-page
+// address (zero for the echoer). Program layout: header [magic,
+// `count | (role << 32)`] at +0, the send block at step 0 of the
+// router's grid (+16) and the wait block at step 1 (+224) — both
+// pre-built by the kernel with the seeded port — and the exit slot at
+// [`EXIT_BLOCK_OFFSET`].
 #[cfg(target_os = "none")]
 core::arch::global_asm!(
     ".section .guest.pingpong_payload,\"ax\"",
@@ -3470,22 +3503,18 @@ pub unsafe fn launch() -> ! {
     // The translation's own frames: Limine builds the kernel's page
     // tables out of plain usable RAM and never reserves them, so the
     // pool must be told — otherwise its first allocations land inside
-    // the hierarchy the running kernel is translated through.
-    let mut table_frames = sol_arch::address_space::TableFrameList::new();
+    // the hierarchy the running kernel is translated through. Reuse one
+    // scratch list across all three walks so `launch` stays small on
+    // Limine's boot stack even in debug builds.
+    let mut scratch_frames = sol_arch::address_space::TableFrameList::new();
     // SAFETY: the current CR3 is the kernel's original root, read before
     // anything mutates the hierarchy.
     let kernel_cr3_now = AddressSpace::current_cr3();
-    unsafe {
-        sol_arch::address_space::collect_table_frames(hhdm, kernel_cr3_now, &mut table_frames);
-    }
-    if table_frames.truncated {
-        com1_print("guest FAIL: page-table frames exceeded the exclusion cap");
-        crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
-    }
     // Exactly the pool's cap: a longer list would be silently truncated
     // by the copy (the exact failure the loud checks below exist to
     // prevent).
     let mut excluded = [0u64; sol_arch::frames::MAX_EXCLUDED];
+    let mut excluded_len = 0usize;
     // The kernel image's REAL mapped data frames: the translation's own
     // leaves across the image VA range. The physical span of the loaded
     // FILE is not the physical span of the TRANSLATION — segments map
@@ -3496,8 +3525,6 @@ pub unsafe fn launch() -> ! {
     // dropped entry lets the pool hand kernel frames (or the trampoline)
     // to a guest, so saturation fails the boot instead of shrinking the
     // list.
-    let mut excluded_len = 0usize;
-    let mut image_leaves = sol_arch::address_space::TableFrameList::new();
     // SAFETY: the kernel root is captured before any guest exists.
     unsafe {
         sol_arch::address_space::collect_range_leaf_frames(
@@ -3505,17 +3532,17 @@ pub unsafe fn launch() -> ! {
             kernel_cr3_now,
             core::ptr::addr_of!(__image_start) as u64,
             core::ptr::addr_of!(__image_end) as u64,
-            &mut image_leaves,
+            &mut scratch_frames,
         );
     }
-    if image_leaves.truncated {
+    if scratch_frames.truncated {
         // Saturated: the expansion pushes the image's own 4 KiB frames, so
         // hitting the cap means the image outgrew MAX_TABLE_FRAMES — fail
         // loudly rather than let the pool under-exclude.
         com1_print("guest FAIL: kernel image frames exceeded the exclusion cap");
         crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
     }
-    for &frame in &image_leaves.frames[..image_leaves.len] {
+    for &frame in &scratch_frames.frames[..scratch_frames.len] {
         if excluded_len >= excluded.len() {
             com1_print("guest FAIL: kernel image frames exceeded the exclusion list");
             crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
@@ -3523,7 +3550,17 @@ pub unsafe fn launch() -> ! {
         excluded[excluded_len] = frame;
         excluded_len += 1;
     }
-    for &frame in &table_frames.frames[..table_frames.len] {
+    scratch_frames.len = 0;
+    scratch_frames.truncated = false;
+    // SAFETY: the kernel root is live and read-only here.
+    unsafe {
+        sol_arch::address_space::collect_table_frames(hhdm, kernel_cr3_now, &mut scratch_frames);
+    }
+    if scratch_frames.truncated {
+        com1_print("guest FAIL: page-table frames exceeded the exclusion cap");
+        crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
+    }
+    for &frame in &scratch_frames.frames[..scratch_frames.len] {
         if excluded_len >= excluded.len() {
             com1_print("guest FAIL: table frames exceeded the exclusion list");
             crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
@@ -3619,7 +3656,8 @@ pub unsafe fn launch() -> ! {
         // yield exactly one leaf frame per page it touches — a short count
         // means the walk missed a page (an unmapped page or a huge-leaf
         // edge), and the pool could hand that page's frame out.
-        let mut leaves = sol_arch::address_space::TableFrameList::new();
+        scratch_frames.len = 0;
+        scratch_frames.truncated = false;
         // SAFETY: boot context; the kernel root is live and read-only here.
         unsafe {
             sol_arch::address_space::collect_range_leaf_frames(
@@ -3627,21 +3665,21 @@ pub unsafe fn launch() -> ! {
                 kernel_cr3_now,
                 base,
                 end,
-                &mut leaves,
+                &mut scratch_frames,
             );
         }
         let expected = ((end - 1) >> 12) - (base >> 12) + 1;
-        if leaves.truncated || (leaves.len as u64) != expected {
+        if scratch_frames.truncated || (scratch_frames.len as u64) != expected {
             com1_print_hex(
                 "guest FAIL: kernel static guard walk missed pages: ",
-                leaves.len as u64,
+                scratch_frames.len as u64,
                 " of ",
             );
             com1_print_hex("", expected, " for ");
             com1_print(name);
             crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
         }
-        for &frame in &leaves.frames[..leaves.len] {
+        for &frame in &scratch_frames.frames[..scratch_frames.len] {
             if excluded[..excluded_len].binary_search(&frame).is_err() {
                 com1_print_hex(
                     "guest FAIL: kernel static frame not excluded: ",
@@ -3661,16 +3699,19 @@ pub unsafe fn launch() -> ! {
     unsafe {
         sol_arch::smp::install_ap_idle_entry(ap_host_loop);
     }
-    // SAFETY: exclusive boot write before any guest exists.
+    // SAFETY: exclusive boot write before any guest exists; initialize in
+    // place so Limine's boot stack never stages a ~40 KiB FramePool copy.
     unsafe {
         *HHDM_OFFSET.as_mut_ptr() = hhdm;
-        *FRAME_POOL.as_mut_ptr() = Some(FramePool::from_snapshot_excluding(&snapshot, &excluded));
+        (*FRAME_POOL.as_mut_ptr())
+            .init_from_snapshot_excluding(&snapshot, &excluded[..excluded_len]);
     }
+    POOL_ARMED.store(true, core::sync::atomic::Ordering::Release);
 
     // Arm the task-boundary switch target (run_on_trampoline and
     // call_on_trampoline read it) BEFORE anything runs on the trampoline:
     // without this the first switch would jump to RSP = 0.
-    let top = (core::ptr::addr_of!(TRAMPOLINE_STACK) as usize + 1024 * 1024) as u64;
+    let top = (core::ptr::addr_of!(TRAMPOLINE_STACK) as usize + TRAMPOLINE_STACK_SIZE) as u64;
     // SAFETY: exclusive boot write before any guest exists.
     unsafe {
         *TRAMPOLINE_TOP.as_mut_ptr() = top;
@@ -3753,43 +3794,28 @@ pub unsafe fn launch() -> ! {
 /// The driver: boots the kernel, runs every script, prints the verdicts.
 #[cfg(target_os = "none")]
 extern "sysv64" fn guest_main() -> ! {
-    // Trampoline-stack context; exclusive boot access. Kernel::boot is a
-    // safe function: the safety lives in the statics it writes through.
-    let (kernel, initial) = sol_core::kernel::Kernel::boot(sol_core::process::ProcessLimits {
-        max_handles: sol_core::process::PROCESS_HANDLES as u32,
-        max_objects: 128,
-    })
-    .expect("a bootable kernel");
-    // SAFETY: exclusive write; read through the static afterwards only.
+    // Trampoline-stack context; exclusive boot access. Both `GUEST_KERNEL`
+    // and `DRIVER` are initialized in place in `.bss` so debug codegen never
+    // materializes ~115 KiB `Kernel` or ~56 KiB `Driver` temporaries on the
+    // trampoline stack.
+    //
+    // SAFETY: exclusive boot write before any guest exists.
+    let initial = unsafe { &mut *GUEST_KERNEL.as_mut_ptr() }
+        .boot_in_place(sol_core::process::ProcessLimits {
+            max_handles: sol_core::process::PROCESS_HANDLES as u32,
+            max_objects: 128,
+        })
+        .expect("a bootable kernel");
+    KERNEL_ARMED.store(true, core::sync::atomic::Ordering::Release);
+    // SAFETY: exclusive write; read through `driver_ref` afterwards only.
     unsafe {
-        *GUEST_KERNEL.as_mut_ptr() = Some(kernel);
-        *DRIVER.as_mut_ptr() = Some(Driver {
-            scripts: script_table(),
-            next: 0,
-            failed: false,
-            parent: initial,
-            child_proc_handle: None,
-            child_vmar_handle: None,
-            child_thread_handle: None,
-            child: None,
-            fixture_handles: None,
-            fixture: None,
-            kernel_cr3: AddressSpace::current_cr3(),
-            prog_frame: 0,
-            samples_frame: 0,
-            trace: [0; MAX_STEPS],
-            space: None,
-            tasks: [None, None],
-            current: usize::MAX,
-            sched_port: None,
-            ipc_samples: [0; SAMPLES_COUNT],
-            ipc_run: false,
-            ipc_port_b: None,
-            ap_pin: [None; 2],
-            queue: sol_sched::RunQueue::new(),
-            sched_ticks: core::sync::atomic::AtomicU64::new(0),
-        });
+        let driver = &mut *DRIVER.as_mut_ptr();
+        write_script_table(&mut driver.scripts);
+        driver.parent = initial;
+        driver.kernel_cr3 = AddressSpace::current_cr3();
+        driver.current = usize::MAX;
     }
+    DRIVER_ARMED.store(true, core::sync::atomic::Ordering::Release);
     com1_print("guest: eleven negative boots begin");
     // SAFETY: driver armed; `run_next` enters the first guest and the
     // wave never comes back here.
@@ -3973,7 +3999,7 @@ unsafe fn run_next() -> ! {
             (0x0040_0000, code_frame, MapPerms::UserExec),
             (0x0050_0000, prog_frame, MapPerms::UserRw),
             (0x007f_f000, stack_frame, MapPerms::UserRw),
-            (0x0060_0000, samples_frame, MapPerms::UserRw),
+            (SAMPLES_VA, samples_frame, MapPerms::UserRw),
         ]
     } else {
         &maps[..3]
@@ -4025,7 +4051,7 @@ unsafe fn run_next() -> ! {
         let frame = TrapFrame {
             rax: 0,
             rdi: 0x0050_0000,
-            rsi: if bench { 0x0060_0000 } else { 0 },
+            rsi: if bench { SAMPLES_VA } else { 0 },
             rdx: 0,
             r10: 0,
             r8: 0,
