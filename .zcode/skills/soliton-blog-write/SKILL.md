@@ -1,12 +1,12 @@
 ---
 name: soliton-blog-write
-description: Write and publish original, professor-to-student HTML tutorial posts in docs/blog/ — sequential 6-question pedagogy, clickable paragraph anchors, dashed-underline margin/endnote term glosses, rich inline SVG diagrams, toy-to-real annotated code, and file:// + HTTP integrity while preserving the Seijaku V2 page style.
-when_to_use: Load when writing, remaking, annotating code, drawing SVG diagrams, or publishing HTML blog entries under docs/blog/.
+description: Write and publish original, professor-to-student HTML tutorial posts at the root of branch gh-pages (GitHub Pages) — sequential 6-question pedagogy, clickable paragraph anchors, dashed-underline margin/endnote term glosses, rich inline SVG diagrams, toy-to-real annotated code, and file:// + HTTP integrity while preserving the Seijaku V2 page style.
+when_to_use: Load when writing, remaking, annotating code, drawing SVG diagrams, or publishing HTML blog entries on the `gh-pages` branch (`../soliton-wt/gh-pages/`).
 ---
 
 # Writing & Publishing Soliton Tutorial Blog Posts
 
-Turn a verified `soliton-blog-plan` blueprint into calm, crystal-clear, technically rigorous HTML matching the existing **Seijaku (静寂 · Stillness) · V2 Book Serif** stylesheet (`docs/blog/css/style.css`) — **never changing the page style**.
+Turn a verified `soliton-blog-plan` blueprint into calm, crystal-clear, technically rigorous HTML matching the existing **Seijaku (静寂 · Stillness) · V2 Book Serif** stylesheet (`css/style.css` at the root of orphan branch `gh-pages`) — **never changing the page style**.
 
 ## 1. Prose Style: Professor-to-Student, Sequential, Original
 
@@ -114,12 +114,13 @@ If the same term is used repeatedly in a post, link its **first** occurrence (so
   (Putting `id="cite-N"` on the `<a class="cite">` itself — `<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>` — avoids colliding with `<p id="p-S-P">`!)
 - In `#references`, list `[1]`..`[n]` strictly in order of first appearance, giving full provenance (spec volume/section, ADR, exact repo path/commit, or open textbook/paper URL/title) and a return link `<a class="ref-back" href="#cite-N" aria-label="Return to citation N">&hookleftarrow;</a>`.
 
-## 8. Preserve Page Style, Folder Layout, and `file://` Parity
+## 8. Preserve Page Style, `gh-pages` Root Layout, and `file://` Parity
 
-- **Do NOT change the Seijaku V2 page style** in `docs/blog/css/style.css` (palette, typography, three-column canvas, spacing, cards, nav, or header). Only use documented existing classes and tokens.
-- Keep the exact sequential folder structure:
+- **Do NOT change the Seijaku V2 page style** in `css/style.css` on branch `gh-pages` (palette, typography, three-column canvas, spacing, cards, nav, or header). Only use documented existing classes and tokens.
+- **Branch & worktree:** the blog lives on orphan branch **`gh-pages`** at repository root `/` (served by GitHub Pages at `https://iritur.github.io/soliton/`), **never** on `main`. Edit it inside a worktree checked out to `gh-pages` (e.g., `../soliton-wt/gh-pages`), keeping `.nojekyll` at the root so GitHub Pages serves static HTML verbatim. Keep the exact sequential folder structure:
 ```text
-docs/blog/
+gh-pages:/ (GitHub Pages root)
+├── .nojekyll               # disable Jekyll so raw static HTML/SVG serves untouched
 ├── index.html              # archive, curriculum list & progress strip
 ├── css/style.css           # single shared Seijaku V2 Book Serif stylesheet
 ├── workflow/index.html     # engineering workflow & T0–T5 tiers
@@ -136,19 +137,19 @@ docs/blog/
 └── 09/index.html           # 09 — Hardware timekeeping: TSC, CPUID 0x15 & deadlines
 ```
 - **Constant top navigation:** `Index`, `Workflow`, `Milestones`, `Phases` with explicit relative `index.html` hrefs (`../index.html`, etc.).
-- **Explicit relative `index.html` links everywhere** — never root-absolute (`/css/style.css`) and never bare directories (`../01/`), so `file://` and HTTP behave identically.
+- **Explicit relative `index.html` links everywhere** — never root-absolute (`/css/style.css`, which also breaks under GitHub Pages `/soliton/` project paths!) and never bare directories (`../01/`), so `file://` and GitHub Pages behave identically.
 - **Zero external asset requests:** no Google Fonts, no CDN CSS/JS, no remote images. (Textual references/study links inside `#references` may name authoritative open URLs/titles, never loaded as page assets.)
 - **Keep `Contents` synced:** the sticky right `.toc-rail` must list every `<section id="...">` on the page in exact order (including `#glossary` and `#references`).
-- **Sync hub pages:** whenever adding or renumbering entries, update `docs/blog/index.html`, neighbour pagers (`(NN-1)` and `(NN+1)`), and any cross-links in `workflow/`, `milestones/`, and `phases/`.
+- **Sync hub pages:** whenever adding or renumbering entries, update `index.html`, neighbour pagers (`(NN-1)` and `(NN+1)`), and any cross-links in `workflow/`, `milestones/`, and `phases/`.
 
 ## 9. Pre-Publish Verification Checklist
 
-Before committing any blog change, verify mechanically with `python3 -I` (zero shell scripts):
-- [ ] Every relative file `href` across all `docs/blog/**/index.html` resolves to an existing file on disk (explicit `index.html`, no bare directories, no root-absolute paths).
+Before committing and pushing to `gh-pages`, verify mechanically with `python3 -I` (zero shell scripts):
+- [ ] `.nojekyll` exists at the `gh-pages` root, and every relative file `href` across all `**/index.html` resolves to an existing file on disk (explicit `index.html`, no bare directories, no root-absolute paths).
 - [ ] Every `#fragment` (intra-page and cross-page `../NN/index.html#p-S-P`) resolves to a real, unique `id="..."` on its target page; zero duplicate IDs.
 - [ ] Every bidirectional pair matches: `#t-mn-N` <-> `#mn-N`, `#t-g-*` <-> `#g-*`, `#cite-N` <-> `#ref-N`, `#cn-*` code marks <-> `.code-notes li`.
 - [ ] Every HTML `<table>` has consistent column counts across `<thead>` and every `<tbody>` row.
 - [ ] Every `<svg>` has `aria-hidden="true"` (decorative) or `role="img"` + `<title>` + `<desc>`, and every bit width / formula inside SVGs is arithmetically verified.
 - [ ] Zero external `http://`/`https://` `<link>`, `<script>`, or `<img>` asset loads and zero emoji characters.
-- [ ] Every code excerpt, file path, test count, and serial marker matches current `HEAD`, and every performance number satisfies I8 (baseline + workload + reproduction).
-- [ ] `python3 -I tools/scripts/verify.py --tier 2` passes cleanly.
+- [ ] Every code excerpt, file path, test count, and serial marker matches current `main` `HEAD`, and every performance number satisfies I8 (baseline + workload + reproduction).
+- [ ] If any `main` files (skills/AGENTS) also changed, `python3 -I tools/scripts/verify.py --tier 2` passes cleanly on `main`.

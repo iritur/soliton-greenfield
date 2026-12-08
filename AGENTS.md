@@ -85,7 +85,8 @@ the plan and the decisions.
   `commit_handoff` (committer lands the verified pending unit once), and `blog_handoff`
   (default on: after a green gate soliton-blogger journals the unit when it is a large or
   logically complete block of code or a soliton subsystem — a new entry, a milestones/phases
-  update, or an explicit no-op for small units). Studio auto-routes `docs/blog/` tasks to
+  update, or an explicit no-op for small units). Studio auto-routes blog tasks (hosted at
+  repository root `/` on orphan branch `gh-pages` via `../soliton-wt/gh-pages` for GitHub Pages) to
   the blogger, other docs-only tasks to the documenter and infra-only tasks to DevOps from
   `writeScope`, routes trust-boundary diffs to the security reviewer, and ends with
   soliton-blogger journaling the merged delivery — same agent count, better persona.
@@ -108,7 +109,7 @@ the plan and the decisions.
 
 intent → spec → plan → diff → review → claim (`docs/plan/18-decisions.md`, ADR-020), and
 then — when the claim is a large or logically complete block of code or a subsystem — the
-journal (`docs/blog/`, soliton-blogger via the workflow `blog_handoff`). A one-line fix does
+journal (orphan branch `gh-pages` at `/`, soliton-blogger via the workflow `blog_handoff`). A one-line fix does
 not need the ceremony. An agent may propose a change; it may not approve or merge one.
 
 ## Common mistakes
