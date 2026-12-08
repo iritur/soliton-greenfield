@@ -863,6 +863,13 @@ struct GuestTask {
 enum TaskState {
     /// Never entered, or woken after a park: `enter_user` may run it.
     Ready,
+    /// Picked or posted and currently resident in ring 3 on some CPU.
+    /// Not queued and not re-posted: the pick loop's pinned-task post
+    /// would otherwise overwrite the mailbox behind a running task, and
+    /// the AP would consume the stale entry after the task's exit —
+    /// `enter_user` on the saved exit frame (rip past the payload's last
+    /// syscall, rax = the answer), which faults in ring 3.
+    Running,
     /// Parked in a blocking arm: not scheduled until a wake list names it.
     Parked,
     /// `process_exit` completed: tombstoned in the core, handles closed.
@@ -990,8 +997,6 @@ fn dispatch_unlock() {
 extern "sysv64" fn ap_host_loop(slot: usize) -> ! {
     loop {
         if let Some(task) = sol_arch::smp::ap_take_work(slot) {
-            com1_print_hex("dbg: ap slot ", slot as u64, " took task ");
-            com1_print_hex("", task as u64, "");
             resume_task_on_ap(task, slot);
         }
         // SAFETY: the sti/hlt pair sleeps with interrupts enabled — the
@@ -1012,11 +1017,23 @@ extern "sysv64" fn ap_host_loop(slot: usize) -> ! {
 /// task's park/exit re-enter the router, which returns to the loop).
 #[cfg(target_os = "none")]
 fn resume_task_on_ap(task: usize, slot: usize) -> ! {
-    let (prog_frame, saved, kstack_top) = {
+    let (prog_frame, saved, kstack_top, exited) = {
         let driver = unsafe { driver_ref() };
         let t = driver.tasks[task].as_ref().expect("posted task exists");
-        (t.prog_frame, t.saved, t.kstack_top)
+        (
+            t.prog_frame,
+            t.saved,
+            t.kstack_top,
+            t.state == TaskState::Exited,
+        )
     };
+    // A stale mailbox entry may name a task that already exited (a post
+    // races the run it names). Resuming the saved exit frame would fault
+    // in ring 3; park again instead — the exit tombstone stays
+    // authoritative.
+    if exited {
+        park_return_on_ap(slot);
+    }
     // The AP's own per-CPU stack switch: the syscall stub lands here.
     // SAFETY: the bank is this AP's exclusively-owned per-CPU area.
     unsafe {
@@ -1031,37 +1048,14 @@ fn resume_task_on_ap(task: usize, slot: usize) -> ! {
     // each other's program pages.
     sol_arch::smp::set_prog_frame(prog_frame);
     sol_arch::smp::set_current_task(task);
-    com1_print_hex(
-        "dbg: bsp STAR ",
-        {
-            let lo: u32;
-            let hi: u32;
-            // SAFETY: rdmsr is ring-0-only, no memory operands.
-            unsafe {
-                core::arch::asm!("rdmsr", in("ecx") 0xC000_0081u32, out("eax") lo, out("edx") hi, options(nostack));
-            }
-            (u64::from(hi) << 32) | u64::from(lo)
-        },
-        "",
-    );
-    com1_print_hex("dbg: resumed task ", task as u64, " on slot ");
-    com1_print_hex("", slot as u64, "");
-    com1_print_hex("dbg: saved.user_cs ", saved.user_cs, " saved.user_ss ");
-    com1_print_hex("", saved.user_ss, " saved.rip ");
-    com1_print_hex("", saved.user_rip, "");
-    com1_print_hex(
-        "dbg: ap STAR ",
-        {
-            let lo: u32;
-            let hi: u32;
-            // SAFETY: rdmsr is ring-0-only, no memory operands.
-            unsafe {
-                core::arch::asm!("rdmsr", in("ecx") 0xC000_0081u32, out("eax") lo, out("edx") hi, options(nostack));
-            }
-            (u64::from(hi) << 32) | u64::from(lo)
-        },
-        "",
-    );
+    // The task is resident here now: the pick loop's post loop must not
+    // re-post it behind a running exit (see the Running variant's doc).
+    {
+        let driver = unsafe { driver_ref() };
+        if let Some(Some(t)) = driver.tasks.get_mut(task) {
+            t.state = TaskState::Running;
+        }
+    }
     let space = unsafe { driver_ref() }.tasks[task]
         .as_ref()
         .expect("posted task exists")
@@ -1771,15 +1765,6 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
     let sched_task = sol_arch::smp::current_task();
     if let Some(task) = sched_task {
         let on_ap = sol_arch::smp::this_cpu_slot() != 0;
-        if on_ap {
-            com1_print_hex(
-                "dbg: router slot ",
-                sol_arch::smp::this_cpu_slot() as u64,
-                " task ",
-            );
-            com1_print_hex("", task as u64, " id ");
-            com1_print_hex("", u64::from(id), "");
-        }
         // The answer words are the KERNEL's only after a successful
         // dispatch: a refusal leaves `args` holding the guest's own block
         // words, so every scheduler decision below (wake, delivered, park,
@@ -1902,8 +1887,6 @@ fn answer_syscall_impl(frame: &mut TrapFrame) {
                 }
             }
             if on_ap {
-                com1_print_hex("dbg: park task ", task as u64, " on slot ");
-                com1_print_hex("", sol_arch::smp::this_cpu_slot() as u64, "");
                 // The AP has no pick loop: back to its idle stack; the
                 // posted wake IPI drives it. NEVER the BSP's trampoline —
                 // one shared stack, two CPUs.
@@ -2646,6 +2629,7 @@ extern "sysv64" fn sched_pick_trampoline() -> ! {
                     // The record rides on the task while it runs or parks; a
                     // wake re-queues it, an exit drops it.
                     t.sched = Some(record);
+                    t.state = TaskState::Running;
                 }
                 slot
             })
@@ -2696,6 +2680,11 @@ extern "sysv64" fn sched_pick_trampoline() -> ! {
         let mut any_parked = false;
         let mut all_exited = true;
         let mut any_postable = false;
+        // A task resident in ring 3 on an AP is neither parked nor
+        // postable, but its park or exit is still inbound: it counts as
+        // progress, or the bound below would declare the run wedged while
+        // an AP-hosted task is simply mid-flight.
+        let mut any_running = false;
         {
             let driver = unsafe { driver_ref() };
             // AP-exited tasks are torn down HERE (the AP cannot run the
@@ -2718,11 +2707,12 @@ extern "sysv64" fn sched_pick_trampoline() -> ! {
                     if t.state == TaskState::Parked {
                         any_parked = true;
                     }
+                    if t.state == TaskState::Running {
+                        any_running = true;
+                    }
                     if t.state == TaskState::Ready {
                         if let Some(pin) = driver.ap_pin[i] {
                             sol_arch::smp::ap_post_work(pin, i);
-                            com1_print_hex("dbg: post task ", i as u64, " -> slot ");
-                            com1_print_hex("", pin as u64, "");
                             // SAFETY: the pin names a live, started AP.
                             unsafe {
                                 let _ = sol_arch::smp::wake_ap_slot(hhdm, pin);
@@ -2741,9 +2731,10 @@ extern "sysv64" fn sched_pick_trampoline() -> ! {
             }
             sched_finish_script();
         }
-        if !any_parked && !any_postable {
-            // Nothing parked, nothing postable, nothing queued: the run can
-            // never progress again.
+        if !any_parked && !any_postable && !any_running {
+            // Nothing parked, nothing postable, nothing queued, and
+            // nothing mid-flight on an AP: the run can never progress
+            // again.
             com1_print("guest FAIL: scheduler stuck (no ready task, none parked)");
             crate::guest_exit(sol_arch::QEMU_DEBUG_EXIT_FAILURE);
         }
