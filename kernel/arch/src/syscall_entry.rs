@@ -41,8 +41,14 @@ pub const IA32_FMASK: u32 = 0xC000_0084;
 
 /// The full `IA32_STAR` value for this GDT layout: bits 47..32 name the
 /// kernel CS (`syscall` loads CS from there, SS from +8, which is our
-/// kernel data slot), bits 63..48 the user CS base (`sysret` loads CS
-/// from it with RPL 3, SS from +8 — the user data slot).
+/// kernel data slot), bits 63..48 the user CS base. The user side is
+/// backend-split: Intel's 64-bit SYSRET computes CS = STAR[63:48] + 16
+/// (→ selector 0x38, the `user_code_alt` slot) while the AMD/TCG
+/// convention takes STAR[63:48] itself (→ 0x28, entry 5); both SS
+/// computations agree on STAR[63:48] + 8 (the user data slot). Both
+/// target slots therefore hold valid user code descriptors, and SYSRET's
+/// fixed descriptor caches make ring 3 run identically until the first
+/// IRET validates whichever selector was loaded.
 pub const STAR_VALUE: u64 =
     ((KERNEL_CODE_SELECTOR as u64) << 32) | ((USER_CODE_SELECTOR_BASE as u64) << 48);
 
@@ -216,17 +222,19 @@ core::arch::global_asm!(
     "pop rsi",
     "pop rdi",
     // RSP now points at the tail: [rsp] = user RIP, [rsp + 16] = user
-    // RFLAGS, [rsp + 24] = user RSP. SYSRET restores RIP/RFLAGS from
-    // RCX/R11 but never touches RSP — the guest's stack pointer must be
-    // reloaded from the frame explicitly (a first draft left the kernel
-    // stack pointer in RSP; register-only payloads hid it).
+    // RFLAGS, [rsp + 24] = user RSP (qwords 2 and 3 from here; qword 4 is
+    // user SS — reading it for the RSP handed the guest the SS constant
+    // as its stack pointer). SYSRET restores RIP/RFLAGS from RCX/R11 but
+    // never touches RSP — the guest's stack pointer must be reloaded from
+    // the frame explicitly (a first draft left the kernel stack pointer
+    // in RSP; register-only payloads hid it).
     "mov rcx, [rsp]",
     "mov r11, [rsp + {rflags_off} * 8]",
     // SFMASK cleared IF on the way in; ring 3 can never clear it itself,
     // so the resumed guest always runs interruptible (see USER_IF).
     "or r11, {user_if}",
     // RSP loads the guest's stack pointer from the tail slot LAST: the
-    // read-then-write single instruction reads [rsp + 32] before
+    // read-then-write single instruction reads [rsp + 24] before
     // overwriting RSP with it.
     "mov rsp, [rsp + {usrsp_off} * 8]",
     "swapgs",
@@ -238,7 +246,7 @@ core::arch::global_asm!(
     user_cs = const USER_CS,
     // Tail qword offsets from the post-pop RSP.
     rflags_off = const 2,
-    usrsp_off = const 4,
+    usrsp_off = const 3,
     user_if = const USER_IF,
 );
 
@@ -471,8 +479,10 @@ mod tests {
         assert_eq!(USER_CODE_SELECTOR_BASE, 0x28);
         // syscall: CS = STAR[47:32] = 0x08, SS = +8 = 0x10 (kernel data).
         assert_eq!(STAR_VALUE >> 32 & 0xffff, 0x08);
-        // sysret: CS = STAR[63:48]|3 = 0x2b, SS = (+8)|3 = 0x33 (user data
-        // at GDT index 6).
+        // sysret SS = (STAR[63:48]+8)|3 = 0x33 (user data at GDT index 6)
+        // on every backend. The sysret CS is backend-split: Intel's
+        // 64-bit SYSRET adds 16 (0x38|3 = 0x3b, the user_code_alt slot)
+        // where AMD/TCG takes the base itself (0x28|3 = 0x2b, entry 5).
         assert_eq!(STAR_VALUE >> 48 & 0xffff, 0x28);
         assert_eq!(USER_CS, 0x2b);
         assert_eq!(USER_SS, 0x33);

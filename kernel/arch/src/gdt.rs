@@ -51,9 +51,15 @@ impl SegmentDescriptor {
     pub const KERNEL_CODE: Self = Self(0x00_AF_9A_00_00_00_FF_FF);
     /// Kernel data segment: present, ring 0, data, read/write, big.
     pub const KERNEL_DATA: Self = Self(0x00_CF_92_00_00_00_FF_FF);
-    /// 64-bit user code segment: present, ring 3, code, exec/read, L=1
-    /// (same encoding as the kernel segment with DPL=3, access byte 0xEA).
-    pub const USER_CODE: Self = Self(0x00_AF_EA_00_00_00_FF_FF);
+    /// 64-bit user code segment: present, ring 3, S=1, code, exec/read,
+    /// L=1 — the kernel code encoding with DPL=3, access byte 0xFA
+    /// (0x80 present | 0x60 DPL=3 | 0x10 S | 0x0A code+read). The S bit
+    /// is load-bearing: SYSRET installs fixed descriptor-cache values and
+    /// never reads this table, but the first IRET back into ring 3
+    /// validates the selector here — a system-type descriptor (an earlier
+    /// 0xEA lacked 0x10) is rejected as "not a code segment" with
+    /// #GP(selector), the KVM-only fatal of the AP-guest slice.
+    pub const USER_CODE: Self = Self(0x00_AF_FA_00_00_00_FF_FF);
     /// User data segment: present, ring 3, data, read/write, big
     /// (access byte 0xF2: DPL=3, writable, D/B set for the flat model).
     pub const USER_DATA: Self = Self(0x00_CF_F2_00_00_00_FF_FF);
@@ -199,6 +205,20 @@ pub struct KernelGdt {
     pub user_code: SegmentDescriptor,
     /// Entry 6 — user data (`USER_DATA_SELECTOR`).
     pub user_data: SegmentDescriptor,
+    /// Entry 7 — a SECOND copy of the user code descriptor, named by
+    /// selector 0x38|3 = 0x3B. The fast-return backends disagree on where
+    /// SYSRET takes the user CS from: Intel's 64-bit SYSRET computes
+    /// CS = IA32_STAR[63:48] + 16 (0x28 + 0x10 = 0x38, this slot) while
+    /// the AMD/TCG convention takes IA32_STAR[63:48] itself (0x28, entry
+    /// 5). SYSRET installs fixed descriptor caches without reading the
+    /// table, so ring 3 runs either way — the first IRET back validates
+    /// the selector against this table, so BOTH slots must name a valid
+    /// user code descriptor. Reversal: one entry suffices again if the
+    /// kernel ever pins STAR to a single backend's convention.
+    pub user_code_alt: SegmentDescriptor,
+    /// Entry 8 — a second copy of the user data descriptor (the pair for
+    /// entry 7, keeping any CS/SS base+8 computation inside the limit).
+    pub user_data_alt: SegmentDescriptor,
 }
 
 impl KernelGdt {
@@ -213,6 +233,8 @@ impl KernelGdt {
             tss_upper: SystemDescriptorUpper::new(tss_base),
             user_code: SegmentDescriptor::USER_CODE,
             user_data: SegmentDescriptor::USER_DATA,
+            user_code_alt: SegmentDescriptor::USER_CODE,
+            user_data_alt: SegmentDescriptor::USER_DATA,
         }
     }
 
@@ -345,6 +367,27 @@ pub unsafe fn arm_ap_tables(slot: usize, rsp0: u64) {
             AP_GLOBAL_DESCRIPTOR_TABLE[slot].as_mut_ptr(),
             KernelGdt::new(tss_base, TSS_LIMIT),
         );
+    }
+}
+
+/// Sets bank `slot`'s TSS RSP0 to `top` — the task kernel stack the AP's
+/// next ring-3 -> ring-0 interrupt frame lands on.
+///
+/// # Safety
+///
+/// Ring 0; the AP bank is exclusively owned by its CPU between its
+/// bring-up and this write, and no interrupt may fire mid-rewrite (IF is
+/// clear in the kernel).
+pub unsafe fn set_ap_tss_rsp0(slot: usize, top: u64) {
+    // SAFETY: the AP's own TSS bank, written raw like `arm_ap_tables`.
+    let tss = AP_TASK_STATE_SEGMENT[slot].as_mut_ptr();
+    // SAFETY: RSP0 is the first qword of the wrapped TSS (rsp[0] at byte
+    // offset 4 of the struct — unaligned for a u64, hence write_unaligned).
+    // Deref of the AP's own TSS static (bank exclusivity above).
+    let field = unsafe { core::ptr::addr_of_mut!((*tss).0.rsp[0]) };
+    // SAFETY: byte offset within the 112-byte aligned placement wrapper.
+    unsafe {
+        core::ptr::write_unaligned(field, top);
     }
 }
 
@@ -533,12 +576,14 @@ mod tests {
 
     #[test]
     fn user_code_and_data_are_dpl3_counterparts_of_the_kernel_segments() {
-        // User code: the kernel code encoding with DPL=3 (access 0xEA).
+        // User code: the kernel code encoding with DPL=3 (access 0xFA:
+        // P | DPL3 | S | code+read — the S bit keeps IRET's descriptor
+        // validation happy; 0xEA read back as a system descriptor).
         let code = SegmentDescriptor::USER_CODE;
         assert!(code.is_present());
         assert_eq!(code.dpl(), 3);
         assert_eq!(code.type_field(), 0xA);
-        assert_eq!(code.bits() >> 40 & 0xff, 0xEA, "access byte");
+        assert_eq!(code.bits() >> 40 & 0xff, 0xFA, "access byte");
         assert_eq!(code.bits() >> 48 & 0xff, 0xAF, "G=1 L=1, same as kernel");
         // User data: kernel data with DPL=3 (access 0xF2).
         let data = SegmentDescriptor::USER_DATA;
@@ -601,10 +646,12 @@ mod tests {
     }
 
     #[test]
-    fn gdt_layout_holds_seven_entries_with_tss_spanning_two() {
-        // 6x8 descriptor bytes + 8 TSS upper half = 56, padded to the
-        // 16-byte alignment.
-        assert_eq!(size_of::<KernelGdt>(), 64);
+    fn gdt_layout_holds_nine_entries_with_tss_spanning_two() {
+        // 8x8 descriptor bytes + 8 TSS upper half = 72, padded to the
+        // 16-byte alignment. Entries 7/8 are the alternate user copies:
+        // Intel's 64-bit SYSRET takes the user CS from STAR[63:48]+16,
+        // naming entry 7 (0x3B) where AMD/TCG names entry 5 (0x2B).
+        assert_eq!(size_of::<KernelGdt>(), 80);
         assert_eq!(align_of::<KernelGdt>(), 16);
         let tss_addr = 0x1234_5600_u64;
         let gdt = KernelGdt::new(tss_addr, 95);
@@ -615,6 +662,8 @@ mod tests {
         assert_eq!(gdt.tss_upper.bits(), (tss_addr >> 32) & 0x00ff_ffff);
         assert_eq!(gdt.user_code, SegmentDescriptor::USER_CODE);
         assert_eq!(gdt.user_data, SegmentDescriptor::USER_DATA);
+        assert_eq!(gdt.user_code_alt, SegmentDescriptor::USER_CODE);
+        assert_eq!(gdt.user_data_alt, SegmentDescriptor::USER_DATA);
     }
 
     #[test]
