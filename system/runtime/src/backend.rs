@@ -13,7 +13,7 @@
 //! deterministic collections (`Vec`, `VecDeque`, `BTreeMap`) with zero
 //! `unsafe`, zero `std::time`, and zero ambient randomness.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use sol_abi::syscall::RightsRequirement;
@@ -820,115 +820,184 @@ impl HostState {
         Ok(None)
     }
 
-    /// Release one reference to `obj_id`, running iterative object teardown
-    /// (unread channel handles, peer-closed edges, observer cancellation) with
-    /// zero recursion.
+    fn close_channel_end(&mut self, pair: u64, side: ChannelSide, pending: &mut VecDeque<ObjId>) {
+        let mut cancelled_observers = Vec::new();
+        let mut peer_packets = Vec::new();
+        let mut unread_handles = Vec::new();
+
+        let Some(ch) = self.channels.get_mut(&pair) else {
+            return;
+        };
+        if ch.closed[side.idx()] {
+            return;
+        }
+        let peer = side.other();
+        let old_peer_signals = ch.signals(peer);
+        ch.refs[side.idx()] = 0;
+        ch.closed[side.idx()] = true;
+        let new_peer_signals = ch.signals(peer);
+
+        cancelled_observers.append(&mut ch.observers[side.idx()]);
+        if !ch.closed[peer.idx()] {
+            peer_packets = Self::fire_observers(
+                &mut ch.observers[peer.idx()],
+                old_peer_signals,
+                new_peer_signals,
+            );
+        }
+        while let Some(msg) = ch.inboxes[side.idx()].pop_front() {
+            unread_handles.extend(msg.handles);
+        }
+        let remove_pair = ch.closed[0] && ch.closed[1];
+
+        if remove_pair {
+            self.channels.remove(&pair);
+        }
+        for obs in cancelled_observers {
+            self.queue_observer_packet(obs.port_id, PortPacket::cancelled(obs.key, 0));
+        }
+        for (port_id, pkt) in peer_packets {
+            self.queue_observer_packet(port_id, pkt);
+        }
+        for i in 0..unread_handles.len() {
+            let carried = unread_handles[i];
+            if !carried.revoked {
+                self.relink_all(carried.vacated, carried.parent);
+                Self::relink_slice(
+                    &mut unread_handles[i + 1..],
+                    carried.vacated,
+                    carried.parent,
+                );
+                pending.push_back(carried.obj_id);
+            }
+        }
+    }
+
+    /// Return every open channel endpoint unreachable from live handle-table
+    /// slots through reachable channel inboxes (mirrors
+    /// `kernel/core/src/kernel.rs::sweep_unreachable_channels`).
+    fn find_unreachable_channel_ends(&self) -> Vec<(u64, ChannelSide)> {
+        let mut reachable = BTreeSet::new();
+        let mut worklist = VecDeque::new();
+
+        for slot in &self.slots {
+            if slot.occupied
+                && let ObjId::ChannelEnd { pair, side } = slot.obj_id
+                && reachable.insert((pair, side))
+            {
+                worklist.push_back((pair, side));
+            }
+        }
+
+        while let Some((pair, side)) = worklist.pop_front() {
+            let Some(ch) = self.channels.get(&pair) else {
+                continue;
+            };
+            for msg in &ch.inboxes[side.idx()] {
+                for carried in &msg.handles {
+                    if !carried.revoked
+                        && let ObjId::ChannelEnd {
+                            pair: target_pair,
+                            side: target_side,
+                        } = carried.obj_id
+                        && reachable.insert((target_pair, target_side))
+                    {
+                        worklist.push_back((target_pair, target_side));
+                    }
+                }
+            }
+        }
+
+        let mut unreachable = Vec::new();
+        for (&pair, ch) in &self.channels {
+            for side in [ChannelSide::A, ChannelSide::B] {
+                if !ch.closed[side.idx()] && !reachable.contains(&(pair, side)) {
+                    unreachable.push((pair, side));
+                }
+            }
+        }
+        unreachable
+    }
+
+    /// Release one reference to each `ObjId`, running iterative object teardown
+    /// (unread channel handles, peer-closed edges, observer cancellation, and
+    /// unreachable channel cycle reclamation) with zero recursion.
     fn release_objects(&mut self, initial: Vec<ObjId>) {
         let mut pending = VecDeque::from(initial);
-        while let Some(obj_id) = pending.pop_front() {
-            match obj_id {
-                ObjId::ChannelEnd { pair, side } => {
-                    let mut cancelled_observers = Vec::new();
-                    let mut peer_packets = Vec::new();
-                    let mut unread_handles = Vec::new();
-                    let mut remove_pair = false;
-
-                    if let Some(ch) = self.channels.get_mut(&pair) {
-                        if ch.refs[side.idx()] > 0 {
-                            ch.refs[side.idx()] -= 1;
+        loop {
+            while let Some(obj_id) = pending.pop_front() {
+                match obj_id {
+                    ObjId::ChannelEnd { pair, side } => {
+                        let should_close = if let Some(ch) = self.channels.get_mut(&pair) {
+                            if ch.refs[side.idx()] > 0 {
+                                ch.refs[side.idx()] -= 1;
+                            }
+                            ch.refs[side.idx()] == 0 && !ch.closed[side.idx()]
+                        } else {
+                            false
+                        };
+                        if should_close {
+                            self.close_channel_end(pair, side, &mut pending);
                         }
-                        if ch.refs[side.idx()] == 0 && !ch.closed[side.idx()] {
-                            let peer = side.other();
-                            let old_peer_signals = ch.signals(peer);
-                            ch.closed[side.idx()] = true;
-                            let new_peer_signals = ch.signals(peer);
-
-                            cancelled_observers.append(&mut ch.observers[side.idx()]);
-                            if !ch.closed[peer.idx()] {
-                                peer_packets = Self::fire_observers(
-                                    &mut ch.observers[peer.idx()],
-                                    old_peer_signals,
-                                    new_peer_signals,
+                    }
+                    ObjId::Event(id) => {
+                        let mut dead = false;
+                        if let Some(ev) = self.events.get_mut(&id) {
+                            if ev.refs > 0 {
+                                ev.refs -= 1;
+                            }
+                            dead = ev.refs == 0;
+                        }
+                        if dead && let Some(ev) = self.events.remove(&id) {
+                            for obs in ev.observers {
+                                self.queue_observer_packet(
+                                    obs.port_id,
+                                    PortPacket::cancelled(obs.key, 0),
                                 );
                             }
-                            while let Some(msg) = ch.inboxes[side.idx()].pop_front() {
-                                unread_handles.extend(msg.handles);
-                            }
-                            remove_pair = ch.closed[0] && ch.closed[1];
                         }
                     }
+                    ObjId::Port(id) => {
+                        let mut dead = false;
+                        if let Some(port) = self.ports.get_mut(&id) {
+                            if port.refs > 0 {
+                                port.refs -= 1;
+                            }
+                            dead = port.refs == 0;
+                        }
+                        if dead {
+                            self.ports.remove(&id);
+                            for ev in self.events.values_mut() {
+                                ev.observers.retain(|o| o.port_id != id);
+                            }
+                            for ch in self.channels.values_mut() {
+                                for obs_list in &mut ch.observers {
+                                    obs_list.retain(|o| o.port_id != id);
+                                }
+                            }
+                        }
+                    }
+                    ObjId::Vmo(id) => {
+                        let mut dead = false;
+                        if let Some(vmo) = self.vmos.get_mut(&id) {
+                            if vmo.refs > 0 {
+                                vmo.refs -= 1;
+                            }
+                            dead = vmo.refs == 0;
+                        }
+                        if dead {
+                            self.vmos.remove(&id);
+                        }
+                    }
+                }
+            }
 
-                    if remove_pair {
-                        self.channels.remove(&pair);
-                    }
-                    for obs in cancelled_observers {
-                        self.queue_observer_packet(obs.port_id, PortPacket::cancelled(obs.key, 0));
-                    }
-                    for (port_id, pkt) in peer_packets {
-                        self.queue_observer_packet(port_id, pkt);
-                    }
-                    for i in 0..unread_handles.len() {
-                        let carried = unread_handles[i];
-                        if !carried.revoked {
-                            self.relink_all(carried.vacated, carried.parent);
-                            Self::relink_slice(
-                                &mut unread_handles[i + 1..],
-                                carried.vacated,
-                                carried.parent,
-                            );
-                            pending.push_back(carried.obj_id);
-                        }
-                    }
-                }
-                ObjId::Event(id) => {
-                    let mut dead = false;
-                    if let Some(ev) = self.events.get_mut(&id) {
-                        if ev.refs > 0 {
-                            ev.refs -= 1;
-                        }
-                        dead = ev.refs == 0;
-                    }
-                    if dead && let Some(ev) = self.events.remove(&id) {
-                        for obs in ev.observers {
-                            self.queue_observer_packet(
-                                obs.port_id,
-                                PortPacket::cancelled(obs.key, 0),
-                            );
-                        }
-                    }
-                }
-                ObjId::Port(id) => {
-                    let mut dead = false;
-                    if let Some(port) = self.ports.get_mut(&id) {
-                        if port.refs > 0 {
-                            port.refs -= 1;
-                        }
-                        dead = port.refs == 0;
-                    }
-                    if dead {
-                        self.ports.remove(&id);
-                        for ev in self.events.values_mut() {
-                            ev.observers.retain(|o| o.port_id != id);
-                        }
-                        for ch in self.channels.values_mut() {
-                            for obs_list in &mut ch.observers {
-                                obs_list.retain(|o| o.port_id != id);
-                            }
-                        }
-                    }
-                }
-                ObjId::Vmo(id) => {
-                    let mut dead = false;
-                    if let Some(vmo) = self.vmos.get_mut(&id) {
-                        if vmo.refs > 0 {
-                            vmo.refs -= 1;
-                        }
-                        dead = vmo.refs == 0;
-                    }
-                    if dead {
-                        self.vmos.remove(&id);
-                    }
-                }
+            let unreachable = self.find_unreachable_channel_ends();
+            if unreachable.is_empty() {
+                break;
+            }
+            for (pair, side) in unreachable {
+                self.close_channel_end(pair, side, &mut pending);
             }
         }
     }
@@ -2019,6 +2088,96 @@ mod tests {
         assert_eq!(pkt.key, 2);
         assert_eq!(pkt.status, PacketStatus::Signalled);
         assert_ne!(pkt.signals & SIGNAL_CHANNEL_PEER_CLOSED, 0);
+    }
+
+    #[test]
+    fn channel_transfer_cycles_reclaim_objects_and_deliver_cancelled_packets() {
+        let backend = HostBackend::new();
+        let port = Handle::<Port>::create(&backend).expect("port");
+
+        // 1. Peer-in-own-inbox: send `b` + trapped Event + trapped VMO over `a`,
+        //    then close `a`. The reachability sweep must reclaim channel, Event,
+        //    and VMO and deliver Cancelled packets for every trapped observer.
+        let (a, b) = Handle::<Channel>::create(&backend).expect("pair");
+        let trapped_ev = Handle::<Event>::create(&backend).expect("ev");
+        let trapped_vmo = Handle::<VmObject>::create(&backend, 16).expect("vmo");
+        port.bind(&backend, &b, 101, SIGNAL_CHANNEL_READABLE, true)
+            .expect("bind b");
+        port.bind(&backend, &trapped_ev, 102, 0b01, false)
+            .expect("bind trapped_ev");
+
+        a.send(
+            &backend,
+            b"self-pin",
+            vec![b.into_any(), trapped_ev.into_any(), trapped_vmo.into_any()],
+        )
+        .expect("send b into own inbox");
+        // Sending on `a` fired the persistent READABLE observer on `b`; drain it.
+        assert_eq!(
+            port.try_wait(&backend),
+            Ok(Some(PortPacket::signalled(101, SIGNAL_CHANNEL_READABLE)))
+        );
+
+        a.close(&backend).expect("close a");
+        {
+            let state = backend.lock();
+            assert!(
+                state.channels.is_empty(),
+                "peer-in-own-inbox channel must be reclaimed"
+            );
+            assert!(state.events.is_empty(), "trapped event must be reclaimed");
+            assert!(state.vmos.is_empty(), "trapped vmo must be reclaimed");
+        }
+        // Closing `a` first delivered peer-closed (not observed by key 101),
+        // then sweep cancelled observer 101 on `b` and observer 102 on `trapped_ev`.
+        let mut cancelled_keys = Vec::new();
+        while let Some(pkt) = port.try_wait(&backend).expect("wait") {
+            assert_eq!(pkt.status, PacketStatus::Cancelled);
+            cancelled_keys.push(pkt.key);
+        }
+        assert_eq!(cancelled_keys, vec![101, 102]);
+
+        // 2. Two-channel cycle: a1 sends b2 + ev1, a2 sends b1 + vmo2, then both
+        //    a1 and a2 close. Neither channel nor any carried object may leak.
+        let (a1, b1) = Handle::<Channel>::create(&backend).expect("pair 1");
+        let (a2, b2) = Handle::<Channel>::create(&backend).expect("pair 2");
+        let ev1 = Handle::<Event>::create(&backend).expect("ev1");
+        let vmo2 = Handle::<VmObject>::create(&backend, 32).expect("vmo2");
+        port.bind(&backend, &b1, 201, SIGNAL_CHANNEL_PEER_CLOSED, false)
+            .expect("bind b1");
+        port.bind(&backend, &b2, 202, SIGNAL_CHANNEL_PEER_CLOSED, false)
+            .expect("bind b2");
+        port.bind(&backend, &ev1, 203, 0b01, false)
+            .expect("bind ev1");
+
+        a1.send(&backend, b"c1", vec![b2.into_any(), ev1.into_any()])
+            .expect("send b2 on a1");
+        a2.send(&backend, b"c2", vec![b1.into_any(), vmo2.into_any()])
+            .expect("send b1 on a2");
+        a1.close(&backend).expect("close a1");
+        a2.close(&backend).expect("close a2");
+
+        {
+            let state = backend.lock();
+            assert!(
+                state.channels.is_empty(),
+                "two-channel cycle must be reclaimed"
+            );
+            assert!(state.events.is_empty(), "cycle-trapped event reclaimed");
+            assert!(state.vmos.is_empty(), "cycle-trapped vmo reclaimed");
+        }
+        // Keys 201/202 fired Signalled on peer-close of a1/a2 (one-shot), and
+        // trapped ev1's observer 203 received Cancelled on teardown.
+        let mut saw_ev1_cancelled = false;
+        while let Some(pkt) = port.try_wait(&backend).expect("wait cycle") {
+            if pkt.key == 203 && pkt.status == PacketStatus::Cancelled {
+                saw_ev1_cancelled = true;
+            }
+        }
+        assert!(
+            saw_ev1_cancelled,
+            "observer on event trapped in two-channel cycle must receive Cancelled"
+        );
     }
 
     #[test]
