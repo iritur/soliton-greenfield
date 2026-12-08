@@ -28,6 +28,7 @@ extern crate std;
 pub mod diag;
 pub mod error;
 pub mod error_gen;
+pub mod manifest;
 pub mod object;
 pub mod reference;
 pub mod syscall;
@@ -41,6 +42,11 @@ mod kani_proofs;
 
 pub use error::{FLAG_CANCELLED, FLAG_PARTIAL, INTERNAL, MAX_WIRE_DOMAIN, SolError};
 pub use error_gen::*;
+pub use manifest::{
+    Blake3Hasher, CompiledManifest, CompiledManifestHeader, HEADER_SIZE, IsolationProfile,
+    MANIFEST_MAGIC, MANIFEST_VERSION, RestartPolicy, StringTable, StringTableIter, blake3_256,
+    component_identity, manifest_identity_hash,
+};
 pub use object::{OBJ_TYPE_COUNT, ObjType, Rights};
 pub use wire::{RING_MAGIC, RingHeader, RingLayout};
 
