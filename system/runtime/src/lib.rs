@@ -11,6 +11,8 @@
 
 pub mod env;
 pub mod handle;
+pub mod ring;
 
 pub use env::{DeterministicEnv, Env};
 pub use handle::{AnyHandle, Channel, Event, Handle, HandleKind, Port, RawHandle, VmObject};
+pub use ring::{Ring, RingConsumer, RingProducer, RingStorage};
