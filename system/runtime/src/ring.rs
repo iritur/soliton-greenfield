@@ -39,6 +39,18 @@ const _: () =
 const _: () = assert!(core::mem::offset_of!(RingHeader, producer) as u32 == PRODUCER_OFFSET);
 const _: () = assert!(core::mem::offset_of!(RingHeader, consumer) as u32 == CONSUMER_OFFSET);
 
+/// Encode `RESOURCE_RING_FULL` with `layout.capacity()` saturated to `u32::MAX`
+/// so `MAX_CAPACITY_POW2 == 32` (`1u64 << 32`) never truncates to `0`.
+const fn ring_full_error(layout: RingLayout) -> SolError {
+    let cap = layout.capacity();
+    let detail = if cap > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        cap as u32
+    };
+    RESOURCE_RING_FULL.with_detail(detail)
+}
+
 /// Validate that `region` is at least `layout.capacity() * layout.entry_bytes()`.
 fn check_region_len(region: &[AtomicU8], layout: RingLayout) -> Result<(), SolError> {
     let needed = layout
@@ -213,8 +225,12 @@ impl<'a> Ring<'a> {
 
         let consumer = self.header.load_consumer(Ordering::Acquire);
         let producer = self.header.load_producer(Ordering::Relaxed);
-        if RingLayout::distance(producer, consumer) >= self.layout.capacity() {
-            return Err(RESOURCE_RING_FULL.with_detail(self.layout.capacity() as u32));
+        let distance = RingLayout::distance(producer, consumer);
+        if distance > self.layout.capacity() {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
+        }
+        if distance == self.layout.capacity() {
+            return Err(ring_full_error(self.layout));
         }
         let offset = self
             .layout
@@ -312,13 +328,23 @@ impl<'a> Ring<'a> {
         self.header.arm_need_wakeup();
         let producer = self.header.load_producer(Ordering::Acquire);
         let consumer = self.header.load_consumer(Ordering::Relaxed);
-        Ok(RingLayout::distance(producer, consumer).min(self.layout.capacity()))
+        let distance = RingLayout::distance(producer, consumer);
+        if distance > self.layout.capacity() {
+            return Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET));
+        }
+        Ok(distance)
     }
 
-    /// Consumer side: clear `NEED_WAKEUP` after discovering work post-arm.
-    /// Returns `true` iff the bit was still set.
-    pub fn disarm(&self) -> bool {
-        self.header.flags.fetch_and(!NEED_WAKEUP, Ordering::Release) & NEED_WAKEUP != 0
+    /// Consumer side: validate the header and clear `NEED_WAKEUP` after
+    /// discovering work post-arm. Returns `Ok(true)` iff the bit was still set.
+    ///
+    /// # Errors
+    ///
+    /// - `PEER_RESTARTED` if the header epoch moved (without mutating `flags`).
+    /// - `ARGUMENT_INVALID_FIELD` if the header or cursors were corrupted.
+    pub fn disarm(&self) -> Result<bool, SolError> {
+        self.validate_now()?;
+        Ok(self.header.flags.fetch_and(!NEED_WAKEUP, Ordering::Release) & NEED_WAKEUP != 0)
     }
 }
 
@@ -438,8 +464,8 @@ impl<'a> RingConsumer<'a> {
         self.ring.arm_and_recheck()
     }
 
-    /// Withdraw a previously armed `NEED_WAKEUP`.
-    pub fn disarm(&mut self) -> bool {
+    /// Withdraw a previously armed `NEED_WAKEUP` after validating the header.
+    pub fn disarm(&mut self) -> Result<bool, SolError> {
         self.ring.disarm()
     }
 }
@@ -678,6 +704,62 @@ mod tests {
     }
 
     #[test]
+    fn stale_epoch_disarm_and_lapped_cursors_fail_closed() {
+        let storage = RingStorage::new(2, 5, 1).expect("4 x 32 ring");
+        let mut stale_cons =
+            RingConsumer::attach(storage.header(), storage.region()).expect("attach stale");
+
+        // Peer restarts and a fresh consumer arms NEED_WAKEUP in the new epoch.
+        let new_epoch = storage.bump_epoch();
+        let mut fresh_cons =
+            RingConsumer::attach(storage.header(), storage.region()).expect("attach fresh");
+        assert_eq!(fresh_cons.arm_and_recheck(), Ok(0));
+
+        // Stale-epoch consumer must fail closed with PEER_RESTARTED without
+        // clearing the active epoch's NEED_WAKEUP bit.
+        assert_eq!(
+            stale_cons.disarm(),
+            Err(PEER_RESTARTED.with_detail(new_epoch))
+        );
+        assert_ne!(
+            storage.header().flags.load(Ordering::Acquire) & NEED_WAKEUP,
+            0,
+            "stale disarm must not clear active epoch NEED_WAKEUP"
+        );
+        assert_eq!(fresh_cons.disarm(), Ok(true));
+
+        // Lapped cursors (distance > capacity) must fail closed with
+        // ARGUMENT_INVALID_FIELD(CONSUMER_OFFSET) in both arm_and_recheck and
+        // publish (never clamped to Ok(capacity) or misreported as RING_FULL).
+        let mut fresh_prod =
+            RingProducer::attach(storage.header(), storage.region()).expect("attach prod");
+        storage.header().store_producer(10, Ordering::Release);
+        storage.header().store_consumer(0, Ordering::Release);
+        assert_eq!(
+            fresh_cons.arm_and_recheck(),
+            Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET))
+        );
+        assert_eq!(
+            storage.header().flags.load(Ordering::Acquire) & NEED_WAKEUP,
+            0,
+            "lapped arm_and_recheck must not arm NEED_WAKEUP"
+        );
+        assert_eq!(
+            fresh_prod.publish(&[0u8; 32]),
+            Err(ARGUMENT_INVALID_FIELD.with_detail(CONSUMER_OFFSET))
+        );
+
+        // MAX_CAPACITY_POW2 (32 -> 1u64 << 32) saturates RESOURCE_RING_FULL
+        // detail to u32::MAX instead of truncating to 0.
+        let max_layout = RingLayout::from_pows(MAX_CAPACITY_POW2, MIN_ENTRY_BYTES_POW2)
+            .expect("max capacity layout");
+        assert_eq!(
+            ring_full_error(max_layout),
+            RESOURCE_RING_FULL.with_detail(u32::MAX)
+        );
+    }
+
+    #[test]
     fn doorbell_rings_only_when_need_wakeup_is_armed() {
         let mut storage = RingStorage::new(2, 5, 1).expect("ring");
         let (mut prod, mut cons) = storage.split().expect("split");
@@ -721,8 +803,8 @@ mod tests {
 
         // Arming when work is already queued reports pending > 0 and can disarm.
         assert_eq!(cons.arm_and_recheck(), Ok(2));
-        assert!(cons.disarm());
-        assert!(!cons.disarm());
+        assert_eq!(cons.disarm(), Ok(true));
+        assert_eq!(cons.disarm(), Ok(false));
     }
 
     #[test]
@@ -827,7 +909,7 @@ mod tests {
 
             let mut dst = [0u8; 32];
             for round in 0..ROUNDS {
-                dcons.disarm();
+                let _ = dcons.disarm().expect("disarm");
                 parked.store(false, Ordering::Relaxed);
                 rung.store(false, Ordering::Relaxed);
                 start.wait();
