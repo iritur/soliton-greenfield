@@ -757,22 +757,31 @@ a:hover {
 
 .p-num {
   position: absolute;
-  right: calc(100% + 28px);
+  right: 100%;
   top: 0.36em;
+  padding-right: 28px;
   font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   line-height: 1;
   color: var(--muted);
   text-decoration: none;
-  opacity: 0.72;
+  opacity: 0;
   white-space: nowrap;
+  transition: opacity 0.16s ease, color 0.16s ease;
+}
+
+.prose p[id]:hover > .p-num,
+.p-num:hover,
+.p-num:focus-visible,
+.prose p[id]:target > .p-num {
+  opacity: 1;
 }
 
 .p-num:hover,
+.p-num:focus-visible,
 .prose p[id]:target > .p-num {
   color: var(--accent-ink);
-  opacity: 1;
   text-decoration: underline;
   text-decoration-color: var(--accent-line);
 }
@@ -1482,6 +1491,19 @@ a:hover {
 
   .p-num {
     position: static;
+    display: inline-block;
+    width: 0;
+    overflow: hidden;
+    padding-right: 0;
+    margin-right: 0;
+    vertical-align: baseline;
+  }
+
+  .prose p[id]:hover > .p-num,
+  .p-num:hover,
+  .p-num:focus-visible,
+  .prose p[id]:target > .p-num {
+    width: auto;
     margin-right: 7px;
   }
 
