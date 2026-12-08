@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>01 — Building a Best-in-Class Rust OS Development Environment · Soliton Journal</title>
+  <title>01 — The Soliton Master Plan: How to Build a Modern Operating System from Scratch · Soliton Journal</title>
   <link rel="stylesheet" href="../css/style.css" />
 </head>
 <body>
@@ -32,684 +32,944 @@
   <main id="main" class="shell article-wrap">
     <div class="breadcrumb">
       <a href="../index.html">&larr; Back to Index</a>
-      <span>Entry 01 · M0.1 Foundations</span>
+      <span>Entry 01 · Foundations — Master Plan</span>
     </div>
 
     <header class="article-header">
-      <p class="eyebrow">Entry № 01 · Tooling &amp; Verification</p>
-      <h1>Building a Best-in-Class Rust OS Development Environment</h1>
+      <p class="eyebrow">Entry № 01 · Foundations — Curriculum &amp; Roadmap</p>
+      <h1>The Soliton Master Plan: How to Build a Modern Operating System from Scratch</h1>
       <p class="standfirst">
-        Before writing kernel code, we engineered the host toolchain, scripting boundary, and
-        verification loop that govern every commit in Soliton — choosing every language, linker,
-        and gate from primary-source audits and measured host benchmarks.
+        Before writing a single line of kernel code or configuring a single hardware table, a
+        student needs the whole map. This introductory lecture explains what an operating system
+        really solves, traces sixty years of architectural wins and mistakes, lays out Soliton's
+        complete realization plan from bare silicon to a self-hosting desktop, and sets the
+        reading order for the entire tutorial series.
       </p>
       <div class="article-meta">
-        <span>2026-12-02</span>
-        <span>Milestone M0.1</span>
-        <span>9 min read</span>
-        <span class="meta-pill">Implemented &amp; Verified</span>
+        <span>2026-12-08</span>
+        <span>Track · Foundations</span>
+        <span>28 min read</span>
+        <span class="meta-pill">Master Plan &amp; Curriculum</span>
       </div>
     </header>
 
     <div class="article-grid">
       <article class="prose">
-        <!-- 01 · Background & Motivation -->
-        <section id="why-first">
-          <h2><span class="sec-num">01</span>Why Build the Ruler First</h2>
-          <p id="cite-1">
-            Operating system repositories rarely fail from one dramatic kernel bug; they erode from
-            uncontrolled build complexity. Across our initial twenty-two studies of experimental
-            Rust operating systems, two opposite failure modes stood out.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
-            Projects that moved fast with ad-hoc scripts accumulated untested boundaries and
-            fragile shell glue: Asterinas carries <strong>198 <code>.sh</code> files (9,046 lines)</strong>
-            and DragonOS carries <strong>9,540 lines of shell</strong> including a 38 KiB QEMU
-            launcher.<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a> Conversely,
-            systems built around monolithic build wrappers grew unwieldy — the research OS
-            <em>F</em> accumulated a single-file 40,433-line <code>xtask</code> and still leaked
-            seven shell hooks because nobody compiles Rust for a twenty-line check.
+        <!-- 01 · What is to be done -->
+        <section id="what-to-solve">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Turning Raw Silicon into a Shared Machine</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            When you press the power button on a laptop, the processor wakes up with no concept of
+            files, windows, threads, network sockets, or users. All the silicon actually possesses
+            is a handful of fast internal scratchpads called
+            <a class="term" href="#mn-1" id="t-mn-1">registers</a>, a flat sea of numbered RAM
+            bytes, a few timers, and wires connected to storage, graphics, and input chips. An
+            operating system is the piece of software that turns that bare, unforgiving machine
+            into a safe, fast, multiplexed workspace where dozens of programs can run side by side
+            without destroying each other or monopolizing the hardware.<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
           </p>
-          <p>
-            Dormant Rust kernels also shared a second trap: toolchain rot. Fomos fails to build on
-            a modern unpinned nightly, and Theseus remains pinned to <code>nightly-2023-10-27</code>
-            because unstable compiler features drifted underneath it.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
-          </p>
-          <p>
-            Soliton's first milestone (M0) therefore builds the ruler before the kernel. A
-            best-in-class Rust OS development environment has to satisfy four hard constraints at
-            once: <strong>sub-5-second inner edits</strong> (T0), <strong>zero shell scripts</strong>,
-            <strong>repeatable single-command host setup</strong>, and <strong>machine-checked
-            policy gates</strong> that prove themselves by failing on negative fixtures.
-          </p>
-        </section>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>Registers</strong> — tiny, ultra-fast storage
+            cells built directly inside the CPU core (typically 64 bits wide on x86-64) that hold
+            the operands of the instruction executing right now.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term registers">&hookleftarrow;</a>
+          </aside>
 
-        <!-- 02 · Stable Rust + Isolated Nightly -->
-        <section id="rust-toolchain">
-          <h2><span class="sec-num">02</span>Stable Rust Source + Isolated Nightly Flags</h2>
-          <p id="cite-3">
-            Historically, writing a Rust kernel forced the whole repository onto nightly Rust for
-            naked functions, custom allocators, and inline assembly. By Rust <strong>1.100</strong>,
-            almost every language feature a kernel needs is already stable:
-            <code>#[unsafe(naked)]</code> (1.88), the <code>Allocator</code> trait and
-            <code>Box::new_in</code>/<code>Vec::new_in</code> (1.100), the never type <code>!</code>
-            (1.100), <code>core::error::Error</code> (1.81), <code>#[target_feature]</code> on safe
-            functions (1.86), 128-bit <code>asm!</code> vector registers (1.99), built-in
-            <code>-Zub-checks</code> via <code>debug-assertions</code>, and Tier 2
-            <code>x86_64-unknown-none</code> with inline stack probes.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            To see the problem clearly, reduce an operating system to four concrete duties that
+            every general-purpose OS must solve in order. First, <strong>virtualize the
+            CPU</strong>: give fifty programs the illusion that each owns a processor, by saving
+            and restoring register state and dividing time fairly with a
+            <a class="term" href="#mn-2" id="t-mn-2">scheduler</a>. Second, <strong>virtualize and
+            isolate memory</strong>: give each program its own private address space so a bug in a
+            text editor cannot overwrite the kernel or steal another program's secrets. Third,
+            <strong>mediate hardware and persistence</strong>: drive disks, displays, keyboards,
+            and network cards safely through structured boundaries rather than letting arbitrary
+            programs poke hardware wires directly. Fourth, <strong>coordinate communication and
+            recovery</strong>: let programs talk quickly, survive driver crashes without rebooting
+            the computer, and present pixels and sound to a human at 60 to 120 frames per second.
           </p>
-          <p id="cite-4">
-            What still lacks a stable path are compiler and Cargo <em>command-line flags</em>
-            (<code>-Z</code>): <code>-Zbuild-std</code> to compile <code>core</code> and
-            <code>alloc</code> for bare metal, <code>Miri</code> for undefined-behavior checking,
-            and kernel sanitizers. Direct inspection of <code>rust-lang/rust</code>
-            (<code>75a3786a</code>) confirmed two facts that blog posts often get wrong:
-            <code>x86_64-unknown-none</code> supports exactly
-            <code>SanitizerSet::KCFI | KERNELADDRESS</code> (forward-edge CFI and kernel KASAN),
-            while <code>-Zsanitizer=undefined</code> does not exist in <code>rustc</code> at all —
-            stable <code>debug-assertions</code> enables Rust's UB checks instead.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
-          </p>
-          <p>
-            That distinction drives <strong>ADR-006</strong>: source code across all 32 workspace
-            crates stays 100% stable Rust (<code>rust-toolchain.toml</code> pinned to
-            <code>1.100.1</code>, with zero <code>#![feature(...)]</code> enforced by an AST lint),
-            and we never split compiler versions across subsystems (which would break a single
-            <code>Cargo.lock</code>, <code>sccache</code>, and <code>rust-analyzer</code>, and
-            expose unstable <code>"Rust"</code> ABI shifts). One isolated nightly
-            (<code>nightly-2026-11-30</code>, compiling into a separate <code>target/nightly</code>
-            directory) is owned solely by <code>tools/xtask</code> for <code>-Z</code> flags. Because
-            source files contain zero unstable features, bumping that nightly takes minutes rather
-            than weeks.
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>Scheduler</strong> — the kernel subsystem that
+            decides which ready thread runs on which CPU core and for how long before switching.
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term scheduler">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-1-3">
+            <a class="p-num" href="#p-1-3" aria-label="Link to paragraph 1.3">&para;1.3</a>
+            Notice why operating-system engineering feels intimidating to beginners: these four
+            duties form a tight dependency web. You cannot build a filesystem until you can drive a
+            disk; you cannot drive a disk cleanly until interrupts and memory allocation work; you
+            cannot handle interrupts safely until the CPU's descriptor tables and emergency stacks
+            exist; and you cannot even compile or debug kernel code without a cross-compiler, a
+            virtual machine, and a way to catch silent resets. A good tutorial therefore cannot jump
+            straight into a middle chapter such as a 64-bit descriptor table. It must move
+            <em>posledovatelno</em> — strictly in order, explaining every prerequisite before using
+            it.
           </p>
 
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>tools/toolchain-pins.toml · lines 5–28</span>
-              <span class="code-lang">TOML</span>
-            </div>
-            <pre><code>[rust]
-stable = <span class="tok-st">"1.100.1"</span><a class="code-mark" href="#cn-a1">01</a>
-stable_components = [<span class="tok-st">"rust-src"</span>, <span class="tok-st">"clippy"</span>, <span class="tok-st">"rustfmt"</span>, <span class="tok-st">"llvm-tools-preview"</span>]
-stable_targets = [<span class="tok-st">"x86_64-unknown-none"</span>, <span class="tok-st">"x86_64-unknown-uefi"</span>]
-
-nightly = <span class="tok-st">"nightly-2026-11-30"</span><a class="code-mark" href="#cn-a2">02</a>
-nightly_components = [<span class="tok-st">"rust-src"</span>, <span class="tok-st">"llvm-tools-preview"</span>, <span class="tok-st">"miri"</span>]
-nightly_target_dir = <span class="tok-st">"target/nightly"</span>
-
-[limits]
-minimal_kernel_max_bytes = <span class="tok-nu">2097152</span>   <span class="tok-cm"># 2 MiB hard ceiling</span><a class="code-mark" href="#cn-a3">03</a>
-xtask_max_loc = <span class="tok-nu">3000</span>
-
-[host_sysctl]
-perf_event_paranoid = <span class="tok-nu">0</span>
-kptr_restrict = <span class="tok-nu">0</span></code></pre>
-            <ol class="code-notes">
-              <li id="cn-a1">
-                <span class="note-num">01</span>
-                <span>Single source of truth read by both Rust (<code>tools/xtask</code>) and Python (<code>setup_dev.py</code> via stdlib <code>tomllib</code>); <code>xtask toolchain</code> fails CI if <code>rust-toolchain.toml</code> drifts from this pin.</span>
-              </li>
-              <li id="cn-a2">
-                <span class="note-num">02</span>
-                <span>Dedicated <code>target/nightly</code> keeps nightly artifacts from invalidating the stable incremental cache in <code>target/</code> during daily T0 edits.</span>
-              </li>
-              <li id="cn-a3">
-                <span class="note-num">03</span>
-                <span>Operational budgets live beside toolchain pins as machine-checked data rather than prose that silently goes stale.</span>
-              </li>
-            </ol>
-          </figure>
-        </section>
-
-        <!-- 03 · Two-Language Rule (Python 3 + Thin Rust, Zero Shell) -->
-        <section id="two-languages">
-          <h2><span class="sec-num">03</span>Why Python 3 + Thin Rust, and Zero Shell</h2>
-          <p id="cite-2">
-            Every OS repository needs host glue: assembling UEFI FAT32 disk images, driving QEMU's
-            QMP Unix socket, writing GDB pretty-printers, and orchestrating CI tiers. Before
-            settling on Python 3, we benchmarked four runtimes head-to-head in
-            <code>docs/research/19-bench/</code> (Intel Core i7-5500U Arch VM, correctness-gated on
-            bit-identical outputs across three rounds, reproducible via
-            <code>cargo run --release --bin driver -- 3</code>) and audited Lua 5.5, LuaJIT, Lune,
-            Bun, Nushell, and pure Rust.<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a>
+          <p id="p-1-4">
+            <a class="p-num" href="#p-1-4" aria-label="Link to paragraph 1.4">&para;1.4</a>
+            That is what Soliton's development journal is built to do. Soliton is a greenfield
+            desktop operating system written in Rust for x86-64 UEFI machines, named after the
+            <a class="term" href="#mn-3" id="t-mn-3">solitary wave</a> in physics that keeps its
+            shape and speed over long distances because two opposing forces cancel exactly.<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+            In OS design, those opposing pressures are <em>isolation versus speed</em>,
+            <em>modularity versus simplicity</em>, and <em>safety versus hardware control</em>. Our
+            task across this series is to build Soliton piece by piece, proving every choice with
+            working code, diagrams, tests, and honest measurements against Linux on the same
+            machine.
           </p>
+          <aside class="margin-note" id="mn-3">
+            <span class="mn-num">M3</span><strong>Solitary wave (soliton)</strong> — a self-reinforcing
+            wave packet where dispersion (spreading out) and non-linearity (steepening) balance so
+            the wave travels without losing form.
+            <a class="ref-back" href="#t-mn-3" aria-label="Return to term solitary wave">&hookleftarrow;</a>
+          </aside>
 
           <figure class="diagram">
             <div class="diagram-frame">
-              <svg viewBox="0 0 680 264" role="img" aria-labelledby="bench-t bench-d">
-                <title id="bench-t">Measured host scripting runtimes comparison (Study 19)</title>
-                <desc id="bench-d">Horizontal bar chart comparing median runtime in milliseconds across Rust, Python 3.14, Lua 5.5, and Perl 5.44 for startup, 50 subprocess spawns, and 50,000-row TSV statistics.</desc>
+              <svg viewBox="0 0 680 286" role="img" aria-labelledby="os-stack-t os-stack-d">
+                <title id="os-stack-t">Soliton layered architecture from hardware up to desktop applications</title>
+                <desc id="os-stack-d">Five horizontal layers stacked from bottom to top: Physical Hardware (CPU, RAM, PCIe, Display), Kernel Frame in Ring 0 (arch, core, sched, mem, abi), User-Space System Components in Ring 3 (drivers, storage, network, component manager), UI and Compositor (retained scene graph and shell), and Applications plus sandboxed Wasm extensions. Arrows on the right emphasize downward-only imports and capability-controlled communication.</desc>
 
-                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">HOST MEASUREMENT (MS, LOWER IS BETTER · I7-5500U ARCH VM · 19-BENCH)</text>
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">SOLITON SYSTEM LAYERS · STRICT DOWNWARD DEPENDENCIES (AGENTS.MD)</text>
 
-                <!-- Group 1: Startup noop -->
-                <text x="16" y="48" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">1. Bare startup (noop)</text>
-                <text x="16" y="68" font-family="monospace" font-size="10.5" fill="#3b3b38">rust-bin</text>
-                <rect x="122" y="58" width="5" height="12" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
-                <text x="134" y="68" font-family="monospace" font-size="10.5" fill="#25563b">0.79 ms</text>
+                <!-- Layer 5: Apps -->
+                <rect x="20" y="36" width="498" height="38" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="32" y="54" font-family="monospace" font-size="9.5" font-weight="600" fill="#62625c">RING 3 · APPS</text>
+                <text x="152" y="54" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">Terminal, Files, Editor, Media + Wasm Extensions</text>
+                <text x="152" y="68" font-family="sans-serif" font-size="10" fill="#62625c">No ambient authority; explicit capability Context only</text>
 
-                <text x="16" y="86" font-family="monospace" font-size="10.5" fill="#3b3b38">lua 5.5</text>
-                <rect x="122" y="76" width="6" height="12" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
-                <text x="134" y="86" font-family="monospace" font-size="10.5" fill="#5e4b27">0.88 ms</text>
+                <!-- Layer 4: UI -->
+                <rect x="20" y="82" width="498" height="38" fill="#fafaf8" stroke="#141413" stroke-width="1.1" />
+                <text x="32" y="100" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">RING 3 · UI</text>
+                <text x="152" y="100" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">sol-widgets, Retained Scene Graph, Compositor, Shell</text>
+                <text x="152" y="114" font-family="sans-serif" font-size="10" fill="#62625c">Damage-tracked rendering (vello_cpu / Parley / Taffy / AccessKit)</text>
 
-                <text x="16" y="104" font-family="monospace" font-size="10.5" fill="#3b3b38">python 3.14</text>
-                <rect x="122" y="94" width="70" height="12" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
-                <text x="198" y="104" font-family="monospace" font-size="10.5" fill="#27536e">15.21 ms (beats warm cargo run: 36.75 ms)</text>
+                <!-- Layer 3: System -->
+                <rect x="20" y="128" width="498" height="42" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="32" y="146" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">RING 3 · SYSTEM</text>
+                <text x="152" y="146" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">Component Mgr, Drivers, RedoxFS, smoltcp, relibc</text>
+                <text x="152" y="162" font-family="sans-serif" font-size="10" fill="#25563b">Restartable components · zero unsafe · isolated or fused</text>
 
-                <!-- Group 2: 50x subprocess -->
-                <line x1="16" y1="118" x2="664" y2="118" stroke="#efefea" stroke-width="1" />
-                <text x="16" y="138" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">2. Subprocess burst (50&times; /usr/bin/true)</text>
-                <text x="16" y="158" font-family="monospace" font-size="10.5" fill="#3b3b38">rust-bin</text>
-                <rect x="122" y="148" width="118" height="12" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
-                <text x="246" y="158" font-family="monospace" font-size="10.5" fill="#25563b">27.11 ms</text>
+                <!-- Hardware boundary line -->
+                <line x1="20" y1="181" x2="518" y2="181" stroke="#27536e" stroke-width="1.2" stroke-dasharray="5 3" />
+                <text x="548" y="184" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">RING 3 / RING 0</text>
 
-                <text x="16" y="176" font-family="monospace" font-size="10.5" fill="#3b3b38">python 3.14</text>
-                <rect x="122" y="166" width="342" height="12" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
-                <text x="470" y="176" font-family="monospace" font-size="10.5" fill="#27536e">78.82 ms (posix_spawn)</text>
+                <!-- Layer 2: Kernel Frame -->
+                <rect x="20" y="191" width="498" height="44" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="32" y="210" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">RING 0 · KERNEL</text>
+                <text x="152" y="210" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">sol-abi · sol-arch · sol-core · sol-sched · sol-mem</text>
+                <text x="152" y="226" font-family="sans-serif" font-size="10" fill="#27536e">Only arch/core/mem may use unsafe · SPSC rings + caps</text>
 
-                <text x="16" y="194" font-family="monospace" font-size="10.5" fill="#3b3b38">lua 5.5</text>
-                <rect x="122" y="184" width="366" height="12" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
-                <text x="494" y="194" font-family="monospace" font-size="10.5" fill="#5e4b27">84.24 ms (forks /bin/sh!)</text>
+                <!-- Layer 1: Silicon -->
+                <rect x="20" y="243" width="498" height="32" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="32" y="263" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">HARDWARE</text>
+                <text x="152" y="263" font-family="sans-serif" font-size="10.5" fill="#141413">x86-64 CPUs, MMU/TLB, LAPIC/TSC, RAM, PCIe/IOMMU, NVMe</text>
 
-                <!-- Group 3: 50k TSV stats -->
-                <line x1="16" y1="208" x2="664" y2="208" stroke="#efefea" stroke-width="1" />
-                <text x="16" y="226" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">3. CPU loop (50,000-row TSV stats, stdlib)</text>
-                <text x="16" y="246" font-family="monospace" font-size="10.5" fill="#3b3b38">rust vs py</text>
-                <rect x="122" y="236" width="36" height="12" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
-                <text x="164" y="246" font-family="monospace" font-size="10.5" fill="#25563b">8.04 ms (Rust)</text>
-                <rect x="292" y="236" width="232" height="12" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
-                <text x="530" y="246" font-family="monospace" font-size="10.5" fill="#27536e">103.87 ms (Py, 13&times;)</text>
+                <!-- Right annotation rail -->
+                <line x1="536" y1="48" x2="536" y2="258" stroke="#141413" stroke-width="1.2" />
+                <polygon points="536,262 532,254 540,254" fill="#141413" />
+                <text x="548" y="88" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">Downward</text>
+                <text x="548" y="103" font-family="sans-serif" font-size="11" font-weight="600" fill="#141413">imports only</text>
+                <text x="548" y="124" font-family="sans-serif" font-size="10.5" fill="#62625c">apps &rarr; ui &rarr;</text>
+                <text x="548" y="139" font-family="sans-serif" font-size="10.5" fill="#62625c">system &rarr; kernel</text>
+                <text x="548" y="210" font-family="monospace" font-size="9.5" fill="#27536e">Zero code loaded</text>
+                <text x="548" y="224" font-family="monospace" font-size="9.5" fill="#27536e">after boot (I9)</text>
               </svg>
             </div>
             <figcaption>
-              <strong>Figure 01</strong> Measured runtime comparison from Study 19
-              (<code>docs/research/19-bench/</code>). Python beats Lua on subprocess bursts because
-              Lua's <code>os.execute</code> shells out through <code>/bin/sh -c</code>, while Rust
-              dominates CPU loops by 13&times;.
+              <strong>Figure 01</strong> The complete Soliton stack. Each layer depends only on the
+              layers below it, and only three kernel crates are permitted to contain
+              <code>unsafe</code> Rust.
             </figcaption>
           </figure>
+        </section>
 
-          <p>
-            The numbers made the architectural split obvious (<strong>ADR-025</strong>):
+        <!-- 02 · Background knowledge & prerequisites -->
+        <section id="what-we-need">
+          <h2><span class="sec-num">02</span>What Do We Need to Realize an OS? Knowledge, Tools, and Mental Models</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            An honest professor never pretends OS development is trivial, nor hides what background
+            makes it click. To build a kernel and understand every line we write, you need four
+            pillars of background knowledge — and we will teach each of them patiently before
+            relying on it:
           </p>
           <ul>
             <li>
-              <strong>Why Lua, Lune, Bun, and Nushell lose:</strong> Bare Lua 5.5 starts in
-              0.88 ms, but lacks argv-safe process spawning, JSON, TOML, directory traversal, and
-              sockets — its <code>os.execute</code> literally invokes <code>/bin/sh -c</code>.
-              Lune (v0.11.2) adds batteries but lacks Unix domain sockets in <code>@lune/net</code>,
-              blocking QEMU's QMP control socket. Most decisively, <strong>GNU GDB 18.1 embeds
-              Python 3.14 natively</strong> (and neither Lua nor JS), so choosing any other
-              scripting language forces maintaining <em>three</em> host languages instead of two.
+              <strong>Digital representation &amp; memory layout:</strong> binary and hexadecimal
+              arithmetic, bitmasks, shifts, byte endianness (x86-64 is little-endian), alignment,
+              and how structs sit byte-for-byte in RAM.
             </li>
             <li>
-              <strong>Why Python 3 (<code>python3 -I</code>) owns orchestration:</strong> Isolated
-              mode (<code>-I</code>) ignores user site-packages and environment variables for clean
-              reproducibility. Python's standard library (<code>tomllib</code>, <code>json</code>,
-              <code>subprocess</code>, <code>socket</code>, <code>fcntl</code>, <code>curses</code>)
-              covers our entire workflow with zero third-party installs, zero compile latency on
-              edits, and one explicit rule discovered in our probe: <strong>never import
-              <code>asyncio</code> in synchronous hooks</strong> (it adds +78 ms of startup alone).
+              <strong>CPU &amp; computer organization:</strong> how instructions fetch from memory,
+              how the stack grows downward with <code>RSP</code>, what privilege rings, interrupts,
+              virtual memory page tables, caches, and atomic memory orderings do in hardware
+              (taught in detail in <a href="../04/index.html">Entry 04</a> and
+              <a href="../05/index.html">Entry 05</a>).
             </li>
             <li>
-              <strong>Why thin Rust (<code>tools/xtask</code>, capped at 3,000 LOC) owns workspace
-              policy:</strong> Rust stays fast for AST/manifest lints, zero-dependency ELF64 binary
-              parsing, error-catalogue codegen (<code>gen-errors</code>), and Cargo profile checks —
-              today <code>tools/xtask</code> sits at <strong>2,458 LOC across 9 modular files</strong>
-              (following Hubris's one-file-per-command discipline) with zero external crate
-              dependencies.
+              <strong>Systems programming without a standard library:</strong> compiling code that
+              cannot call <code>malloc</code>, <code>println!</code>, or OS threads because
+              <em>you</em> are writing the OS (taught in <a href="../02/index.html">Entry 02</a>).
+            </li>
+            <li>
+              <strong>Toolchains, emulators, and debugging instruments:</strong> cross-compilation,
+              linker scripts, ELF binaries, UEFI firmware (OVMF), virtual machines (QEMU/KVM for
+              automated tests; VMware for human checks), GDB, and reproducible benchmarks (taught
+              in <a href="../03/index.html">Entry 03</a>).
             </li>
           </ul>
 
-          <p>
-            To keep shell scripts from creeping back in, <code>tools/scripts/lint_no_shell.py</code>
-            scans both filenames/shebangs and every Python file's abstract syntax tree, backed by
-            seven negative fixtures that run on every T2 gate:
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            You do <em>not</em> need to memorize the 5,000-page Intel Software Developer's Manual
+            before beginning. Real OS engineers treat hardware manuals like reference atlases: you
+            learn the underlying principles first, read the exact manual chapter for the single
+            structure you are building today, write pure host-runnable unit tests that pin every bit
+            position against the specification, and only then boot the code on a virtual CPU.
           </p>
 
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>tools/scripts/lint_no_shell.py · lines 51–70</span>
-              <span class="code-lang">Python</span>
-            </div>
-            <pre><code>    <span class="tok-kw">for</span> node <span class="tok-kw">in</span> ast.walk(tree):
-        <span class="tok-kw">if</span> <span class="tok-kw">not</span> isinstance(node, ast.Call):
-            <span class="tok-kw">continue</span>
-        <span class="tok-kw">for</span> kw <span class="tok-kw">in</span> node.keywords:<a class="code-mark" href="#cn-b1">01</a>
-            <span class="tok-kw">if</span> kw.arg == <span class="tok-st">"shell"</span> <span class="tok-kw">and</span> isinstance(kw.value, ast.Constant) <span class="tok-kw">and</span> kw.value.value <span class="tok-kw">is</span> <span class="tok-kw">True</span>:
-                violations.append(<span class="tok-st">f"{path}:{node.lineno}: forbidden shell=True"</span>)
-        <span class="tok-kw">if</span> node.args <span class="tok-kw">and</span> isinstance(node.args[<span class="tok-nu">0</span>], (ast.List, ast.Tuple)):<a class="code-mark" href="#cn-b2">02</a>
-            elts = node.args[<span class="tok-nu">0</span>].elts
-            <span class="tok-kw">if</span> len(elts) &gt;= <span class="tok-nu">2</span> <span class="tok-kw">and</span> isinstance(elts[<span class="tok-nu">0</span>], ast.Constant):
-                <span class="tok-kw">if</span> elts[<span class="tok-nu">0</span>].value <span class="tok-kw">in</span> SHELL_BINS <span class="tok-kw">and</span> elts[<span class="tok-nu">1</span>].value == <span class="tok-st">"-c"</span>:
-                    violations.append(<span class="tok-st">f"{path}:{node.lineno}: forbidden shell -c"</span>)</code></pre>
-            <ol class="code-notes">
-              <li id="cn-b1">
-                <span class="note-num">01</span>
-                <span>Using Python's <code>ast</code> instead of plain regex avoids false positives in comments or docstrings while catching keyword arguments reliably.</span>
-              </li>
-              <li id="cn-b2">
-                <span class="note-num">02</span>
-                <span>Blocks the classic bypass of passing <code>shell=False</code> with <code>["bash", "-c", "..."]</code>; a companion check catches <code>os.system</code> and <code>from os import popen</code>.</span>
-              </li>
-            </ol>
-          </figure>
+          <p id="p-2-3">
+            <a class="p-num" href="#p-2-3" aria-label="Link to paragraph 2.3">&para;2.3</a>
+            Before choosing an architecture for Soliton, we also needed empirical facts rather than
+            folklore. We conducted twenty-two primary-source research studies inspecting real source
+            trees and peer-reviewed measurements across Unix/Linux, FreeBSD, Zircon/Fuchsia, seL4,
+            NOVA/Genode, QNX, MINIX 3, Redox, Asterinas, Theseus, DragonOS, edos, Fomos, and our
+            earlier research OS <em>F</em> — with an independent second-party verifier checking
+            roughly 385 claims.<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+            That discipline keeps every tutorial post grounded in real engineering trade-offs rather
+            than textbook slogans.
+          </p>
         </section>
 
-        <!-- 04 · Linkers, Deterministic Gates & Host Stack -->
-        <section id="compile-link-verify">
-          <h2><span class="sec-num">04</span>The Rust Tool Stack: Why Each Instrument Earned Its Place</h2>
-          <p id="cite-5">
-            Every package installed by Soliton maps to one concrete engineering bottleneck observed
-            in Study 18.<a class="cite" href="#ref-5" aria-label="Reference 5">[5]</a> Nothing is
-            installed out of habit, and every tool is pinned in <code>tools/toolchain-pins.toml</code>
-            so both the Arch bootstrapper and <code>cargo xtask doctor</code> speak the same language.
+        <!-- 03 · History, pros & cons, earlier faults and wins -->
+        <section id="history-and-choices">
+          <h2><span class="sec-num">03</span>Why This Architecture? Sixty Years of OS History, Wins, and Faults</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Every modern kernel design is a response to earlier successes and painful failures.
+            Understanding the four classic kernel architectures — and where real teams won or
+            stumbled — explains why Soliton is built the way it is instead of copying Linux or an
+            academic textbook blindly.
           </p>
 
           <figure class="diagram">
             <div class="diagram-frame">
-              <svg viewBox="0 0 680 232" role="img" aria-labelledby="arch-t arch-d">
-                <title id="arch-t">Soliton development environment architecture</title>
-                <desc id="arch-d">Unified architecture showing tools/toolchain-pins.toml feeding setup_dev.py on the left and tools/xtask on the right, both converging into verify.py tiered gates T0 through T3.</desc>
+              <svg viewBox="0 0 680 274" role="img" aria-labelledby="arch-cmp-t arch-cmp-d">
+                <title id="arch-cmp-t">Comparison of four OS kernel architectures: Monolithic, Pure Microkernel, Single-Address-Space, and Soliton Declared Isolation</title>
+                <desc id="arch-cmp-d">Four vertical columns showing what lives in Ring 0 versus Ring 3 for Monolithic kernels (everything in Ring 0), Pure Microkernels (minimal Ring 0, every driver in separate Ring 3 process with IPC hops), Single-Address-Space OS (no Ring 3 hardware boundary at all), and Soliton (small capability kernel in Ring 0 plus shared-memory SPSC rings and manifest-declared isolated or fused Ring 3 components).</desc>
 
-                <!-- Top single source of truth -->
-                <rect x="190" y="14" width="300" height="42" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
-                <text x="340" y="31" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#5e4b27">tools/toolchain-pins.toml</text>
-                <text x="340" y="47" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">Single source: Rust pins, 12 groups, sysctl, limits</text>
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">FOUR KERNEL ARCHITECTURES · WHERE DRIVERS AND FAULT BOUNDARIES LIVE</text>
 
-                <!-- Branch lines down -->
-                <line x1="270" y1="56" x2="175" y2="88" stroke="#141413" stroke-width="1.1" />
-                <line x1="410" y1="56" x2="505" y2="88" stroke="#141413" stroke-width="1.1" />
+                <!-- Col 1: Monolith -->
+                <rect x="16" y="38" width="152" height="222" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="92" y="57" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">1. Monolithic</text>
+                <text x="92" y="72" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">Linux · FreeBSD · DragonOS</text>
+                <rect x="26" y="84" width="132" height="44" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" />
+                <text x="92" y="104" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Ring 3: Apps</text>
+                <text x="92" y="119" text-anchor="middle" font-family="monospace" font-size="9" fill="#62625c">POSIX syscalls</text>
+                <rect x="26" y="136" width="132" height="114" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="92" y="155" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">RING 0 (ALL IN ONE)</text>
+                <text x="92" y="174" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#141413">Sched + MM + IPC</text>
+                <text x="92" y="191" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#141413">FS + TCP/IP + VFS</text>
+                <text x="92" y="208" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#141413">All Device Drivers</text>
+                <text x="92" y="236" text-anchor="middle" font-family="monospace" font-size="9" fill="#5e4b27">+ fast  /  - 1 bug = panic</text>
 
-                <!-- Left: Python Orchestration -->
-                <rect x="20" y="88" width="300" height="74" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
-                <text x="34" y="108" font-family="monospace" font-size="10.5" font-weight="600" fill="#27536e">PYTHON 3 (-I) · tools/scripts/ (2,785 LOC)</text>
-                <text x="34" y="127" font-family="sans-serif" font-size="12" fill="#141413">setup_dev.py (curses TUI, pacman, KVM, sysctl)</text>
-                <text x="34" y="145" font-family="sans-serif" font-size="12" fill="#141413">vm.py · image.py · lock.py (flock) · lint_no_shell.py</text>
+                <!-- Col 2: Pure Microkernel -->
+                <rect x="180" y="38" width="152" height="222" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="256" y="57" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">2. Pure Microkernel</text>
+                <text x="256" y="72" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">Mach · MINIX 3 · Redox</text>
+                <rect x="190" y="84" width="132" height="106" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="256" y="102" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">RING 3 (SEPARATE)</text>
+                <text x="256" y="121" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#141413">Apps · FS · Net</text>
+                <text x="256" y="138" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#141413">Each Driver Isolated</text>
+                <text x="256" y="156" text-anchor="middle" font-family="monospace" font-size="9" fill="#25563b">IPC hops on every I/O</text>
+                <text x="256" y="176" text-anchor="middle" font-family="monospace" font-size="9" fill="#25563b">+ fault containment</text>
+                <rect x="190" y="198" width="132" height="52" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="256" y="217" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">RING 0 (TINY)</text>
+                <text x="256" y="236" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">- IPC / copy overhead</text>
 
-                <!-- Right: Thin Rust xtask -->
-                <rect x="360" y="88" width="300" height="74" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
-                <text x="374" y="108" font-family="monospace" font-size="10.5" font-weight="600" fill="#25563b">THIN RUST · tools/xtask/ (2,458 / 3,000 LOC)</text>
-                <text x="374" y="127" font-family="sans-serif" font-size="12" fill="#141413">doctor (43 probes) · setup-cargo · gen-errors</text>
-                <text x="374" y="145" font-family="sans-serif" font-size="12" fill="#141413">lint (5 policy lints) · profile check · size (ELF64)</text>
+                <!-- Col 3: SASOS -->
+                <rect x="344" y="38" width="152" height="222" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="420" y="57" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">3. Single-Space OS</text>
+                <text x="420" y="72" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">Theseus · Fomos</text>
+                <rect x="354" y="84" width="132" height="166" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="420" y="108" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">RING 0 ONLY</text>
+                <text x="420" y="132" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#141413">Kernel + Drivers + Apps</text>
+                <text x="420" y="150" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#141413">share ONE address space</text>
+                <text x="420" y="176" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#62625c">Relies solely on</text>
+                <text x="420" y="191" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#62625c">compiler type safety</text>
+                <text x="420" y="220" text-anchor="middle" font-family="monospace" font-size="9" fill="#5e4b27">+ 0.35 us switch</text>
+                <text x="420" y="236" text-anchor="middle" font-family="monospace" font-size="9" fill="#5e4b27">- no hardware isolation</text>
 
-                <!-- Converge to verify.py -->
-                <line x1="175" y1="162" x2="290" y2="184" stroke="#141413" stroke-width="1.1" />
-                <line x1="505" y1="162" x2="390" y2="184" stroke="#141413" stroke-width="1.1" />
-
-                <!-- Bottom: verify.py -->
-                <rect x="90" y="184" width="500" height="38" fill="#ffffff" stroke="#141413" stroke-width="1.3" />
-                <text x="340" y="200" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#141413">tools/scripts/verify.py · Authoritative T0–T3 Driver</text>
-                <text x="340" y="215" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#62625c">Diff blast-radius classifier · fail-fast order · enforces 14 no_skip.txt guards</text>
+                <!-- Col 4: Soliton -->
+                <rect x="508" y="38" width="156" height="222" fill="#ffffff" stroke="#27536e" stroke-width="1.5" />
+                <text x="586" y="57" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#27536e">4. Soliton (ADR-001)</text>
+                <text x="586" y="72" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">Capability + Profiles</text>
+                <rect x="518" y="84" width="136" height="94" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="586" y="102" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">RING 3 COMPONENTS</text>
+                <text x="586" y="121" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#141413">isolated / sandboxed</text>
+                <text x="586" y="138" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#141413">or fused (measured)</text>
+                <text x="586" y="156" text-anchor="middle" font-family="monospace" font-size="9" fill="#25563b">SPSC zero-copy rings</text>
+                <text x="586" y="170" text-anchor="middle" font-family="monospace" font-size="9" fill="#25563b">+ IOMMU per driver</text>
+                <rect x="518" y="186" width="136" height="64" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="586" y="205" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">RING 0 FRAME</text>
+                <text x="586" y="222" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#141413">Sched · MM · Caps · IPC</text>
+                <text x="586" y="238" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">Measured &gt;= 90% Linux</text>
               </svg>
             </div>
             <figcaption>
-              <strong>Figure 02</strong> How configuration, host setup, Rust workspace checks, and
-              tiered verification share one pin file without duplicating versions or logic.
+              <strong>Figure 02</strong> The historical trade-off between performance and fault
+              containment, and how Soliton combines a small capability kernel with lockless
+              shared-memory rings and manifest-declared isolation profiles.
             </figcaption>
           </figure>
+
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            <strong>1. Monolithic kernels (Unix 1969, Linux 1991, FreeBSD, DragonOS, edos):</strong>
+            Everything — scheduler, virtual memory, filesystems, TCP/IP, and thousands of device
+            drivers — runs inside Ring 0 in one shared address space. The historical win was raw
+            speed: a filesystem talking to a disk driver is just a direct function call with zero
+            privilege transitions. The historical fault is blast radius: one null-pointer bug or
+            out-of-bounds write in an obscure USB audio driver crashes or compromises the entire
+            machine. Even in Rust monoliths, <strong>Asterinas</strong> sets
+            <code>PANIC_ON_OOPS = true</code> so a single logic panic halts the entire OS, and
+            <strong>DragonOS</strong> grew into a single 568k-line crate with 6,076
+            <code>pub fn</code>s, 155 <code>force_mut()</code> escape hatches, and 158
+            <code>static mut</code> globals.<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+
+          <p id="p-3-3">
+            <a class="p-num" href="#p-3-3" aria-label="Link to paragraph 3.3">&para;3.3</a>
+            <strong>2. First- and second-generation microkernels (Mach 1985, L4 1995, seL4 2009,
+            MINIX 3, QNX, Redox):</strong> First-generation microkernels like CMU's Mach moved
+            services into user space and suffered catastrophic 30–60% slowdowns because IPC copied
+            buffers repeatedly and bounced through heavy kernel queues — the famous 1992
+            Tanenbaum–Torvalds debate stemmed largely from that generation's overhead. Jochen
+            Liedtke's <strong>L4</strong> (1995) shattered the myth that microkernels must be slow
+            by proving IPC could take only a few hundred cycles in registers, and
+            <strong>seL4</strong> (2009) went further by mathematically proving functional
+            correctness of its C kernel (~1,339 cycles cross-address-space fastpath on an
+            i7-6700).<a class="cite" id="cite-5" href="#ref-5" aria-label="Reference 5">[5]</a>
+            <strong>MINIX 3</strong> demonstrated automatic driver restart after crashes via its
+            reincarnation server. Yet rigid microkernels still pay a tax whenever hot data paths
+            bounce small packets across address spaces one syscall at a time.
+          </p>
+
+          <p id="p-3-4">
+            <a class="p-num" href="#p-3-4" aria-label="Link to paragraph 3.4">&para;3.4</a>
+            <strong>3. Single-address-space / intralingual OSes (Theseus, Fomos):</strong> Theseus
+            (OSDI 2020) asked a bold question: if Rust's compiler checks memory safety at compile
+            time, can we drop Ring 3 hardware isolation entirely and run everything in Ring 0?
+            Theseus won impressive micro-benchmarks (0.35 &mu;s context switch vs Linux's 0.61 &mu;s
+            on an Intel NUC i7) and pioneered owning linear resource types like
+            <code>MappedPages</code>.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
+            Its historical lesson, however, was equally stark: the moment you need even 362
+            <code>unsafe</code> lines, C libraries, or untrusted applications, compiler-only
+            isolation collapses — and coupling live crate-swapping to Rust compiler internals
+            trapped Theseus on <code>nightly-2023-10-27</code>.
+          </p>
+
+          <p id="p-3-5">
+            <a class="p-num" href="#p-3-5" aria-label="Link to paragraph 3.5">&para;3.5</a>
+            <strong>4. Soliton's synthesis — Capability kernel + SPSC rings + declared isolation
+            (ADR-001 through ADR-004):</strong> Soliton takes the strongest verified wins from each
+            tradition and rejects their traps.<a class="cite" id="cite-6" href="#ref-6" aria-label="Reference 6">[6]</a>
+            The Ring 0 kernel ("the frame") does only six things: scheduling, address spaces,
+            <a class="term is-long" href="#g-capabilities" id="t-g-capabilities">capabilities</a>,
+            IPC, interrupts, and DMA/IOMMU. Every driver, filesystem, and network stack runs as a
+            restartable component whose isolation level — <code>isolated</code>,
+            <code>sandboxed</code>, or <code>fused</code> — is declared in its manifest and chosen
+            by measurement rather than dogma. To avoid Mach-style IPC bottlenecks, bulk I/O flows
+            through lockless
+            <a class="term is-long" href="#g-spsc-ring" id="t-g-spsc-ring">shared-memory SPSC rings</a>
+            inspired by Linux's <code>io_uring</code> and our research OS <em>F</em>: once a ring is
+            established, packets and disk blocks move with <strong>zero kernel entries and zero
+            copies</strong> on the hot path.
+          </p>
+
+          <p id="p-3-6">
+            <a class="p-num" href="#p-3-6" aria-label="Link to paragraph 3.6">&para;3.6</a>
+            Why is Soliton written in <strong>Rust</strong> rather than C or C++? In brief: C gave
+            us Unix and Linux, and C++ powers parts of Zircon and macOS IOKit, but both rely on
+            human perfection to avoid use-after-free, data races, and silent integer/pointer
+            undefined behavior across hundreds of thousands of lines. Rust enforces ownership,
+            lifetimes, and thread-safety traits (<code>Send</code>/<code>Sync</code>) at compile
+            time, allowing Soliton to <em>forbid</em> <code>unsafe</code> workspace-wide except in
+            three tiny allow-listed kernel crates (<code>arch</code>, <code>core</code>,
+            <code>mem</code>). Yet Rust is no magic wand — bare-metal Rust imposes real rules around
+            <code>no_std</code>, intrusive structures, volatile hardware registers, and compile
+            times. Because choosing the language shapes every line you will write,
+            <a href="../02/index.html">Entry 02</a> devotes an entire tutorial to comparing Rust, C,
+            and C++ honestly on bare metal.
+          </p>
+        </section>
+
+        <!-- 04 · How everything connects: anatomy of one action -->
+        <section id="connections">
+          <h2><span class="sec-num">04</span>How Every Part of an OS Connects: Tracing One Action End to End</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Students often learn page tables in week 4, interrupts in week 6, and scheduling in week
+            9 without ever seeing how those chapters snap together during a single real event.
+            Before looking at our milestone schedule, trace what happens inside Soliton when you
+            press a key in a terminal window and a character appears on screen:
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 230" role="img" aria-labelledby="keystroke-t keystroke-d">
+                <title id="keystroke-t">End-to-end flow of a single keystroke through Soliton hardware, kernel, components, and UI</title>
+                <desc id="keystroke-d">Six connected stages across Ring 0 and Ring 3: 1 Keyboard raises hardware IRQ through APIC/IDT; 2 Kernel wakes input driver via Capability Port and EEVDF scheduler; 3 Input driver pushes key event into lockless SPSC ring; 4 Compositor routes event to focused Terminal; 5 Terminal updates retained scene tree without touching GPU; 6 Compositor rasterizes only the dirty rectangle on vsync and flips framebuffer.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">ANATOMY OF ONE KEYSTROKE · HOW EVERY KERNEL &amp; USER SUBSYSTEM CONNECTS</text>
+
+                <!-- Row 1: Hardware + Kernel -->
+                <rect x="16" y="38" width="196" height="66" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="26" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">1 · HARDWARE + IDT</text>
+                <text x="26" y="73" font-family="sans-serif" font-size="11" fill="#141413">USB/PS2 controller fires IRQ</text>
+                <text x="26" y="89" font-family="sans-serif" font-size="10.5" fill="#62625c">LAPIC &rarr; IDT gate &rarr; Ring 0</text>
+
+                <line x1="212" y1="71" x2="236" y2="71" stroke="#141413" stroke-width="1.1" />
+                <polygon points="240,71 233,67 233,75" fill="#141413" />
+
+                <rect x="242" y="38" width="196" height="66" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="252" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">2 · CORE + SCHED + MM</text>
+                <text x="252" y="73" font-family="sans-serif" font-size="11" fill="#141413">Kernel signals IRQ Port</text>
+                <text x="252" y="89" font-family="sans-serif" font-size="10.5" fill="#27536e">EEVDF wakes driver + CR3 swap</text>
+
+                <line x1="438" y1="71" x2="462" y2="71" stroke="#141413" stroke-width="1.1" />
+                <polygon points="466,71 459,67 459,75" fill="#141413" />
+
+                <rect x="468" y="38" width="196" height="66" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="478" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">3 · INPUT DRIVER (RING 3)</text>
+                <text x="478" y="73" font-family="sans-serif" font-size="11" fill="#141413">Reads scancode via cap MMIO</text>
+                <text x="478" y="89" font-family="sans-serif" font-size="10.5" fill="#25563b">Writes key into SPSC ring</text>
+
+                <!-- Connector down right side -->
+                <line x1="566" y1="104" x2="566" y2="132" stroke="#141413" stroke-width="1.1" />
+                <polygon points="566,136 562,129 570,129" fill="#141413" />
+
+                <!-- Row 2: Right to Left -->
+                <rect x="468" y="138" width="196" height="66" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="478" y="156" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">4 · COMPOSITOR ROUTING</text>
+                <text x="478" y="173" font-family="sans-serif" font-size="11" fill="#141413">Reads ring (zero syscall)</text>
+                <text x="478" y="189" font-family="sans-serif" font-size="10.5" fill="#62625c">Forwards to focused window</text>
+
+                <line x1="468" y1="171" x2="444" y2="171" stroke="#141413" stroke-width="1.1" />
+                <polygon points="440,171 447,167 447,175" fill="#141413" />
+
+                <rect x="242" y="138" width="196" height="66" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="252" y="156" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">5 · TERMINAL APP</text>
+                <text x="252" y="173" font-family="sans-serif" font-size="11" fill="#141413">Updates glyph &amp; scene delta</text>
+                <text x="252" y="189" font-family="sans-serif" font-size="10.5" fill="#62625c">Submits scene, not raw pixels</text>
+
+                <line x1="242" y1="171" x2="218" y2="171" stroke="#141413" stroke-width="1.1" />
+                <polygon points="214,171 221,167 221,175" fill="#141413" />
+
+                <rect x="16" y="138" width="196" height="66" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="26" y="156" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">6 · SCANOUT ON VSYNC</text>
+                <text x="26" y="173" font-family="sans-serif" font-size="11" fill="#141413">Rasterizes dirty rect only</text>
+                <text x="26" y="189" font-family="sans-serif" font-size="10.5" fill="#25563b">Page-flip to display panel</text>
+
+                <text x="16" y="222" font-family="monospace" font-size="9.5" fill="#62625c">Every milestone in the plan below builds one concrete link in this chain — never in isolation.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> One keystroke touches interrupts, capabilities, scheduling,
+              virtual memory, shared rings, scene graphs, and display scanout. Every entry in this
+              journal builds a specific link in this chain.
+            </figcaption>
+          </figure>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            Keep Figure 03 pinned in your mind as you study. Whenever we zoom in on a 16-byte
+            hardware gate or a single control register in later entries, we will point back to this
+            chain so you always see <em>why</em> that low-level structure exists and which upper
+            layers depend on it.
+          </p>
+        </section>
+
+        <!-- 05 · The detailed student OS realization plan -->
+        <section id="realization-plan">
+          <h2><span class="sec-num">05</span>The Detailed OS Realization Plan: Six Milestones, Bottom to Top</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            An operating system fails when its builders try to code everything at once or defer
+            booting and measuring until "later." Soliton follows one iron rule from
+            <code>docs/plan/21-roadmap.md</code>: <strong>every milestone ends with a system that
+            actually boots and can be measured by a single command</strong>.<a class="cite" id="cite-7" href="#ref-7" aria-label="Reference 7">[7]</a>
+            Six milestones carry Soliton from an empty directory to a self-hosting desktop OS:
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 218" role="img" aria-labelledby="roadmap-t roadmap-d">
+                <title id="roadmap-t">Six-milestone bottom-up realization map from M0 Foundations through M5 Self-Hosting</title>
+                <desc id="roadmap-d">Six sequential milestone boxes connected by arrows: M0 Foundations (ruler, boot frame, done except skill evals), M1 Kernel and First Components (capability kernel, SMP, scheduler, rings, active now), M2 Platform and Drivers (relibc, Rust std, NVMe, RedoxFS, smoltcp, IOMMU), M3 Display and Shell (compositor, retained UI, apps), M4 Desktop Completeness (120 Hz, audio, soliton-pkg, Wasm, a11y), and M5 Self-Hosting and Proofs (builds itself, Kani/Verus, hardening).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">SOLITON REALIZATION ROADMAP · EACH MILESTONE BOOTS AND GATES ON REAL NUMBERS</text>
+
+                <!-- Top row: M0, M1, M2 -->
+                <rect x="16" y="36" width="200" height="72" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="26" y="54" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">M0 · FOUNDATIONS (DONE*)</text>
+                <text x="26" y="71" font-family="sans-serif" font-size="11" fill="#141413">Toolchain, T0–T3 gates, Linux</text>
+                <text x="26" y="86" font-family="sans-serif" font-size="11" fill="#141413">baselines, UEFI/Limine boot,</text>
+                <text x="26" y="101" font-family="monospace" font-size="9.5" fill="#25563b">3 profiles (&lt;= 2 MiB minimal)</text>
+
+                <line x1="216" y1="72" x2="234" y2="72" stroke="#141413" stroke-width="1.2" />
+                <polygon points="238,72 231,68 231,76" fill="#141413" />
+
+                <rect x="240" y="36" width="200" height="72" fill="#ebf2f6" stroke="#27536e" stroke-width="1.4" />
+                <text x="250" y="54" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">M1 · KERNEL (ACTIVE NOW)</text>
+                <text x="250" y="71" font-family="sans-serif" font-size="11" fill="#141413">sol-abi, x86-64 arch + 8-CPU</text>
+                <text x="250" y="86" font-family="sans-serif" font-size="11" fill="#141413">SMP, caps, 11 escapes, EEVDF,</text>
+                <text x="250" y="101" font-family="monospace" font-size="9.5" fill="#27536e">SPSC rings, virtio drivers</text>
+
+                <line x1="440" y1="72" x2="458" y2="72" stroke="#141413" stroke-width="1.2" />
+                <polygon points="462,72 455,68 455,76" fill="#141413" />
+
+                <rect x="464" y="36" width="200" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="474" y="54" font-family="monospace" font-size="10" font-weight="600" fill="#62625c">M2 · PLATFORM &amp; DRIVERS</text>
+                <text x="474" y="71" font-family="sans-serif" font-size="11" fill="#141413">relibc + Rust std, NVMe/xHCI,</text>
+                <text x="474" y="86" font-family="sans-serif" font-size="11" fill="#141413">RedoxFS, smoltcp, IOMMU,</text>
+                <text x="474" y="101" font-family="monospace" font-size="9.5" fill="#62625c">bare-metal HIL (&gt;= 90% Linux)</text>
+
+                <!-- Connector down -->
+                <line x1="564" y1="108" x2="564" y2="128" stroke="#141413" stroke-width="1.2" />
+                <polygon points="564,132 560,125 568,125" fill="#141413" />
+
+                <!-- Bottom row: M5 <- M4 <- M3 -->
+                <rect x="464" y="134" width="200" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="474" y="152" font-family="monospace" font-size="10" font-weight="600" fill="#62625c">M3 · DISPLAY &amp; SHELL</text>
+                <text x="474" y="169" font-family="sans-serif" font-size="11" fill="#141413">virtio-gpu, Wayland-wire</text>
+                <text x="474" y="184" font-family="sans-serif" font-size="11" fill="#141413">compositor, retained UI,</text>
+                <text x="474" y="199" font-family="monospace" font-size="9.5" fill="#62625c">shell, terminal, files, editor</text>
+
+                <line x1="464" y1="170" x2="446" y2="170" stroke="#141413" stroke-width="1.2" />
+                <polygon points="442,170 449,166 449,174" fill="#141413" />
+
+                <rect x="240" y="134" width="200" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="250" y="152" font-family="monospace" font-size="10" font-weight="600" fill="#62625c">M4 · DESKTOP COMPLETE</text>
+                <text x="250" y="169" font-family="sans-serif" font-size="11" fill="#141413">120 Hz HiDPI, HDR, audio,</text>
+                <text x="250" y="184" font-family="sans-serif" font-size="11" fill="#141413">soliton-pkg generations, Wasm</text>
+                <text x="250" y="199" font-family="monospace" font-size="9.5" fill="#62625c">extensions, a11y, secure boot</text>
+
+                <line x1="240" y1="170" x2="222" y2="170" stroke="#141413" stroke-width="1.2" />
+                <polygon points="218,170 225,166 225,174" fill="#141413" />
+
+                <rect x="16" y="134" width="200" height="72" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="26" y="152" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">M5 · SELF-HOSTING 1.0</text>
+                <text x="26" y="169" font-family="sans-serif" font-size="11" fill="#141413">Soliton builds itself (cargo,</text>
+                <text x="26" y="184" font-family="sans-serif" font-size="11" fill="#141413">clang, git), Kani/Verus proofs,</text>
+                <text x="26" y="199" font-family="monospace" font-size="9.5" fill="#5e4b27">fuzzing, hardening, T5 release</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 04</strong> The six milestones of Soliton OS (*M0 has 5 of 6 packages
+              done; skill evals remain open). Every stage has a hard exit gate before the next
+              opens.
+            </figcaption>
+          </figure>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            Because OS engineering spans so many distinct mechanisms, trying to cram an entire
+            milestone into a single blog post only produces impenetrable summaries for veterans.
+            Instead, Soliton's tutorial curriculum breaks the journey into <strong>concentrated,
+            single-topic entries</strong>. The table below is the complete student syllabus — every
+            published entry links directly to its lesson, and every upcoming unit shows what
+            prerequisites it builds upon and which milestone owns it:
+          </p>
 
           <div class="spec-table-wrap">
             <table class="spec-table">
               <thead>
                 <tr>
-                  <th scope="col">Tool / Choice</th>
-                  <th scope="col">Why Chosen Over Alternatives</th>
-                  <th scope="col">Tier</th>
+                  <th scope="col">Unit</th>
+                  <th scope="col">Concentrated Topic &amp; Core Question Solved</th>
+                  <th scope="col">Milestone</th>
+                  <th scope="col">Status</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td><code>clang</code> + <code>mold</code> + unpacked split-DWARF</td>
-                  <td>Linking dominates incremental Rust rebuilds; <code>mold</code> links in parallel while <code>-Csplit-debuginfo=unpacked</code> stops the linker from rewriting giant DWARF blobs. Kernel builds stay on <code>rust-lld</code>.</td>
-                  <td class="num">T0–T2</td>
+                  <td class="num"><a href="index.html">01</a></td>
+                  <td><strong>Master Plan &amp; Curriculum (this entry)</strong> — What an OS solves, 60 years of kernel architecture trade-offs, full syllabus, and study references.</td>
+                  <td class="num">Foundations</td>
+                  <td><span class="status-tag is-done">Published</span></td>
                 </tr>
                 <tr>
-                  <td><code>sccache</code> + <code>cargo-hakari</code></td>
-                  <td><code>sccache</code> shares compiled artifacts across parallel git worktrees (<code>../soliton-wt/*</code>); <code>hakari</code> unifies host crate feature sets so builds stop recompiling shared dependencies.</td>
-                  <td class="num">T0–T3</td>
+                  <td class="num"><a href="../02/index.html">02</a></td>
+                  <td><strong>Why Rust for an OS? Rust vs C &amp; C++ on Bare Metal</strong> — <code>no_std</code>, ownership vs intrusive graphs, <code>unsafe</code> confinement, volatile MMIO UB, stable vs nightly.</td>
+                  <td class="num">Foundations</td>
+                  <td><span class="status-tag is-done">Published</span></td>
                 </tr>
                 <tr>
-                  <td><code>cargo-nextest</code></td>
-                  <td>Runs each test in its own process with cleaner timeouts, parallel scheduling, and readable failure summaries compared to stock <code>cargo test</code>.</td>
-                  <td class="num">T0–T2</td>
+                  <td class="num"><a href="../03/index.html">03</a></td>
+                  <td><strong>Building the Workshop: Toolchain, Cross-Compilation, QEMU &amp; T0–T5</strong> — Target triples, linkers, OVMF, zero-shell Python + thin Rust <code>xtask</code>, host verification gates.</td>
+                  <td class="num">M0.1–M0.5</td>
+                  <td><span class="status-tag is-done">Published</span></td>
                 </tr>
                 <tr>
-                  <td><code>cargo-deny</code> (split) + <code>cargo-machete</code></td>
-                  <td><code>bans licenses sources</code> hard-gates every PR (enforcing permissive <code>MIT/Apache-2.0</code>, blocking GPL/AGPL); <code>advisories</code> warns on PRs and gates nightly so a midnight CVE never freezes emergency fixes.</td>
-                  <td class="num">T2–T4</td>
+                  <td class="num"><a href="../04/index.html">04</a></td>
+                  <td><strong>x86-64 Foundations, Part 1: Reset to 64-Bit Long Mode</strong> — 8086→286→386→AMD64 history, registers, rings, CRs/MSRs, UEFI &amp; Limine boot handoff.</td>
+                  <td class="num">Foundations</td>
+                  <td><span class="status-tag is-done">Published</span></td>
                 </tr>
                 <tr>
-                  <td><code>gungraun</code> (Valgrind Callgrind)</td>
-                  <td>Measures <strong>deterministic instruction and allocation counts</strong> rather than noisy VM wall-clock time — making performance regression gates reproducible on any laptop or CI runner.</td>
-                  <td class="num">T2, T4</td>
+                  <td class="num"><a href="../05/index.html">05</a></td>
+                  <td><strong>x86-64 Foundations, Part 2: How Hardware Structures Connect</strong> — Why x86-64 needs GDT/TSS/IDT (vs RISC-V), master dependency graph, exact <code>main.rs</code> boot sequence.</td>
+                  <td class="num">Foundations</td>
+                  <td><span class="status-tag is-done">Published</span></td>
                 </tr>
                 <tr>
-                  <td><code>herd7</code> + <code>loom</code> + <code>Miri</code> + <code>Kani</code></td>
-                  <td>Axiomatic litmus checking (<code>herd7</code>, &lt; 2 s) catches weak-memory ring bugs that stress tests missed in <em>F</em>; <code>Miri</code> checks Tree Borrows UB; <code>Kani</code> bounds-checks shipped capability and ring code.</td>
-                  <td class="num">T2, T4</td>
+                  <td class="num"><a href="../06/index.html">06</a></td>
+                  <td><strong>Global Descriptor Table, TSS &amp; IST1 Double-Fault Stack (<code>gdt.rs</code>)</strong> — Selectors, 7-entry GDT, packed 104-byte TSS, 8-CPU AP banks, two real caught boot bugs.</td>
+                  <td class="num">M1.2</td>
+                  <td><span class="status-tag is-done">Published</span></td>
                 </tr>
                 <tr>
-                  <td><code>xtask size</code> (pure Rust ELF64)</td>
-                  <td>144 lines of zero-dep Rust sum <code>PT_LOAD</code> <code>p_memsz</code> segments directly so <code>minimal &le; 2 MiB</code> is checked on every kernel build without shelling out to external tools.</td>
-                  <td class="num">T1–T3</td>
+                  <td class="num"><a href="../07/index.html">07</a></td>
+                  <td><strong>Virtual Memory &amp; Four-Level Paging (<code>paging.rs</code>)</strong> — Why flat tables fail, canonical hole, 4-level walk math, misaligned-frame refusal, CR3/PCID.</td>
+                  <td class="num">M1.2</td>
+                  <td><span class="status-tag is-done">Published</span></td>
+                </tr>
+                <tr>
+                  <td class="num"><a href="../08/index.html">08</a></td>
+                  <td><strong>Interrupts, Exceptions &amp; Naked Entry Stubs (<code>idt.rs</code>)</strong> — 256 gates, why ordinary Rust fns fail as raw ISRs, 17-push SysV stack alignment, IDT-before-GDT safety.</td>
+                  <td class="num">M1.2</td>
+                  <td><span class="status-tag is-done">Published</span></td>
+                </tr>
+                <tr>
+                  <td class="num"><a href="../09/index.html">09</a></td>
+                  <td><strong>Hardware Timekeeping: TSC, CPUID Leaf 0x15 &amp; Deadlines (<code>tsc.rs</code>)</strong> — Periodic ticks vs tickless deadlines, <code>u128</code> overflow proof, swapped CPUID bug postmortem.</td>
+                  <td class="num">M1.2</td>
+                  <td><span class="status-tag is-done">Published</span></td>
+                </tr>
+                <tr>
+                  <td class="num">10</td>
+                  <td><strong>Bootstrapping Serial, GOP Framebuffer &amp; Early Diagnostics</strong> — UART 16550 port I/O, linear framebuffer pixels, <code>SolError</code> 8-byte wire format, <code>sol-diag</code> binary rings.</td>
+                  <td class="num">M0.4 / M1.1</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">11</td>
+                  <td><strong>Local APIC, Legacy PIC Masking &amp; 8-Core SMP Bring-Up</strong> — MMIO through HHDM, waking Application Processors, per-CPU GS base, directed IPIs &amp; cross-core synchronization.</td>
+                  <td class="num">M1.2</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">12</td>
+                  <td><strong>Physical Frame Allocator &amp; Per-Process Address Spaces</strong> — Limine memory map, buddy allocator, HHDM translation, mapping Ring 3 user pages with NX/SMEP/SMAP.</td>
+                  <td class="num">M1.4</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">13</td>
+                  <td><strong>Crossing into Ring 3: <code>syscall</code>/<code>sysretq</code>, <code>swapgs</code> &amp; ABI Codegen</strong> — MSRs (<code>STAR</code>/<code>LSTAR</code>/<code>FMASK</code>), user stack switching, and generating the 22-syscall table from one spec.</td>
+                  <td class="num">M1.1 / M1.3</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">14</td>
+                  <td><strong>Object Capabilities, Derivation Trees &amp; Eleven Negative Escape Boots</strong> — Handle tables, per-type right masks, iterative revocation, and proving boundaries with ADR-028 mutations.</td>
+                  <td class="num">M1.3</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">15</td>
+                  <td><strong>IPC Ports, Channels &amp; Lockless SPSC Rings Under Weak Memory</strong> — Copy-out-then-validate, epoch headers, <code>NEED_WAKEUP</code>, <code>loom</code>/<code>herd7</code>/<code>Kani</code> proofs, and Linux pipe comparison.</td>
+                  <td class="num">M1.3 / M1.7</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">16</td>
+                  <td><strong>Scheduling Threads: Per-CPU EEVDF, BORE Burst &amp; Context Switching</strong> — Virtual deadlines, work stealing, tickless wakeups, and preventing Asterinas's 30&times; 8-CPU tail.</td>
+                  <td class="num">M1.4</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">17</td>
+                  <td><strong>First User-Space Components, Manifests &amp; Virtio Drivers</strong> — Compiled manifests, supervision ("place survives occupant"), and killing a driver 100 times under load.</td>
+                  <td class="num">M1.5–M1.6</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">18</td>
+                  <td><strong>POSIX Without Kernel Bloat: <code>relibc</code>, Rust <code>std</code> &amp; Dynamic Linking</strong> — Porting <code>x86_64-unknown-soliton</code>, <code>dlopen</code>, and why Soliton never rewrites libc from scratch.</td>
+                  <td class="num">M2.1–M2.2</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">19</td>
+                  <td><strong>Real Hardware I/O: PCIe, IOMMU (VT-d/AMD-Vi), NVMe &amp; xHCI USB</strong> — DMA isolation domains failing closed, multi-queue polling vs interrupts, and bare-metal HIL testing.</td>
+                  <td class="num">M2.3 / M2.6</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">20</td>
+                  <td><strong>Crash-Safe Storage &amp; Zero-Copy Networking: RedoxFS &amp; <code>smoltcp</code></strong> — Pre-header flush barriers, 1,000 simulated power cuts, pager-backed page cache, and frame arenas.</td>
+                  <td class="num">M2.4–M2.5</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">21</td>
+                  <td><strong>Graphics, Wayland-Wire Compositing &amp; Retained-Scene UI</strong> — Why "draw nothing when nothing changed" beat rasterizer tweaks, damage tracking, Parley/Taffy/Vello, 120 Hz pacing.</td>
+                  <td class="num">M3–M4</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
+                </tr>
+                <tr>
+                  <td class="num">22</td>
+                  <td><strong>Atomic Packages, Wasm Extensions, Formal Proofs &amp; Self-Hosting</strong> — <code>.solpkg</code>/<code>soliton-pkg</code> zero-blit generations, Wasm/WIT plugins, Kani/Verus proofs, and compiling Soliton on Soliton.</td>
+                  <td class="num">M4–M5</td>
+                  <td><span class="status-tag is-todo">Planned</span></td>
                 </tr>
               </tbody>
             </table>
           </div>
-
-          <p>
-            One small design detail in <code>tools/xtask/src/setup.rs</code> prevents a classic
-            contributor paper-cut: hardcoding <code>-fuse-ld=mold</code> in a committed
-            <code>.cargo/config.toml</code> breaks fresh checkouts on machines that do not yet have
-            <code>mold</code>. Instead, <code>cargo xtask setup-cargo</code> probes
-            <code>PATH</code> and rewrites <code>.cargo/config.toml</code> from one idempotent
-            template (preventing duplicate TOML tables):
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>tools/xtask/src/setup.rs · lines 27–55</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code>    <span class="tok-kw">match</span> linker_choice {
-        <span class="tok-ty">Some</span>(<span class="tok-st">"mold"</span>) =&gt; out.push_str(
-            <span class="tok-st">"linker = \"clang\"\n\
-             rustflags = [\"-Csplit-debuginfo=unpacked\", \"-Clink-arg=-fuse-ld=mold\"]\n"</span>,<a class="code-mark" href="#cn-c1">01</a>
-        ),
-        <span class="tok-ty">Some</span>(<span class="tok-st">"wild"</span>) =&gt; out.push_str(
-            <span class="tok-st">"linker = \"clang\"\n\
-             rustflags = [\"-Csplit-debuginfo=unpacked\", \"-Clink-arg=--ld-path=wild\"]\n"</span>,
-        ),
-        _ =&gt; out.push_str(<span class="tok-st">"rustflags = [\"-Csplit-debuginfo=unpacked\"]\n"</span>),<a class="code-mark" href="#cn-c2">02</a>
-    }
-    ...
-    <span class="tok-kw">let</span> has_clang = exe_exists(<span class="tok-st">"clang"</span>);<a class="code-mark" href="#cn-c3">03</a>
-    <span class="tok-kw">let</span> choice = <span class="tok-kw">if</span> has_clang &amp;&amp; exe_exists(<span class="tok-st">"mold"</span>) { <span class="tok-ty">Some</span>(<span class="tok-st">"mold"</span>) }
-        <span class="tok-kw">else if</span> has_clang &amp;&amp; exe_exists(<span class="tok-st">"wild"</span>) { <span class="tok-ty">Some</span>(<span class="tok-st">"wild"</span>) }
-        <span class="tok-kw">else</span> { <span class="tok-ty">None</span> };</code></pre>
-            <ol class="code-notes">
-              <li id="cn-c1">
-                <span class="note-num">01</span>
-                <span>Rewriting from one template guarantees a single <code>[target.x86_64-unknown-linux-gnu]</code> table (asserted by a unit test) instead of appending duplicate sections across re-runs.</span>
-              </li>
-              <li id="cn-c2">
-                <span class="note-num">02</span>
-                <span>Graceful fallback keeps a bare checkout compilable before <code>setup_dev.py</code> installs fast linkers.</span>
-              </li>
-              <li id="cn-c3">
-                <span class="note-num">03</span>
-                <span>Requires <code>clang</code> alongside <code>mold</code>/<code>wild</code> because passing <code>-fuse-ld=mold</code> cleanly depends on the Clang driver; on this host <code>setup-cargo</code> enabled <code>clang + mold</code> (commit <code>cefbbea</code>).</span>
-              </li>
-            </ol>
-          </figure>
         </section>
 
-        <!-- 05 · Boot, Parallel Locking & Kernel Tuning -->
-        <section id="vm-and-host">
-          <h2><span class="sec-num">05</span>QEMU/KVM vs VMware, Parallel Locks &amp; Host Tuning</h2>
-          <p id="cite-6">
-            OS verification runs inside virtual machines long before bare metal, so Soliton enforces
-            a crisp split between automation and interactive testing.<a class="cite" href="#ref-6" aria-label="Reference 6">[6]</a>
-            <strong>QEMU/KVM</strong> (driven by <code>tools/scripts/vm.py</code> with OVMF UEFI
-            firmware, QMP Unix sockets, <code>intel-iommu,intremap=on</code>, and
-            <code>isa-debug-exit</code>) runs 100% of automated and AI-driven checks.
-            <strong>VMware Workstation/Player</strong> (UEFI <code>.vmdk</code> and <code>.iso</code>
-            built by <code>tools/scripts/image.py</code> via <code>qemu-img</code> and
-            <code>xorriso</code>) is reserved strictly for human interactive testing — eliminating
-            brittle GUI automation while keeping real workstation display testing first-class.
+        <!-- 06 · Result, verification, and completeness -->
+        <section id="check-and-judge">
+          <h2><span class="sec-num">06</span>What Result Should We Get, How Do We Check It, and When Is It Best?</h2>
+          <p id="p-6-1">
+            <a class="p-num" href="#p-6-1" aria-label="Link to paragraph 6.1">&para;6.1</a>
+            A plan without measurable exit gates is wishful thinking. Across our research studies,
+            two opposite failure modes stood out: <em>edos</em> shipped fast and built a desktop in
+            80 active days but left out security boundaries and UI unit tests, while <em>F</em>
+            built an extraordinary verification apparatus yet never recorded a single timing
+            measurement.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a> Soliton pairs
+            every engineering step with three concrete questions that every single post in this
+            journal will answer explicitly:
           </p>
-          <p>
-            Because Soliton develops tasks in parallel git worktrees (<code>../soliton-wt/&lt;id&gt;</code>),
-            two agents booting QEMU simultaneously would collide on sockets or ports without
-            coordination. Rather than inventing PID lockfiles that leak when a process is killed with
-            <code>SIGKILL</code>, <code>tools/scripts/lock.py</code> uses kernel-managed POSIX
-            <code>fcntl.flock</code> slots (<code>qemu-0..3</code>) that the Linux kernel releases
-            automatically the moment a file descriptor closes:
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>tools/scripts/lock.py · lines 66–91</span>
-              <span class="code-lang">Python</span>
-            </div>
-            <pre><code><span class="tok-kw">def</span> acquire_first_free(prefix: <span class="tok-ty">str</span>, count: <span class="tok-ty">int</span> = <span class="tok-nu">4</span>, timeout_s: <span class="tok-ty">float</span> = <span class="tok-nu">60.0</span>):
-    validate_slot(prefix)
-    deadline = time.monotonic() + timeout_s
-    <span class="tok-kw">while</span> <span class="tok-kw">True</span>:
-        <span class="tok-kw">for</span> idx <span class="tok-kw">in</span> range(count):
-            fh = lock_path(<span class="tok-st">f"{prefix}-{idx}"</span>).open(<span class="tok-st">"a+"</span>, encoding=<span class="tok-st">"utf-8"</span>)
-            <span class="tok-kw">try</span>:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)<a class="code-mark" href="#cn-d1">01</a>
-            <span class="tok-kw">except</span> <span class="tok-ty">BlockingIOError</span>:
-                fh.close()
-                <span class="tok-kw">continue</span>
-            <span class="tok-kw">try</span>:
-                fh.seek(<span class="tok-nu">0</span>); fh.truncate()
-                fh.write(<span class="tok-st">f"pid={os.getpid()}\tslot={prefix}-{idx}\n"</span>); fh.flush()<a class="code-mark" href="#cn-d2">02</a>
-                <span class="tok-kw">yield</span> idx, lock_path(<span class="tok-st">f"{prefix}-{idx}"</span>)
-                <span class="tok-kw">return</span>
-            <span class="tok-kw">finally</span>:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN); fh.close()</code></pre>
-            <ol class="code-notes">
-              <li id="cn-d1">
-                <span class="note-num">01</span>
-                <span>Non-blocking exclusive <code>flock</code> tries <code>qemu-0..3</code> in order without stalling behind a single busy runner; OS crash cleanup is automatic.</span>
-              </li>
-              <li id="cn-d2">
-                <span class="note-num">02</span>
-                <span>Writes the holder PID for human diagnostics only — ownership is enforced strictly by the kernel lock, never by checking stale PID text.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p id="cite-7">
-            On the host itself, setting up a fresh Arch Linux machine involves three subtle traps
-            that <code>tools/scripts/setup_dev.py</code> (1,671 LOC, pure stdlib + interactive
-            <code>curses</code> TUI and non-interactive CLI flags) handles cleanly:<a class="cite" href="#ref-7" aria-label="Reference 7">[7]</a>
-          </p>
-          <ul>
+          <ol>
             <li>
-              <strong>Arch <code>rust</code> vs <code>rustup</code> conflict:</strong> Arch's distro
-              <code>rust</code> package conflicts with <code>rustup</code>, yet OS development needs
-              pinned stable plus isolated nightly + bare-metal targets. The planner detects distro
-              <code>rust</code> and sequences the clean swap to <code>rustup</code> as step one.
+              <strong>What exact result should exist at the end?</strong> A named Rust struct,
+              hardware register state, ELF binary, boot marker on COM1, or user-space behavior —
+              never vague progress.
             </li>
             <li>
-              <strong>Linux <code>perf_event_paranoid</code> &amp; <code>kptr_restrict</code>:</strong>
-              Arch defaults to <code>kernel.perf_event_paranoid = 2</code>, which blocks unprivileged
-              <code>perf</code>, <code>samply</code>, <code>rr</code>, and
-              <code>perf kvm --guest</code> (essential for profiling inside interrupt-disabled kernel
-              paths). <code>setup_dev.py --tune-sysctl</code> persists level <code>0</code> and
-              <code>kptr_restrict = 0</code> in <code>/etc/sysctl.d/99-soliton-dev.conf</code>
-              (configurable to <code>1</code>, <code>0</code>, or <code>-1</code> without reboot).
+              <strong>How do we check it mechanically?</strong> Pure logic is tested first on the
+              host with <code>cargo nextest</code>, property tests, Miri, <code>loom</code>, and
+              <code>herd7</code>; hardware sequences are checked in headless QEMU/KVM via
+              <code>tools/scripts/verify.py</code> and explicit <code>no_skip.txt</code>
+              manifests; security boundaries are proved by <strong>mutation builds</strong>
+              (deliberately breaking a check must turn the test suite red!).<a class="cite" id="cite-8" href="#ref-8" aria-label="Reference 8">[8]</a>
             </li>
             <li>
-              <strong>KVM module persistence &amp; TUI discipline:</strong>
-              <code>setup_dev.py --kvm enable|disable</code> detects Intel <code>vmx</code> or AMD
-              <code>svm</code>, persists <code>/etc/modules-load.d/99-soliton-kvm.conf</code> (or a
-              modprobe blacklist when disabling), and updates the <code>kvm</code> group. Crucially,
-              the curses interface always exits full-screen mode before invoking <code>sudo</code>,
-              <code>pacman</code>, or <code>rustup</code> so interactive prompts and command output
-              stream cleanly in plain ANSI.
+              <strong>How do we know we solved it completely and in the best way?</strong>
+              Correctness alone is not enough. Every efficiency-sensitive subsystem must clear a
+              hard budget against Linux on the <em>exact same machine</em> (both default Linux and
+              feature-matched Linux), and every architectural decision records a written
+              <strong>reversal condition</strong> in <code>docs/plan/18-decisions.md</code> naming
+              the exact evidence that would force us to change course.<a class="cite" href="#ref-6" aria-label="Reference 6">[6]</a>
             </li>
-          </ul>
-        </section>
+          </ol>
 
-        <!-- 06 · Verified Readiness & Honesty -->
-        <section id="what-we-built">
-          <h2><span class="sec-num">06</span>Live Readiness Snapshot &amp; What Is Still Ahead</h2>
-          <p id="cite-8">
-            Both host readiness and tiered verification run as single deterministic commands on the
-            development machine today.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
-            <code>cargo xtask doctor</code> reads <code>tools/toolchain-pins.toml</code> dynamically
-            (zero hardcoded versions) and passes <strong>43 of 43 probes</strong> across every
-            milestone from M0 through M5; <code>python3 -I tools/scripts/verify.py --tier 2</code>
-            passes <strong>19 of 19 checks</strong> and all <strong>14 <code>no_skip.txt</code></strong>
-            guards in <strong>1.66 seconds</strong>.
+          <p id="p-6-2">
+            <a class="p-num" href="#p-6-2" aria-label="Link to paragraph 6.2">&para;6.2</a>
+            To see how concrete this standard is right now on Soliton's <code>main</code> branch:
+            the minimal kernel ELF must stay at or under <strong>2 MiB</strong> (checked by
+            <code>cargo xtask size</code>); the capability kernel must refuse all eleven named
+            Ring-3 escape tests in QEMU/KVM; eight cores must wake and exchange timers and IPIs;
+            and early cycle measurements on the development laptop already clock Soliton's refused
+            handle syscall at <strong>0.24&times;</strong> Linux <code>getpid</code> and crossed-port
+            IPC ping-pong at <strong>0.40&times;</strong> a pinned Linux pipe (well inside M1's
+            2&times; budget, with sanctioned reference-VM numbers still ahead before M1 closes; see
+            <a href="../milestones/index.html">Milestones &amp; Progress</a>).
           </p>
 
-          <figure class="diagram">
-            <div class="diagram-frame">
-              <svg viewBox="0 0 680 184" role="img" aria-labelledby="doc-t doc-d">
-                <title id="doc-t">Live cargo xtask doctor 43/43 readiness breakdown by milestone</title>
-                <desc id="doc-d">Three proportional horizontal bars showing 29 of 29 M0 probes ready, 11 of 11 M1 probes ready, and 3 of 3 M2 through M5 probes ready, totaling 43 of 43.</desc>
-
-                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#25563b" letter-spacing="0.06em">LIVE HOST AUDIT · CARGO XTASK DOCTOR (43 / 43 READY · PIN-SYNC=OK)</text>
-
-                <!-- Row 1: M0 (29/29) -->
-                <text x="16" y="52" font-family="monospace" font-size="11" fill="#141413">M0 Foundations</text>
-                <rect x="150" y="38" width="380" height="20" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-                <text x="542" y="52" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">29 / 29</text>
-                <text x="150" y="72" font-family="sans-serif" font-size="11" fill="#62625c">rustup, nightly, python3, uv, ruff, mold, sccache, nextest, deny, qemu, ovmf, limine, gungraun, kvm</text>
-
-                <!-- Row 2: M1 (11/11) -->
-                <text x="16" y="104" font-family="monospace" font-size="11" fill="#141413">M1 Kernel Verif.</text>
-                <rect x="150" y="90" width="144" height="20" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-                <text x="306" y="104" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">11 / 11</text>
-                <text x="150" y="124" font-family="sans-serif" font-size="11" fill="#62625c">miri, gdb, perf, samply, cargo-hack, fuzz, mutants, herd7, kani, perf_paranoid=0, kptr_restrict=0</text>
-
-                <!-- Row 3: M2-M5 (3/3) -->
-                <text x="16" y="154" font-family="monospace" font-size="11" fill="#141413">M2–M5 Deep/HIL</text>
-                <rect x="150" y="140" width="40" height="20" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-                <text x="202" y="154" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">3 / 3</text>
-                <text x="256" y="154" font-family="sans-serif" font-size="11" fill="#62625c">cargo-vet (M2), cargo-llvm-cov (M3), z3 (M5)</text>
-
-                <line x1="16" y1="172" x2="664" y2="172" stroke="#e6e6e0" stroke-width="1" />
-              </svg>
-            </div>
-            <figcaption>
-              <strong>Figure 03</strong> Live breakdown of all 43 host probes in
-              <code>tools/xtask/src/doctor.rs</code> verified on the Soliton Arch Linux host
-              (2026-12-02).
-            </figcaption>
-          </figure>
-
-          <aside class="note" aria-label="Not verified yet and reversal conditions">
-            <p class="note-label">Honest Limits &amp; Reversal Conditions</p>
+          <div class="note">
+            <p class="note-label">How to Read Every Post in This Series</p>
             <p>
-              <strong>Not verified yet:</strong> <code>mold</code> link speedup and
-              <code>rustc_codegen_cranelift</code> gains are unmeasured on real Soliton kernel
-              crates (currently stubs); cold OVMF VVFAT boot time waits for M0.4; and Linux
-              <code>tools/bench</code> baselines wait for M0.2.
+              Three small conventions help you navigate this journal like a textbook:
+              (1) every paragraph carries a clickable gutter number (such as <code>&para;3.5</code>)
+              that links directly to that exact paragraph from anywhere in the journal;
+              (2) words with a <a class="term" href="#mn-1">dashed underline</a> have an explanation
+              either in the left margin column (for short definitions) or in the
+              <a href="#glossary">Extended Concept Notes</a> section at the bottom of the post (for
+              longer derivations), with a <code>&hookleftarrow;</code> arrow returning you to your
+              exact reading spot; and (3) every important claim carries a bracketed citation
+              <code>[N]</code> pointing to primary specifications, repo files, or open textbooks.
             </p>
-            <p>
-              <strong>What would reverse these choices:</strong> stabilizing
-              <code>-Zbuild-std</code> and kernel sanitizers removes the isolated nightly role
-              (ADR-006); stabilizing <code>cargo -Zscript</code> would still not replace Python
-              inside GDB, so Python remains until GDB/QMP change (ADR-025).
-            </p>
-          </aside>
+          </div>
+        </section>
 
-          <p>
-            <strong>Next in this journal (Entry 02):</strong> how we built, audited, and hardened
-            Soliton's <code>.zcode/</code> AI-agent harness — 17 role agents, 13 skills, shell-free
-            process hooks, and deterministic dynamic workflows.
+        <!-- 07 · Recommended open textbooks and study library -->
+        <section id="study-library">
+          <h2><span class="sec-num">07</span>Open Study Library for Deep Background</h2>
+          <p id="p-7-1">
+            <a class="p-num" href="#p-7-1" aria-label="Link to paragraph 7.1">&para;7.1</a>
+            Whenever a background subject would require a whole textbook chapter, these tutorials
+            give you the exact intuition and proof needed to move forward cleanly, then point you
+            to free, authoritative open sources for deeper study. Bookmark these primary references
+            for the rest of the course:
+          </p>
+          <div class="spec-table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th scope="col">Open Resource</th>
+                  <th scope="col">Best Used For</th>
+                  <th scope="col">When to Consult</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Operating Systems: Three Easy Pieces (OSTEP)</strong> — Arpaci-Dusseau</td>
+                  <td>Clear, student-friendly theory of CPU virtualization, paging, locks, filesystems, and crash consistency.</td>
+                  <td class="num">Entries 01, 07, 14–20</td>
+                </tr>
+                <tr>
+                  <td><strong>xv6: a simple, Unix-like teaching OS</strong> — MIT PDOS</td>
+                  <td>Compact (~10k LOC) complete kernel showing traps, paging, locks, and scheduling in one readable tree.</td>
+                  <td class="num">Entries 05–09, 16</td>
+                </tr>
+                <tr>
+                  <td><strong>Intel 64 &amp; IA-32 SDM (Vol. 3A/3B)</strong> &amp; <strong>AMD64 APM (Vol. 2)</strong></td>
+                  <td>Authoritative hardware bit layouts for GDT, TSS, 4-level paging, IDT, APIC, TSC, CPUID, and MSRs.</td>
+                  <td class="num">Entries 04–13</td>
+                </tr>
+                <tr>
+                  <td><strong>The Rustonomicon</strong> &amp; <strong>The Rust Reference</strong></td>
+                  <td>Exact rules for <code>no_std</code>, <code>unsafe</code>, aliasing, <code>#[repr(C)]</code>, <code>MaybeUninit</code>, and inline <code>asm!</code>.</td>
+                  <td class="num">Entries 02, 06–09</td>
+                </tr>
+                <tr>
+                  <td><strong>UEFI Specification</strong> &amp; <strong>Limine Boot Protocol Spec</strong></td>
+                  <td>Exact firmware handoff state, memory maps, GOP framebuffer, and higher-half kernel loading.</td>
+                  <td class="num">Entries 03–05, 10</td>
+                </tr>
+                <tr>
+                  <td><strong>Fuchsia Zircon Concepts</strong> &amp; <strong>seL4 Reference Manual</strong></td>
+                  <td>Object capabilities, per-type right masks, handle attenuation, IPC ports, and formal kernel verification.</td>
+                  <td class="num">Entries 01, 14–15</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p id="p-7-2">
+            <a class="p-num" href="#p-7-2" aria-label="Link to paragraph 7.2">&para;7.2</a>
+            With the whole mountain mapped from silicon to desktop, our first concrete engineering
+            decision is the implementation language itself. Next, in
+            <a href="../02/index.html">Entry 02</a>, we dissect why Soliton chose Rust over C and
+            C++, what bare-metal Rust demands from you, and whether Rust is truly the best choice
+            for building an operating system.
           </p>
         </section>
 
-        <!-- 07 · References -->
+        <!-- 08 · Extended Concept Notes (long dashed-underline explanations) -->
+        <section id="glossary">
+          <h2><span class="sec-num">08</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-capabilities">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Capabilities (Object-Capability Security)</strong> — In traditional Unix
+                systems, authority is <em>ambient</em>: any process running as user ID 0
+                (<code>root</code>) or holding your user ID can open any of your files by naming a
+                string path like <code>/home/alice/.ssh/id_ed25519</code>. In an object-capability
+                kernel (such as seL4, Zircon, and Soliton), a process can touch <em>only</em>
+                objects for which its private handle table holds an unforgeable handle, and each
+                handle carries an explicit bitmask of allowed operations (rights). You cannot forge
+                a handle number out of thin air, and passing a read-only handle to a helper
+                component guarantees it can never write or delete the underlying object — even if
+                the helper is compromised.
+                <a class="ref-back" href="#t-g-capabilities" aria-label="Return to term capabilities">&hookleftarrow;</a>
+              </div>
+            </li>
+            <li id="g-spsc-ring">
+              <span class="ref-id">G2</span>
+              <div>
+                <strong>Shared-Memory SPSC Ring (Single-Producer, Single-Consumer)</strong> — A
+                circular buffer in RAM shared between exactly one writer and one reader, using two
+                monotonic integer indices (head and tail) placed on separate CPU cache lines so the
+                two cores do not fight over cache ownership. Because there is only one writer and
+                one reader, neither side needs a mutex lock: the producer writes payload data,
+                executes a <code>Release</code> atomic store to advance its tail index, and rings a
+                doorbell syscall <em>only</em> if the consumer went to sleep and set a
+                <code>NEED_WAKEUP</code> flag. On a busy disk or network stream, thousands of
+                requests flow per second with zero syscalls and zero buffer copies.
+                <a class="ref-back" href="#t-g-spsc-ring" aria-label="Return to term SPSC ring">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 09 · References -->
         <section id="references">
-          <h2><span class="sec-num">07</span>References</h2>
+          <h2><span class="sec-num">09</span>References &amp; Further Study</h2>
           <ol class="ref-list">
             <li id="ref-1">
               <span class="ref-id">[1]</span>
-              <span>
-                Soliton Research Dossier, <code>docs/README.md</code> &amp;
-                <code>docs/research/15-comparison.md</code> (~385 decision-relevant claims verified
-                across Studies 01–14; 22 primary studies total).
-                <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a>
-              </span>
+              <span>Remzi H. Arpaci-Dusseau &amp; Andrea C. Arpaci-Dusseau, <em>Operating Systems: Three Easy Pieces</em> (OSTEP), open textbook, Ch. 2 "Introduction to Operating Systems" — virtualization, concurrency, and persistence. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
             </li>
             <li id="ref-2">
               <span class="ref-id">[2]</span>
-              <span>
-                Study 19, <code>docs/research/19-dev-scripting.md</code>, benchmark harness
-                <code>docs/research/19-bench/</code>, and <code>ADR-025</code> in
-                <code>docs/plan/18-decisions.md</code> (Python 3 + thin Rust, zero <code>.sh</code>).
-                <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a>
-              </span>
+              <span>Soliton repository, <code>README.md</code> and <code>docs/plan/16-principles-and-requirements.md</code> — the solitary-wave design thesis and fourteen ordered design principles (P1–P14). <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
             </li>
             <li id="ref-3">
               <span class="ref-id">[3]</span>
-              <span>
-                <code>ADR-006</code> (Toolchain Refinement, 2026-12-01) in
-                <code>docs/plan/18-decisions.md</code>, <code>rust-toolchain.toml</code>, and
-                <code>tools/toolchain-pins.toml</code>.
-                <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a>
-              </span>
+              <span>Soliton research index, <code>docs/README.md</code> and <code>docs/research/00-methodology.md</code> — 22 primary-source studies and second-party verification ledger (~385 checked claims). <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
             </li>
             <li id="ref-4">
               <span class="ref-id">[4]</span>
-              <span>
-                Study 18 §1, <code>docs/research/18-dev-environment-and-testing.md</code> — direct
-                audit of <code>rust-lang/rust</code> commit <code>75a3786a</code>
-                (<code>x86_64_unknown_none.rs:25</code>, <code>rustc_session/src/options.rs:1392–1416</code>).
-                <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a>
-              </span>
+              <span>Soliton comparative dossier, <code>docs/research/15-comparison.md</code> — source-verified pros, cons, and measurements across Asterinas, Fomos, edos, Theseus (OSDI 2020), DragonOS, and F. <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
             </li>
             <li id="ref-5">
               <span class="ref-id">[5]</span>
-              <span>
-                <code>ADR-024</code> &amp; Operational Playbook
-                <code>docs/plan/22-dev-workflow.md</code> (2026 instrument stack, T0–T5 verification
-                tiers, and M0–M5 activation schedule).
-                <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a>
-              </span>
+              <span>Soliton reference-kernels study, <code>docs/research/11-reference-kernels.md</code> — Jochen Liedtke (SOSP 1995, L4), seL4 (SOSP 2009), Zircon/Fuchsia, MINIX 3, QNX, and Linux <code>io_uring</code>. <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a></span>
             </li>
             <li id="ref-6">
               <span class="ref-id">[6]</span>
-              <span>
-                Host VM &amp; concurrency runners: <code>tools/scripts/vm.py</code>,
-                <code>tools/scripts/image.py</code>, and <code>tools/scripts/lock.py</code>
-                (commits <code>57cf827</code>, <code>cefbbea</code>).
-                <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a>
-              </span>
+              <span>Soliton architectural decision records, <code>docs/plan/18-decisions.md</code> (ADR-001 through ADR-004, ADR-019, ADR-020) and <code>docs/plan/17-architecture.md</code> — kernel boundary, isolation profiles, capability ABI, SPSC rings, and reversal conditions. <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a></span>
             </li>
             <li id="ref-7">
               <span class="ref-id">[7]</span>
-              <span>
-                Arch Linux bootstrap &amp; tuning: <code>tools/scripts/setup_dev.py</code> and
-                <code>tools/xtask/src/setup.rs</code> (commits <code>8b7f951</code>,
-                <code>6a72774</code>, <code>ed94077</code>).
-                <a class="ref-back" href="#cite-7" aria-label="Return to citation 7">&hookleftarrow;</a>
-              </span>
+              <span>Soliton roadmap, <code>docs/plan/21-roadmap.md</code> — six bootable milestones (M0–M5), work-package exit criteria, and Linux efficiency gates. <a class="ref-back" href="#cite-7" aria-label="Return to citation 7">&hookleftarrow;</a></span>
             </li>
             <li id="ref-8">
               <span class="ref-id">[8]</span>
-              <span>
-                Live verification drivers: <code>tools/xtask/src/doctor.rs</code> (43/43 ready),
-                <code>tools/xtask/src/lint.rs</code>, <code>tools/xtask/src/size.rs</code>, and
-                <code>tools/scripts/verify.py</code> (T2 PASS 19/19 in 1.66 s, 14
-                <code>no_skip.txt</code> entries).
-                <a class="ref-back" href="#cite-8" aria-label="Return to citation 8">&hookleftarrow;</a>
-              </span>
+              <span>Soliton verification contract, <code>docs/plan/22-dev-workflow.md</code> and ADR-024 / ADR-028 — tiered T0–T5 verification, <code>no_skip.txt</code>, and mutation-pinned negative escape boots. <a class="ref-back" href="#cite-8" aria-label="Return to citation 8">&hookleftarrow;</a></span>
             </li>
           </ol>
         </section>
 
         <nav class="post-pager" aria-label="Entry navigation">
           <a class="pager-link" href="../index.html">
-            <span class="pager-dir">&larr; Archive</span>
-            <span class="pager-title">All Journal Entries</span>
+            <span class="pager-dir">&larr; Back to Archive</span>
+            <span class="pager-title">Soliton Journal Index</span>
           </a>
           <a class="pager-link is-next" href="../02/index.html">
-            <span class="pager-dir">Next entry &rarr;</span>
-            <span class="pager-title">Segments After Segmentation</span>
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">02 — Why Rust for an Operating System? Rust vs C &amp; C++</span>
           </a>
         </nav>
       </article>
 
-      <aside class="toc-rail" aria-label="Article contents">
+      <aside class="toc-rail" aria-label="Table of contents">
         <p class="toc-title">Contents</p>
         <ol class="toc-list">
-          <li><a href="#why-first"><span class="toc-n">01</span><span>Why Build the Ruler First</span></a></li>
-          <li><a href="#rust-toolchain"><span class="toc-n">02</span><span>Stable + Isolated Nightly</span></a></li>
-          <li><a href="#two-languages"><span class="toc-n">03</span><span>Python + Thin Rust</span></a></li>
-          <li><a href="#compile-link-verify"><span class="toc-n">04</span><span>Tool Stack Rationale</span></a></li>
-          <li><a href="#vm-and-host"><span class="toc-n">05</span><span>VMs, Locks &amp; Tuning</span></a></li>
-          <li><a href="#what-we-built"><span class="toc-n">06</span><span>Live Snapshot &amp; Limits</span></a></li>
-          <li><a href="#references"><span class="toc-n">07</span><span>References</span></a></li>
+          <li><a href="#what-to-solve"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#what-we-need"><span class="toc-n">02</span>Background &amp; Tools Needed</a></li>
+          <li><a href="#history-and-choices"><span class="toc-n">03</span>History, Wins &amp; Faults</a></li>
+          <li><a href="#connections"><span class="toc-n">04</span>How Every Part Connects</a></li>
+          <li><a href="#realization-plan"><span class="toc-n">05</span>Detailed Realization Plan</a></li>
+          <li><a href="#check-and-judge"><span class="toc-n">06</span>Results, Checks &amp; Quality</a></li>
+          <li><a href="#study-library"><span class="toc-n">07</span>Open Study Library</a></li>
+          <li><a href="#glossary"><span class="toc-n">08</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">09</span>References</a></li>
         </ol>
         <div class="toc-foot">
-          <a href="#main">&uarr; Top of page</a>
+          <a href="../index.html">&larr; All entries</a>
         </div>
       </aside>
     </div>
@@ -717,7 +977,7 @@ kptr_restrict = <span class="tok-nu">0</span></code></pre>
 
   <footer class="site-footer">
     <div class="shell footer-inner">
-      <span>Soliton OS · Entry 01</span>
+      <span>Soliton OS · Entry 01 · Foundations</span>
       <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
     </div>
   </footer>

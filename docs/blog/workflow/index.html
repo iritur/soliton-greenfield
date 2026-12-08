@@ -43,9 +43,9 @@
         two-language host stack with zero shell scripts, and six tiered verification gates (T0–T5).
       </p>
       <div class="article-meta">
-        <span><span class="status-tag is-done">T0–T2 Live · T3 Driver Ready</span></span>
+        <span><span class="status-tag is-done">T0–T4 Live · 40-Check T3 KVM Gate</span></span>
         <span>Source: docs/plan/22-dev-workflow.md</span>
-        <span><a href="../01/index.html">Read Entry 01 &rarr;</a></span>
+        <span><a href="../03/index.html">Read Entry 03 &rarr;</a></span>
       </div>
     </header>
 
@@ -199,7 +199,7 @@
               <ul>
                 <li><strong>Zero <code>.sh</code> scripts</strong> anywhere (enforced by <code>lint_no_shell.py</code>)</li>
                 <li><code>tools/scripts/</code>: isolated <code>python3 -I</code> for QEMU/QMP, GDB, images, hooks, CI</li>
-                <li><code>tools/xtask</code> (&le; 3k LOC): profiles, AST lints, ELF <code>size</code>, doctor</li>
+                <li><code>tools/xtask</code> (&le; 3,100 LOC): profiles, AST lints, ELF <code>size</code>, doctor</li>
               </ul>
             </div>
 
@@ -225,9 +225,9 @@
               <span>Authoritative host commands</span>
               <span class="code-lang">CLI</span>
             </div>
-            <pre><code>python3 -I tools/scripts/verify.py --tier 2       <span class="tok-cm"># full T2 gate + no_skip</span>
-python3 -I tools/scripts/setup_dev.py --check     <span class="tok-cm"># host readiness (43 probes)</span>
-cargo xtask lint --selftest                       <span class="tok-cm"># policy lints + negative fixtures</span></code></pre>
+            <pre><code>python3 -I tools/scripts/verify.py --tier 2       <span class="tok-cm"># full T2 gate (27–30 checks) + no_skip</span>
+python3 -I tools/scripts/setup.py --check         <span class="tok-cm"># host readiness (43 doctor probes)</span>
+cargo xtask lint --selftest                       <span class="tok-cm"># 6 lint families + 14 negative fixtures</span></code></pre>
           </figure>
         </section>
 

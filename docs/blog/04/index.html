@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>04 — Interrupts Before Trouble: The IDT, Naked Entry Stubs and the Triple-Fault-Proof Boot · Soliton Journal</title>
+  <title>04 — x86-64 Foundations, Part 1: From Power-On Reset to 64-Bit Long Mode · Soliton Journal</title>
   <link rel="stylesheet" href="../css/style.css" />
 </head>
 <body>
@@ -32,1009 +32,563 @@
   <main id="main" class="shell article-wrap">
     <div class="breadcrumb">
       <a href="../index.html">&larr; Back to Index</a>
-      <span>Entry 04 · kernel/arch Part 3</span>
+      <span>Entry 04 · x86-64 Foundations — Part 1 of 2</span>
     </div>
 
     <header class="article-header">
-      <p class="eyebrow">Entry № 04 · kernel/arch — Part 3 of 4</p>
-      <h1>Interrupts Before Trouble: The IDT, Naked Entry Stubs and the Triple-Fault-Proof Boot</h1>
+      <p class="eyebrow">Entry № 04 · Architecture Background — Part 1 of 2</p>
+      <h1>x86-64 Foundations, Part 1: From Power-On Reset to 64-Bit Long Mode</h1>
       <p class="standfirst">
-        Every CPU fault needs somewhere to land. This entry walks Soliton's interrupt path: the
-        16-byte gate format, naked <code>sysv64</code> entry stubs that give all 256 vectors one
-        frame shape, the shared trampoline that feeds a single Rust dispatcher, and the boot order
-        that installs interrupt gates before any segment-table surgery — so a fault during bring-up
-        is a named vector on COM1 and QEMU exit 35, never a silent VM reset.
+        Students meeting x86-64 kernel code for the first time are rightly baffled: why does a
+        modern 64-bit processor still carry 16-bit segment selectors, four privilege rings, control
+        registers, and model-specific registers? This lecture traces how forty-five years of CPU
+        history shaped the machine we program, maps every register family inside the core, and
+        shows exactly what UEFI and the Limine bootloader hand our kernel at <code>_start</code>.
       </p>
       <div class="article-meta">
-        <span>2026-12-05</span>
-        <span>Milestone M1.2</span>
-        <span>19 min read</span>
-        <span class="meta-pill">Implemented &amp; Verified</span>
+        <span>2026-12-08</span>
+        <span>Track · x86-64 Foundations</span>
+        <span>26 min read</span>
+        <span class="meta-pill">Architecture Background</span>
       </div>
     </header>
 
     <div class="article-grid">
       <article class="prose">
-        <!-- 01 · The mandate -->
-        <section id="mandate">
-          <h2><span class="sec-num">01</span>The Mandate: A Vector With Our Name On It</h2>
-          <p id="cite-1">
-            The CPU has no "unhandled interrupt" state it can sit in. When an exception fires or an
-            external interrupt is delivered, the processor indexes the Interrupt Descriptor Table
-            with the 8-bit vector, reads one 16-byte gate descriptor, and transfers control through
-            it. Long mode fixes the shape of what delivery costs: the CPU always pushes five qwords
-            — RIP, CS, RFLAGS, RSP and SS of the interrupted context — and for eleven of the
-            thirty-two architectural exceptions a sixth qword of error code lands on top.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
+        <!-- 01 · What is to be done -->
+        <section id="what-to-understand">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Understanding the Silicon Before Touching a Table</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            If a tutorial opens on day one with "let us build a Long-Mode Global Descriptor Table,"
+            a thoughtful student immediately asks three fair questions: <em>What is a descriptor
+            table? Why does a 64-bit CPU have one at all? And how did the CPU even reach 64-bit
+            mode before our first Rust function ran?</em> Skipping those questions forces students
+            to copy magic hex constants without understanding the machine underneath.
           </p>
-          <p id="cite-2">
-            AMD's APM specifies the same delivery bit for bit, down to the error-code set.<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a>
-          </p>
-          <p>
-            The gate descriptor is the whole contract. Sixteen bytes carry the 64-bit handler
-            offset (split across three fields), a code selector to load into CS, a 3-bit IST index
-            naming an emergency stack, and a type/attribute byte that chooses interrupt gate (IF
-            cleared on entry) or trap gate (IF preserved) and records who may trigger it (DPL).
-          </p>
-          <p>
-            What happens when a vector has no usable gate is the part that bites. A software
-            <code>int n</code> aimed at a gate whose DPL is below the current privilege level
-            raises #GP. A reference to a not-present descriptor raises #NP. And when a fault of the
-            #GP/#NP/#PF/#SS class fires while the CPU is already delivering another fault of that
-            class, it escalates to #DF — vector 8. If #DF cannot be delivered either, because its
-            own gate is absent, the CPU gives up entirely: the triple fault, a reset with no
-            output, no register dump, no diagnosis. In a virtual machine that is a silent reboot
-            mid-boot.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
-          </p>
-          <p>
-            That is the mandate for a kernel that wants to debug its own bring-up: before any
-            segment-table surgery runs, every possible CPU fault must land in code we wrote,
-            carrying its vector number, in a form that reaches a serial line or a test harness.
-            Soliton's boot performs exactly one piece of that surgery — the GDT/TSS swap — and the
-            IDT goes in before it. The rest of this entry is what "the IDT goes in" means, bit by
-            bit.
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            Our goal in this first architecture lecture is to make the x86-64 processor completely
+            transparent. By the end of this post, you will know: (1) why x86-64 carries layers of
+            historical machinery from 1978 onward, (2) what every major register bank inside a
+            single CPU core actually controls, (3) how hardware privilege rings enforce the wall
+            between kernel and user programs, and (4) the exact state of memory and registers when
+            UEFI and Limine jump into Soliton's <code>_start</code> function — plus why our kernel
+            still cannot stay on the bootloader's temporary setup.
           </p>
         </section>
 
-        <!-- 02 · State of the art -->
-        <section id="state-of-art">
-          <h2><span class="sec-num">02</span>How Other Kernels Enter an Interrupt</h2>
-          <p id="cite-3">
-            Linux keeps the shape the hardware implies and industrializes it. Every IDT entry
-            points into a small assembly stub in <code>arch/x86/entry/entry_64.S</code>; the
-            <code>idtentry</code> macro generates one stub per vector, vectors without a hardware
-            error code get a synthetic slot pushed so every path shares one frame, and common
-            delivery work funnels into shared assembly and C entry points such as
-            <code>asm_common_interrupt</code>. The table itself is written at runtime by C code —
-            <code>idt_setup_apic_and_irq_calls</code> in <code>arch/x86/kernel/idt.c</code>
-            programs the APIC-related gates after early boot.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
-          </p>
-          <p id="cite-4">
-            FreeBSD's amd64 port makes the same split: per-vector exception-entry assembly owns the
-            frame, kernel C code owns the policy, and one common path serves each class of
-            vector.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
-          </p>
-          <p id="cite-5">
-            xv6 makes the generation itself explicit. <code>vectors.pl</code> emits 256 labeled
-            stubs — <code>vector0</code> through <code>vector255</code> — each pushing its vector
-            number (plus the error code when the CPU pushed one) and jumping into a shared
-            <code>alltraps</code> trampoline. A teaching kernel, but the shape nearly every x86
-            kernel converges on is already there: per-vector stubs, one trampoline, one
-            dispatcher.<a class="cite" href="#ref-5" aria-label="Reference 5">[5]</a>
-          </p>
-          <p id="cite-6">
-            The Rust ecosystem packaged the alternative. The rust-osdev <code>x86_64</code> crate
-            models the IDT as a struct of typed handler slots, and every handler is an
-            <code>extern "x86-interrupt"</code> function.<a class="cite" href="#ref-6" aria-label="Reference 6">[6]</a>
-          </p>
-          <p id="cite-7">
-            That calling convention came from RFC 2203: the compiler emits the <code>iretq</code>,
-            drops an error code where the hardware pushed one, restores the interrupted stack, and
-            preserves every register — interrupt handlers become ordinary Rust functions at the
-            source level. Rust kernels such as Theseus and Redox build their handlers on
-            it.<a class="cite" href="#ref-7" aria-label="Reference 7">[7]</a>
-          </p>
-          <p>
-            What <code>x86-interrupt</code> buys is real: compiler-owned correctness at the most
-            fragile boundary in the kernel, typed per-vector handlers, no hand-written stack
-            arithmetic to get wrong.
-          </p>
-          <p id="cite-8">
-            Soliton still owns the trampoline, for three reasons. First, one dispatcher: all 256
-            vectors funnel into a single Rust function (<code>isr_dispatcher</code>), so fatal
-            reporting and LAPIC acknowledgement each exist in exactly one copy, and a new vector is
-            a line in a table rather than a new function body. Second, explicit stack math: the
-            seventeen-push sequence is written where it executes, and its frame offsets are pinned
-            by host tests against a plain <code>#[repr(C)]</code> struct — offsets assertable with
-            <code>offset_of!</code>, not reverse-engineered from compiler output. Third, source
-            determinism: <code>naked_asm!</code> has been stable Rust since 1.88 (Entry 01), so
-            owning the entry path costs no nightly flag and ADR-006's all-stable-source rule stays
-            intact.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
-            The stub bytes in the binary are exactly the instructions in the source.
-          </p>
-        </section>
-
-        <!-- 03 · The design -->
-        <section id="design">
-          <h2><span class="sec-num">03</span>The Design: 256 Gates, Zero Holes</h2>
-          <p>
-            The table has 256 entries, and the shipped BSP table has no absent gate. Vectors
-            0..=31 — every exception the architecture names, including the reserved ones — each get
-            a real entry point: thirty-two named functions from <code>exc_de_0</code> to
-            <code>exc_res_31</code>, generated by two macros (twenty-one without a CPU-pushed error
-            code, eleven with). Vector 0x20 is the LAPIC timer stub. Every vector from 0x21 through
-            0xff gets the external stub — 223 gates — so an unconfigured device line or a stray
-            spurious interrupt is acknowledged and dismissed instead of fatal. Thirty-two, plus
-            one, plus 223: 256.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
-          </p>
-          <p>
-            Absence still exists — as an architecture-defined state, not a hole.
-            <code>Idt::empty()</code> starts all 256 gates at the all-zero
-            <code>IdtEntry::ABSENT</code>, present bit clear, which is exactly what the CPU reads
-            as "this descriptor is not present" if it ever references one. The built table then
-            fills every gate; the semantics of absence are pinned by a host test rather than left
-            to convention.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
-          </p>
-          <p>
-            One deliberate stack switch: #DF, vector 8, enters through IST1. Its gate carries IST
-            index 1, and <code>gdt.rs</code> arms TSS slot <code>ist[0]</code> with the top of a
-            16 KiB <code>DoubleFaultStack</code> before <code>lgdt</code>. The reasoning is
-            mechanical: a double fault usually exists because the stack is already broken, and
-            running #DF on the broken stack is how it becomes #DF again and then a triple fault.
-            Every other exception runs on the interrupted stack.
-          </p>
-
-          <aside class="margin-note">
-            <span class="mn-num">M1</span>Part 1 of this series built that stack: 16 KiB
-            <code>DoubleFaultStack</code>, TSS <code>ist[0]</code> pointed at its top, armed before
-            <code>lgdt</code> (<a href="../02/index.html">Entry 02, GDT</a>). The gate's 3-bit IST
-            field is what routes #DF — and only #DF — onto it.
-          </aside>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/main.rs · lines 177–186</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code>        // 2. IDT FIRST: any fault during the GDT/TSS swap below must land in
-        // our own exception entry points (visible vector + exit 35 on serial)
-        // instead of triple-faulting into a silent VM reset. `lidt` needs no
-        // segment reload; the gates' kernel selectors resolve at interrupt
-        // time, not at load time.<a class="code-mark" href="#cn-d1">01</a>
-        // SAFETY: ring 0; the table static stays mapped (kernel image).
-        unsafe {
-            idt::load_idt();
-        }<a class="code-mark" href="#cn-d2">02</a>
-        let _ = writeln!(serial, "arch: idt ok");</code></pre>
-            <ol class="code-notes">
-              <li id="cn-d1">
-                <span class="note-num">01</span>
-                <span>The ordering claim and its rationale in one comment: the table is installed
-                while the bootloader's GDT is still live, and selector 0x08 resolves at interrupt
-                time against whichever GDT the CPU has loaded — including that one.</span>
-              </li>
-              <li id="cn-d2">
-                <span class="note-num">02</span>
-                <span>Step 3 then performs the protected surgery — <code>arm_bsp_tables</code>,
-                <code>lgdt</code>, the far-return CS reload, <code>ltr</code> — the exact window
-                the freshly loaded IDT exists to cover.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            Why the ordering is sound: <code>lidt</code> only repoints the descriptor-table
-            register; it never reloads a segment. The gates name selector 0x08, and 0x08 resolves
-            against whatever GDT is live at interrupt time — including the bootloader's, which
-            also defines a ring-0 code segment there. So a fault during the subsequent GDT/TSS
-            swap lands in our handlers, prints its vector, and exits the VM with a diagnostic code
-            instead of resetting it.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
-          </p>
-          <p>
-            The vector constants come from the LAPIC driver:
-            <code>LAPIC_TIMER_VECTOR</code> is 0x20, the first external vector;
-            <code>LAPIC_SPURIOUS_VECTOR</code> is 0xff; <code>ack_timer_stub()</code> is the EOI
-            path the stub classes share. The gate map here is the whole story of the table.
-          </p>
-
-          <figure class="margin-figure">
-            <svg viewBox="0 0 200 208" role="img" aria-labelledby="vmap-t vmap-d">
-              <title id="vmap-t">The BSP gate map: all 256 vectors covered</title>
-              <desc id="vmap-d">Vertical bar of 256 vectors: 32 exception entry points for vectors 0 to 31, one LAPIC timer stub gate at 0x20, and 223 external-stub gates for vectors 0x21 through 0xff.</desc>
-              <text x="10" y="14" font-family="monospace" font-size="9.5" fill="#27536e" letter-spacing="0.04em">BSP GATE MAP · 256</text>
-              <rect x="10" y="28" width="36" height="40" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-              <text x="54" y="44" font-family="monospace" font-size="10.5" font-weight="600" fill="#27536e">0..=31</text>
-              <text x="54" y="57" font-family="sans-serif" font-size="10" fill="#62625c">32 exception entries</text>
-              <rect x="10" y="70" width="36" height="10" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-              <text x="54" y="78" font-family="monospace" font-size="10.5" font-weight="600" fill="#25563b">0x20</text>
-              <text x="54" y="90" font-family="sans-serif" font-size="10" fill="#62625c">timer stub</text>
-              <rect x="10" y="82" width="36" height="104" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
-              <text x="54" y="114" font-family="monospace" font-size="10.5" font-weight="600" fill="#5e4b27">0x21..=0xff</text>
-              <text x="54" y="127" font-family="sans-serif" font-size="10" fill="#62625c">223 external-stub</text>
-              <text x="54" y="140" font-family="sans-serif" font-size="10" fill="#62625c">gates, ack + resume</text>
-              <text x="10" y="202" font-family="sans-serif" font-size="10" fill="#141413">No gate is left absent.</text>
-            </svg>
-            <figcaption>Every vector 0..=255 lands in a present gate; absent is a defined state, not a hole.</figcaption>
-          </figure>
-
-          <figure class="diagram">
-            <div class="diagram-frame">
-              <svg viewBox="0 0 680 258" role="img" aria-labelledby="boot-t boot-d">
-                <title id="boot-t">M1.2 bring-up order — the IDT goes in before the GDT/TSS swap</title>
-                <desc id="boot-d">Chain of six boot steps: CPUID detection, IDT load via lidt, GDT and TSS swap via lgdt and ltr, LAPIC enable, per-CPU GS base registration, and TSC probe, each with its serial marker; step 2 is highlighted as running before step 3.</desc>
-
-                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">M1.2 BRING-UP ORDER (main.rs bring_up_m1_arch) · IDT BEFORE SEGMENT SURGERY</text>
-
-                <!-- Row 1 -->
-                <rect x="20" y="44" width="190" height="56" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="34" y="66" font-family="monospace" font-size="11" font-weight="600" fill="#141413">01 · CPUID DETECT</text>
-                <text x="34" y="85" font-family="sans-serif" font-size="10.5" fill="#62625c">arch: cpuid ok (apic, long mode)</text>
-
-                <rect x="245" y="44" width="190" height="56" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
-                <text x="259" y="66" font-family="monospace" font-size="11" font-weight="600" fill="#27536e">02 · IDT — lidt</text>
-                <text x="259" y="85" font-family="sans-serif" font-size="10.5" fill="#27536e">arch: idt ok</text>
-
-                <rect x="470" y="44" width="190" height="56" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="484" y="66" font-family="monospace" font-size="11" font-weight="600" fill="#141413">03 · GDT/TSS — lgdt·ltr</text>
-                <text x="484" y="85" font-family="sans-serif" font-size="10.5" fill="#62625c">tables armed, cs+data, tr</text>
-
-                <line x1="210" y1="72" x2="243" y2="72" stroke="#141413" stroke-width="1.1" />
-                <line x1="435" y1="72" x2="468" y2="72" stroke="#141413" stroke-width="1.1" />
-
-                <!-- Row 2 -->
-                <rect x="20" y="150" width="190" height="56" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="34" y="172" font-family="monospace" font-size="11" font-weight="600" fill="#141413">04 · LAPIC — xAPIC</text>
-                <text x="34" y="191" font-family="sans-serif" font-size="10.5" fill="#62625c">arch: lapic ok (hhdm map)</text>
-
-                <rect x="245" y="150" width="190" height="56" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="259" y="172" font-family="monospace" font-size="11" font-weight="600" fill="#141413">05 · PER-CPU — GS BASE</text>
-                <text x="259" y="191" font-family="sans-serif" font-size="10.5" fill="#62625c">arch: percpu gs ok</text>
-
-                <rect x="470" y="150" width="190" height="56" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="484" y="172" font-family="monospace" font-size="11" font-weight="600" fill="#141413">06 · TSC PROBE</text>
-                <text x="484" y="191" font-family="sans-serif" font-size="10.5" fill="#62625c">monotonic; leaf 0x15 freq</text>
-
-                <line x1="210" y1="178" x2="243" y2="178" stroke="#141413" stroke-width="1.1" />
-                <line x1="435" y1="178" x2="468" y2="178" stroke="#141413" stroke-width="1.1" />
-                <line x1="565" y1="100" x2="115" y2="150" stroke="#141413" stroke-width="1.1" />
-
-                <text x="16" y="234" font-family="sans-serif" font-size="11.5" fill="#141413">A fault anywhere from step 3 onward lands in step 2's handlers: vector on COM1, exit 35 — never a triple fault.</text>
-              </svg>
-            </div>
-            <figcaption>
-              <strong>Fig. 1 —</strong> Bring-up order: the IDT is step 2 and the GDT/TSS swap is
-              step 3, so faults during the swap land in handlers that print and exit instead of
-              resetting the machine.
-            </figcaption>
-          </figure>
-        </section>
-
-        <!-- 04 · Why this realization method -->
-        <section id="why-method">
-          <h2><span class="sec-num">04</span>Why This Realization Method</h2>
-          <p>
-            Three methods make the path trustworthy: bit-level host tests for everything the
-            hardware reads, arithmetic written next to the code that depends on it, and a fault
-            contract that turns any in-guest fault into output a harness can see.
-          </p>
-          <p>
-            The hardware-loaded surface is small enough to enumerate: gate size and alignment, the
-            selector field, the IST field, the type/attribute byte, the three-piece offset round
-            trip, the <code>lidt</code> limit, the error-code classification. Ten tests in
-            <code>idt.rs</code> pin them — section 08 names each one. None of them executes
-            assembly; they test the data the assembly relies on.
-          </p>
-          <p>
-            The stack arithmetic is stated where it is load-bearing. The System V AMD64 ABI
-            requires rsp + 8 to be a multiple of 16 at a function's entry point — rsp must be
-            16-byte aligned immediately before a <code>call</code>. Interrupt entry breaks that
-            invariant: the CPU's five pushes leave rsp ≡ 8 (mod 16) at the stub's first
-            instruction. Each stub adds two slots (a real error code plus the vector, or a zero
-            placeholder plus the vector), and <code>isr_common</code> adds fifteen GPR saves:
-            17 qwords, 136 bytes, 136 ≡ 8 (mod 16), so rsp lands on a 16-byte boundary at the
-            <code>call</code> to <code>isr_dispatcher</code>. The number 17 lives in the macro's
-            doc comment and is enforced by the frame-offset tests — a fact a reviewer would
-            otherwise have to re-derive per compiler release.
-          </p>
-
-          <aside class="margin-note">
-            <span class="mn-num">M2</span>System V AMD64 ABI, §3.2.2: at the function entry point,
-            (rsp + 8) is always a multiple of 16 — that is, rsp is 16-byte aligned just before the
-            call. Interrupt entry hands the stub rsp ≡ 8 (mod 16); the 17 pushes put it back.
-          </aside>
-
-          <p id="cite-9">
-            In the guest, the fatal path is the contract. It prints
-            <code>Soliton exception #N err=0x…</code> (with <code>cr2=0x…</code> appended for #PF)
-            on COM1, then writes 0x11 to QEMU's <code>isa-debug-exit</code> port 0xf4; QEMU
-            converts a guest write of <code>val</code> into process exit code
-            <code>(val &lt;&lt; 1) | 1</code>, so 0x11 becomes 35.
-            <code>tools/scripts/vm.py</code> encodes exactly that mapping and labels exit 35 as a
-            guest-reported boot failure, while <code>run.py --smoke</code> watches serial markers
-            and reports exit codes.<a class="cite" href="#ref-9" aria-label="Reference 9">[9]</a>
-            A fault during bring-up cannot hide: it is a named line on serial or a red exit code
-            in the harness output.
-          </p>
-          <p>
-            The honest boundary: no automated in-guest fault trigger exists yet. The
-            <code>fault-injection</code> feature flag exists for the debug profile, but no call
-            site fires a synthetic fault today, so the fatal path is verified through its
-            host-testable pieces (frame layout, exit constants), the boot markers, and the exit
-            contract — not yet by a scripted fault. That is the next verification step, and this
-            entry's path is exactly what it will exercise.
-          </p>
-        </section>
-
-        <!-- 05 · Key realization I -->
-        <section id="gate-format">
-          <h2><span class="sec-num">05</span>Key Realization I — The Gate, Bit by Bit</h2>
-          <p>
-            A gate is two <code>u64</code>s, and <code>interrupt_gate</code> packs it in one const
-            expression. The handler offset is split three ways — bits 15:0 of the low word, bits
-            31:16 at descriptor bits 48..63, bits 63:32 filling the whole high word — because the
-            descriptor interleaves the control fields between the offset halves. The selector
-            rides at bits 16..31, the 3-bit IST index at 32..34, the type/attribute byte at
-            40..47.
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/idt.rs · lines 57–67</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code>    /// Encodes an interrupt-gate entry targeting `handler_addr`.
-    pub const fn interrupt_gate(handler_addr: u64, selector: u16, ist: u8, type_attr: u8) -&gt; Self {<a class="code-mark" href="#cn-a1">01</a>
-        Self {
-            low: (handler_addr &amp; 0xffff)<a class="code-mark" href="#cn-a2">02</a>
-                | ((selector as u64) &lt;&lt; 16)
-                | ((ist as u64 &amp; 0x7) &lt;&lt; 32)
-                | ((type_attr as u64) &lt;&lt; 40)<a class="code-mark" href="#cn-a3">03</a>
-                | (((handler_addr &gt;&gt; 16) &amp; 0xffff) &lt;&lt; 48),
-            high: (handler_addr &gt;&gt; 32) &amp; 0xffff_ffff,<a class="code-mark" href="#cn-a4">04</a>
-        }
-    }</code></pre>
-            <ol class="code-notes">
-              <li id="cn-a1">
-                <span class="note-num">01</span>
-                <span>A <code>const fn</code>: gates are compile-time values where addresses
-                allow. The runtime table build exists because entry addresses are link-time
-                relocations and cannot be computed in const eval.</span>
-              </li>
-              <li id="cn-a2">
-                <span class="note-num">02</span>
-                <span>Offset bits 15:0 in the low word — the descriptor's control fields live
-                <em>between</em> the offset halves, which is why encoding and reassembly both
-                touch three pieces.</span>
-              </li>
-              <li id="cn-a3">
-                <span class="note-num">03</span>
-                <span>The type/attribute byte goes at bits 40..47, and the IST input is masked to
-                its architectural 3 bits before encoding — wider input cannot leak into the
-                reserved bits above.</span>
-              </li>
-              <li id="cn-a4">
-                <span class="note-num">04</span>
-                <span>The high word is only offset bits 63:32. An offset that loses its high half
-                becomes a bogus low address, not a visible failure;
-                <code>handler_addr()</code> reassembles and a test round-trips a kernel-half
-                address through encode and decode.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            The attribute byte is 0x8E: present (bit 7), DPL 00 (bits 6..5 — supervisor-only, so a
-            user-mode <code>int n</code> would fault instead of entering our handlers), two zero
-            bits, and type 0xE, the 64-bit interrupt gate that clears IF on entry. The constant
-            name <code>ATTR_DPL0_INTERRUPT_GATE</code> spells the decode, and a test asserts each
-            field of the byte separately rather than trusting one hex literal.
-          </p>
-
-          <aside class="margin-note">
-            <span class="mn-num">M3</span>Type 0xE = interrupt gate (IF cleared on entry); 0xF =
-            trap gate (IF preserved). Soliton ships interrupt gates only: every entry runs with
-            interrupts masked until <code>iretq</code> restores RFLAGS from the interrupted
-            context.
-          </aside>
-
-          <p>
-            <code>handler_addr()</code> is the round-trip check: low[0..16] | (low[48..64] &lt;&lt;
-            16) | (high &lt;&lt; 32). The test drives 0xffff_ffff_8001_2340 — a kernel-half
-            address — through encode and decode, because a dropped high half produces a plausible
-            low pointer rather than an error. The same bug class is recorded in
-            <code>gdt.rs</code>'s TSS-descriptor comment, where a first draft dropped byte 7 of
-            the base.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
+        <!-- 02 · Historical journey: 8086 -> 286 -> 386 -> Itanium vs AMD64 -->
+        <section id="history-of-modes">
+          <h2><span class="sec-num">02</span>Why x86-64 Looks Like a Geological Dig: 1978 to Long Mode</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Nothing in x86-64 is arbitrary; every odd register or table is a fossil from a real
+            commercial battle. Four milestones explain virtually every quirk you will encounter in
+            kernel code:<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
           </p>
 
           <figure class="diagram">
             <div class="diagram-frame">
-              <svg viewBox="0 0 680 268" role="img" aria-labelledby="gate-t gate-d">
-                <title id="gate-t">The 16-byte interrupt gate descriptor bit map</title>
-                <desc id="gate-d">Two 64-bit words: the low word holds offset bits 15:0, the kernel selector 0x08, the 3-bit IST index, reserved bits, the 0x8E type/attribute byte, and offset bits 31:16; the high word holds offset bits 63:32 and reserved bits. A decode row expands the type/attribute byte into present, DPL and gate-type fields.</desc>
+              <svg viewBox="0 0 680 226" role="img" aria-labelledby="hist-t hist-d">
+                <title id="hist-t">Evolution of x86 CPU modes from 1978 Intel 8086 to 2003 AMD64 Long Mode</title>
+                <desc id="hist-d">Four chronological eras connected left-to-right: 1978 8086 Real Mode (16-bit, 1 MiB via seg*16+off, no protection), 1982 80286 Protected Mode (16-bit, invented GDT and privilege rings), 1985 80386 32-bit Protected Mode (4 GiB flat segments plus hardware paging), and 2003 AMD64 Long Mode (64-bit, ignores segment base/limit, 4-level 48-bit paging, beat Intel Itanium IA-64).</desc>
 
-                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">16-BYTE GATE DESCRIPTOR · BUILT BY IdtEntry::interrupt_gate (idt.rs)</text>
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">FORTY-FIVE YEARS OF BACKWARDS COMPATIBILITY · WHY LEGACY TABLES SURVIVE</text>
 
-                <!-- low u64 -->
-                <text x="16" y="46" font-family="monospace" font-size="11" fill="#141413">low: u64</text>
-                <rect x="20" y="54" width="160" height="34" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="100" y="69" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">offset[15:0]</text>
-                <text x="100" y="82" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#27536e">(rip bits 0..15)</text>
+                <!-- Box 1: 8086 -->
+                <rect x="16" y="38" width="148" height="148" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="26" y="57" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">1978 · 8086</text>
+                <text x="26" y="75" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">Real Mode (16-bit)</text>
+                <text x="26" y="95" font-family="sans-serif" font-size="10.5" fill="#3b3b38">20-bit bus = 1 MiB RAM</text>
+                <text x="26" y="112" font-family="monospace" font-size="9.5" fill="#5e4b27">addr = seg*16 + off</text>
+                <text x="26" y="132" font-family="sans-serif" font-size="10.5" fill="#3b3b38">No privilege rings.</text>
+                <text x="26" y="147" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Any app can overwrite</text>
+                <text x="26" y="162" font-family="sans-serif" font-size="10.5" fill="#3b3b38">the entire OS.</text>
 
-                <rect x="180" y="54" width="160" height="34" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-                <text x="260" y="69" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">selector</text>
-                <text x="260" y="82" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#25563b">(0x08 kernel code)</text>
+                <line x1="164" y1="112" x2="180" y2="112" stroke="#141413" stroke-width="1.1" />
+                <polygon points="184,112 178,108 178,116" fill="#141413" />
 
-                <rect x="340" y="54" width="30" height="34" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
-                <text x="355" y="74" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">IST</text>
+                <!-- Box 2: 80286 -->
+                <rect x="186" y="38" width="148" height="148" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="196" y="57" font-family="monospace" font-size="10" font-weight="600" fill="#62625c">1982 · 80286</text>
+                <text x="196" y="75" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">Protected (16-bit)</text>
+                <text x="196" y="95" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Invented GDT, TSS,</text>
+                <text x="196" y="110" font-family="sans-serif" font-size="10.5" fill="#3b3b38">IDT &amp; Rings 0&ndash;3.</text>
+                <text x="196" y="130" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Famous flaw: no way</text>
+                <text x="196" y="145" font-family="sans-serif" font-size="10.5" fill="#3b3b38">back to Real Mode</text>
+                <text x="196" y="160" font-family="sans-serif" font-size="10.5" fill="#3b3b38">except resetting CPU!</text>
 
-                <rect x="370" y="54" width="50" height="34" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1.1" />
-                <text x="395" y="74" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">rsvd</text>
+                <line x1="334" y1="112" x2="350" y2="112" stroke="#141413" stroke-width="1.1" />
+                <polygon points="354,112 348,108 348,116" fill="#141413" />
 
-                <rect x="420" y="54" width="80" height="34" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="460" y="69" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">type/attr</text>
-                <text x="460" y="82" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">0x8E</text>
+                <!-- Box 3: 80386 -->
+                <rect x="356" y="38" width="148" height="148" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="366" y="57" font-family="monospace" font-size="10" font-weight="600" fill="#62625c">1985 · 80386</text>
+                <text x="366" y="75" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">Protected (32-bit)</text>
+                <text x="366" y="95" font-family="sans-serif" font-size="10.5" fill="#3b3b38">4 GiB flat address.</text>
+                <text x="366" y="112" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Added hardware paging</text>
+                <text x="366" y="127" font-family="sans-serif" font-size="10.5" fill="#3b3b38">(CR3 + 2-level tables).</text>
+                <text x="366" y="147" font-family="sans-serif" font-size="10.5" fill="#62625c">OSes set segments to</text>
+                <text x="366" y="162" font-family="sans-serif" font-size="10.5" fill="#62625c">0..4 GiB &amp; used paging.</text>
 
-                <rect x="500" y="54" width="160" height="34" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="580" y="69" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">offset[31:16]</text>
-                <text x="580" y="82" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#27536e">(rip bits 16..31)</text>
+                <line x1="504" y1="112" x2="520" y2="112" stroke="#141413" stroke-width="1.1" />
+                <polygon points="524,112 518,108 518,116" fill="#141413" />
 
-                <text x="20" y="104" font-family="monospace" font-size="9.5" fill="#62625c">bit 0</text>
-                <text x="172" y="104" font-family="monospace" font-size="9.5" fill="#62625c">16</text>
-                <text x="338" y="104" font-family="monospace" font-size="9.5" fill="#62625c">32</text>
-                <text x="416" y="104" font-family="monospace" font-size="9.5" fill="#62625c">40</text>
-                <text x="494" y="104" font-family="monospace" font-size="9.5" fill="#62625c">48</text>
-                <text x="648" y="104" font-family="monospace" font-size="9.5" fill="#62625c">63</text>
+                <!-- Box 4: AMD64 -->
+                <rect x="526" y="38" width="138" height="148" fill="#ebf2f6" stroke="#27536e" stroke-width="1.4" />
+                <text x="536" y="57" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">2003 · AMD64</text>
+                <text x="536" y="75" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">Long Mode (64-bit)</text>
+                <text x="536" y="95" font-family="sans-serif" font-size="10.5" fill="#141413">16 GPRs (64-bit).</text>
+                <text x="536" y="112" font-family="sans-serif" font-size="10" fill="#141413">4-level paging (256 TiB)</text>
+                <text x="536" y="132" font-family="sans-serif" font-size="10.5" fill="#27536e">Flat segments: base &amp;</text>
+                <text x="536" y="147" font-family="sans-serif" font-size="10.5" fill="#27536e">limit ignored, but GDT,</text>
+                <text x="536" y="162" font-family="sans-serif" font-size="10.5" fill="#27536e">TSS &amp; IDT stay live!</text>
 
-                <!-- high u64 -->
-                <text x="16" y="136" font-family="monospace" font-size="11" fill="#141413">high: u64</text>
-                <rect x="20" y="144" width="320" height="34" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="180" y="159" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">offset[63:32]</text>
-                <text x="180" y="172" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#27536e">(rip bits 32..63 — the kernel-half half)</text>
-
-                <rect x="340" y="144" width="320" height="34" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
-                <text x="500" y="164" text-anchor="middle" font-family="monospace" font-size="10" fill="#5e4b27">reserved (zero)</text>
-
-                <text x="20" y="194" font-family="monospace" font-size="9.5" fill="#62625c">bit 0</text>
-                <text x="332" y="194" font-family="monospace" font-size="9.5" fill="#62625c">32</text>
-                <text x="648" y="194" font-family="monospace" font-size="9.5" fill="#62625c">63</text>
-
-                <!-- type/attr byte decode -->
-                <text x="16" y="222" font-family="monospace" font-size="10.5" fill="#141413">type/attr 0x8E = 1000_1110:</text>
-                <rect x="200" y="210" width="14" height="22" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
-                <text x="207" y="225" text-anchor="middle" font-family="monospace" font-size="9" fill="#25563b">P</text>
-                <rect x="214" y="210" width="26" height="22" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
-                <text x="227" y="225" text-anchor="middle" font-family="monospace" font-size="9" fill="#25563b">DPL</text>
-                <rect x="240" y="210" width="13" height="22" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" />
-                <text x="246" y="225" text-anchor="middle" font-family="monospace" font-size="9" fill="#62625c">0</text>
-                <rect x="253" y="210" width="13" height="22" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" />
-                <text x="259" y="225" text-anchor="middle" font-family="monospace" font-size="9" fill="#62625c">0</text>
-                <rect x="266" y="210" width="52" height="22" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
-                <text x="292" y="225" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">TYPE 0xE</text>
-                <text x="330" y="225" font-family="sans-serif" font-size="10.5" fill="#62625c">P present · DPL 00 supervisor-only · interrupt gate: clears IF until iretq</text>
+                <text x="16" y="210" font-family="sans-serif" font-size="10" fill="#62625c">Historical win: AMD extended x86 cleanly while Intel's incompatible Itanium stalled; Intel adopted AMD64 in 2004.</text>
               </svg>
             </div>
             <figcaption>
-              <strong>Fig. 2 —</strong> One 16-byte gate: the handler offset split across three
-              fields around the selector, IST and the 0x8E type/attribute byte — every field
-              written and read back by host tests.
+              <strong>Figure 01</strong> How 1978's segment registers evolved into 64-bit Long Mode's
+              flat-addressing privilege bookkeeping.
             </figcaption>
           </figure>
+
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            <strong>1. Intel 8086 (1978) — Real Mode and segmentation:</strong> The 8086 had 16-bit
+            registers (which can only count up to <code>65,535</code> = 64 KiB) yet needed to
+            address 1 MiB (20 bits) of RAM. Intel solved that by inventing
+            <a class="term" href="#mn-1" id="t-mn-1">segmentation</a>: pair a 16-bit segment
+            register (<code>CS</code> for code, <code>DS</code> for data, <code>SS</code> for stack)
+            with a 16-bit offset and compute <code>physical = (segment &times; 16) + offset</code>.
+            Notice a wild early quirk: <code>0xFFFF &times; 16 + 0xFFFF = 0x10FFEF</code> (above 1
+            MiB), which wrapped silently to zero on the 8086's 20 address pins; when the 80286 added
+            a 21st pin (address line <strong>A20</strong>), IBM had to gate it behind a spare pin on
+            the keyboard controller so buggy DOS programs did not break!
+          </p>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>Segmentation</strong> — addressing memory as
+            <code>(segment, offset)</code> pairs. On 8086 it stretched 16-bit registers to 1 MiB;
+            on 80286 it became a table lookup enforcing bounds and privilege.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term segmentation">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-2-3">
+            <a class="p-num" href="#p-2-3" aria-label="Link to paragraph 2.3">&para;2.3</a>
+            <strong>2. Intel 80286 (1982) &amp; 80386 (1985) — Protected Mode and Paging:</strong>
+            To run multi-user OSes without applications crashing the kernel, the 80286 reinterpreted
+            every 16-bit segment register as an <em>index</em> into a memory table — the
+            <strong>Global Descriptor Table (GDT)</strong> — where each entry stored a base address,
+            size limit, and privilege ring. (Infamously, Intel engineers forgot to provide an
+            instruction to leave Protected Mode back to Real Mode on the 80286, forcing OS/2 and
+            early DOS extenders to trigger a deliberate triple fault or poke the keyboard controller
+            to reset the CPU!) Three years later, the 32-bit <strong>80386</strong> fixed that and
+            introduced <strong>hardware paging</strong> (translating 4 KiB pages through tables
+            rooted in <code>CR3</code>). Operating systems immediately realized paging was far cleaner
+            than variable-sized segments: Unix, Linux, and Windows NT set every segment to cover the
+            entire <code>0..4 GiB</code> flat range and did all real memory isolation with page
+            tables.
+          </p>
+
+          <p id="p-2-4">
+            <a class="p-num" href="#p-2-4" aria-label="Link to paragraph 2.4">&para;2.4</a>
+            <strong>3. The 64-bit Turning Point — Itanium's Fault vs AMD64's Win (2003):</strong>
+            When 4 GiB of RAM stopped being enough in the late 1990s, Intel bet on a brand-new,
+            clean-slate 64-bit architecture called <strong>Itanium (IA-64)</strong> that threw away
+            all x86 baggage and asked compilers to schedule parallel instructions statically (VLIW).
+            Real-world branchy OS code defeated static compilers, and existing 32-bit software ran
+            slowly under emulation. Meanwhile, <strong>AMD</strong> took the opposite bet: keep the
+            familiar x86 register model, widen general registers to 64 bits, double their count from
+            8 to 16, add 4-level paging, and strip segmentation of its base/limit job while keeping
+            the GDT/TSS/IDT bookkeeping so 32-bit compatibility mode ran at full speed. AMD64 won the
+            entire industry so decisively that Intel licensed and adopted it in 2004.<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+            That single historical decision is why Soliton — written in 2026 — still configures a
+            GDT, a TSS, and an IDT in Long Mode!
+          </p>
         </section>
 
-        <!-- 06 · Key realization II -->
-        <section id="isr-frame">
-          <h2><span class="sec-num">06</span>Key Realization II — Naked Stubs and One Frame</h2>
-          <p>
-            Every stub is a naked function: no prologue, no saved registers the compiler chose,
-            exactly the instructions written. The no-error-code variant pushes two qwords — a zero
-            placeholder occupying the error-code slot, then the vector number. Its sibling
-            <code>entry_with_err!</code> (lines 287–300) pushes only the vector, because the CPU
-            already pushed the real error code beneath it. Either way the two qwords below the
-            iretq fields are the same shape: vector at offset 120, error code at 128. And each
-            stub <em>jumps</em> — not calls — into <code>isr_common</code>, so no extra return
-            address distorts the frame.
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/idt.rs · lines 268–285</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code>/// Generates a naked entry stub for exceptions without a CPU error code: the
-/// stub pushes the zero placeholder and the vector, then jumps to
-/// `isr_common` (17 stack qwords total before the dispatcher call keeps rsp
-/// 16-byte aligned at the `call`).
-macro_rules! entry_no_err {
-    ($name:ident, $vector:expr) =&gt; {
-        #[unsafe(naked)]
-        extern "sysv64" fn $name() {
-            core::arch::naked_asm!(
-                "push 0",<a class="code-mark" href="#cn-b1">01</a>
-                "push {vec}",
-                "jmp {common}",<a class="code-mark" href="#cn-b2">02</a>
-                vec = const $vector,<a class="code-mark" href="#cn-b3">03</a>
-                common = sym isr_common,
-            );
-        }
-    };
-}</code></pre>
-            <ol class="code-notes">
-              <li id="cn-b1">
-                <span class="note-num">01</span>
-                <span>The zero placeholder keeps one frame shape for all 256 vectors: the
-                dispatcher reads the same error-code slot and asks <code>has_error_code</code>
-                whether it is real.</span>
-              </li>
-              <li id="cn-b2">
-                <span class="note-num">02</span>
-                <span>A jump, not a call: the stub adds no return address, so the frame at
-                <code>isr_common</code> is exactly the iretq fields plus two slots — and the
-                17-push count in the doc comment stays true.</span>
-              </li>
-              <li id="cn-b3">
-                <span class="note-num">03</span>
-                <span>The vector is a compile-time constant baked into the stub's instruction
-                encoding: no memory reads before the trampoline, no state to clobber.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            The trampoline is one naked function. It pushes the fifteen GPRs in a fixed order —
-            rax first, r15 last, which puts rax at the highest offset and r15 at offset 0 — copies
-            rsp into rdi, the SysV first-argument register, and calls the dispatcher. On the way
-            back it pops in mirror order, adds 16 to rsp to drop the stub's two slots, and executes
-            <code>iretq</code>, which restores RIP, CS, RFLAGS and — always in long mode — RSP and
-            SS from the frame.
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/idt.rs · lines 351–370</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code>#[unsafe(naked)]
-extern "sysv64" fn isr_common() {
-    core::arch::naked_asm!(
-        "push rax",<a class="code-mark" href="#cn-c1">01</a>
-        "push rcx",
-        "push rdx",
-        "push rbx",
-        "push rbp",
-        "push rsi",
-        "push rdi",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        "mov rdi, rsp",<a class="code-mark" href="#cn-c2">02</a>
-        "call {dispatcher}",<a class="code-mark" href="#cn-c3">03</a></code></pre>
-            <ol class="code-notes">
-              <li id="cn-c1">
-                <span class="note-num">01</span>
-                <span>Fifteen GPR saves in one written order — the order <em>is</em> the
-                <code>IsrFrame</code> layout, and <code>offset_of!</code> tests pin it (rax ends
-                at offset 112).</span>
-              </li>
-              <li id="cn-c2">
-                <span class="note-num">02</span>
-                <span>SysV passes the first argument in rdi: the dispatcher receives the frame
-                pointer, not a copy — the interrupted context is never moved.</span>
-              </li>
-              <li id="cn-c3">
-                <span class="note-num">03</span>
-                <span>After this call the epilogue (lines 371–387) pops in mirror order, adds 16
-                to drop the stub's slots, and <code>iretq</code>s — that return path serves the
-                external stub; the dispatcher never returns from an exception.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            <code>IsrFrame</code> is the contract between the assembly and Rust: 176 bytes,
-            <code>#[repr(C)]</code>, fields in exact memory order. r15 at offset 0 through rax at
-            112; the vector at 120; the error code — or the placeholder — at 128; then the five
-            iretq fields at 136 through 168. Figure 3 draws the stack exactly as the dispatcher
-            sees it.
+        <!-- 03 · Inside the x86-64 CPU: register map -->
+        <section id="registers">
+          <h2><span class="sec-num">03</span>Inside a 64-Bit Core: The Five Register Families</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            When you read kernel Rust or inline assembly in Entries 06–09, you will see register
+            names everywhere. Rather than memorizing them piecemeal, organize all x86-64 CPU state
+            into five clean families:<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
           </p>
 
           <figure class="diagram">
             <div class="diagram-frame">
-              <svg viewBox="0 0 680 380" role="img" aria-labelledby="frame-t frame-d">
-                <title id="frame-t">The interrupt-entry stack frame at isr_dispatcher entry</title>
-                <desc id="frame-d">Vertical stack of 22 qwords from low addresses at top to high addresses at bottom: fifteen GPR saves from r15 at offset 0 through rax at 112, the stub's vector slot at 120 and error-code slot at 128, then the CPU-pushed iretq frame of rip, cs, rflags, rsp and ss at offsets 136 through 168.</desc>
+              <svg viewBox="0 0 680 318" role="img" aria-labelledby="regs-t regs-d">
+                <title id="regs-t">Map of the five x86-64 register families inside one CPU core</title>
+                <desc id="regs-d">Five grouped panels showing: 1 General-Purpose Registers RAX through R15 (highlighting RSP stack pointer); 2 Execution State RIP and RFLAGS (highlighting IF interrupt enable bit); 3 Segment Registers CS, SS, DS, ES, FS, GS plus GDTR, IDTR, TR; 4 Control Registers CR0, CR2, CR3, CR4; and 5 Model-Specific Registers IA32_EFER, STAR/LSTAR/FMASK, GS_BASE/KERNEL_GS_BASE, and IA32_TSC_DEADLINE.</desc>
 
-                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">STACK AT isr_dispatcher ENTRY · 22 QWORDS = 176 BYTES · LOW ADDRESSES AT TOP</text>
-                <text x="16" y="44" font-family="monospace" font-size="10" fill="#62625c">rsp here (offset 0)</text>
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">PER-CORE x86-64 REGISTER ARCHITECTURE · FIVE FAMILIES EVERY KERNEL MANAGES</text>
 
-                <!-- slots -->
-                <rect x="150" y="54" width="240" height="17" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <text x="162" y="66" font-family="monospace" font-size="10" fill="#141413">r15</text>
+                <!-- Family 1: GPRs -->
+                <rect x="16" y="36" width="320" height="122" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="26" y="54" font-family="monospace" font-size="10" font-weight="600" fill="#141413">1 · GENERAL-PURPOSE (16 &times; 64-BIT)</text>
+                <text x="26" y="74" font-family="monospace" font-size="10" fill="#3b3b38">RAX  RBX  RCX  RDX  RSI  RDI  RBP</text>
+                <text x="26" y="92" font-family="monospace" font-size="10" fill="#3b3b38">R8   R9   R10  R11  R12  R13  R14  R15</text>
+                <rect x="26" y="102" width="298" height="22" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="34" y="117" font-family="monospace" font-size="10" fill="#27536e">RSP = Stack Pointer (grows DOWNWARD on push/call)</text>
+                <text x="26" y="144" font-family="sans-serif" font-size="10" fill="#62625c">Low 32/16/8 bits alias: RAX &rarr; EAX &rarr; AX &rarr; AL</text>
 
-                <rect x="150" y="73" width="240" height="66" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" stroke-dasharray="3,3" />
-                <text x="162" y="102" font-family="monospace" font-size="10" fill="#62625c">r14, r13, r12 … rcx</text>
-                <text x="162" y="120" font-family="monospace" font-size="10" fill="#62625c">offsets 8..104</text>
+                <!-- Family 2: RIP & RFLAGS -->
+                <rect x="348" y="36" width="316" height="122" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="358" y="54" font-family="monospace" font-size="10" font-weight="600" fill="#141413">2 · EXECUTION STATE (UNPRIVILEGED READ)</text>
+                <rect x="358" y="64" width="296" height="34" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="366" y="79" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">RIP — Instruction Pointer</text>
+                <text x="366" y="93" font-family="sans-serif" font-size="10" fill="#3b3b38">Virtual address of the next instruction to fetch</text>
+                <rect x="358" y="106" width="296" height="42" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="366" y="122" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">RFLAGS — Status &amp; Control Bits</text>
+                <text x="366" y="138" font-family="sans-serif" font-size="10" fill="#3b3b38">ZF/CF (math) · Bit 9 IF (1 = IRQs on, 0 = masked)</text>
 
-                <rect x="150" y="141" width="240" height="17" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-                <text x="162" y="153" font-family="monospace" font-size="10" fill="#141413">rax</text>
+                <!-- Family 3: Segments & Table Pointers -->
+                <rect x="16" y="170" width="208" height="134" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="26" y="188" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">3 · SEGMENTS &amp; TABLES</text>
+                <text x="26" y="208" font-family="monospace" font-size="10" fill="#141413">CS  (low 2 bits = CPL!)</text>
+                <text x="26" y="225" font-family="monospace" font-size="10" fill="#141413">SS, DS, ES (flat 0)</text>
+                <text x="26" y="242" font-family="monospace" font-size="10" fill="#141413">FS, GS (TLS / per-CPU)</text>
+                <line x1="26" y1="252" x2="214" y2="252" stroke="#b9d0de" stroke-width="1" />
+                <text x="26" y="268" font-family="monospace" font-size="10" fill="#27536e">GDTR &rarr; GDT (lgdt)</text>
+                <text x="26" y="284" font-family="monospace" font-size="10" fill="#27536e">IDTR &rarr; IDT (lidt)</text>
+                <text x="26" y="298" font-family="monospace" font-size="10" fill="#27536e">TR   &rarr; TSS (ltr)</text>
 
-                <rect x="150" y="160" width="240" height="17" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-                <text x="162" y="172" font-family="monospace" font-size="10" fill="#25563b">vector</text>
+                <!-- Family 4: Control Registers -->
+                <rect x="236" y="170" width="208" height="134" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="246" y="188" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">4 · CONTROL (RING 0 ONLY)</text>
+                <text x="246" y="208" font-family="monospace" font-size="10" fill="#141413">CR0 — PG (paging), WP</text>
+                <text x="246" y="228" font-family="monospace" font-size="10" fill="#141413">CR2 — Faulting VA (#PF)</text>
+                <text x="246" y="248" font-family="monospace" font-size="10" fill="#25563b">CR3 — PML4 Phys Root</text>
+                <text x="246" y="268" font-family="monospace" font-size="10" fill="#141413">CR4 — PAE, PGE, PCIDE,</text>
+                <text x="246" y="284" font-family="monospace" font-size="10" fill="#141413">      SMEP, SMAP</text>
+                <text x="246" y="298" font-family="sans-serif" font-size="9.5" fill="#62625c">User touch raises #GP(0)</text>
 
-                <rect x="150" y="179" width="240" height="17" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
-                <text x="162" y="191" font-family="monospace" font-size="10" fill="#25563b">error_code (CPU code or zero placeholder)</text>
-
-                <rect x="150" y="198" width="240" height="17" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="162" y="210" font-family="monospace" font-size="10" fill="#27536e">instruction_pointer</text>
-
-                <rect x="150" y="217" width="240" height="17" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="162" y="229" font-family="monospace" font-size="10" fill="#27536e">code_segment</text>
-
-                <rect x="150" y="236" width="240" height="17" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="162" y="248" font-family="monospace" font-size="10" fill="#27536e">cpu_flags</text>
-
-                <rect x="150" y="255" width="240" height="17" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="162" y="267" font-family="monospace" font-size="10" fill="#27536e">stack_pointer</text>
-
-                <rect x="150" y="274" width="240" height="17" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-                <text x="162" y="286" font-family="monospace" font-size="10" fill="#27536e">stack_segment</text>
-
-                <!-- offsets -->
-                <text x="398" y="66" font-family="monospace" font-size="10" fill="#62625c">0</text>
-                <text x="398" y="153" font-family="monospace" font-size="10" fill="#62625c">112</text>
-                <text x="398" y="172" font-family="monospace" font-size="10" fill="#62625c">120</text>
-                <text x="398" y="191" font-family="monospace" font-size="10" fill="#62625c">128</text>
-                <text x="398" y="210" font-family="monospace" font-size="10" fill="#62625c">136</text>
-                <text x="398" y="229" font-family="monospace" font-size="10" fill="#62625c">144</text>
-                <text x="398" y="248" font-family="monospace" font-size="10" fill="#62625c">152</text>
-                <text x="398" y="267" font-family="monospace" font-size="10" fill="#62625c">160</text>
-                <text x="398" y="286" font-family="monospace" font-size="10" fill="#62625c">168</text>
-
-                <!-- group brackets -->
-                <line x1="505" y1="54" x2="505" y2="158" stroke="#141413" stroke-width="1.1" />
-                <line x1="505" y1="54" x2="511" y2="54" stroke="#141413" stroke-width="1.1" />
-                <line x1="505" y1="158" x2="511" y2="158" stroke="#141413" stroke-width="1.1" />
-                <text x="522" y="98" font-family="sans-serif" font-size="11" fill="#141413">15 GPR saves —</text>
-                <text x="522" y="114" font-family="sans-serif" font-size="11" fill="#141413">isr_common pushes</text>
-
-                <line x1="505" y1="160" x2="505" y2="196" stroke="#141413" stroke-width="1.1" />
-                <line x1="505" y1="160" x2="511" y2="160" stroke="#141413" stroke-width="1.1" />
-                <line x1="505" y1="196" x2="511" y2="196" stroke="#141413" stroke-width="1.1" />
-                <text x="522" y="172" font-family="sans-serif" font-size="11" fill="#25563b">stub slots — 2 qwords</text>
-                <text x="522" y="188" font-family="sans-serif" font-size="11" fill="#25563b">(macro choice)</text>
-
-                <line x1="505" y1="198" x2="505" y2="291" stroke="#141413" stroke-width="1.1" />
-                <line x1="505" y1="198" x2="511" y2="198" stroke="#141413" stroke-width="1.1" />
-                <line x1="505" y1="291" x2="511" y2="291" stroke="#141413" stroke-width="1.1" />
-                <text x="522" y="238" font-family="sans-serif" font-size="11" fill="#27536e">CPU pushes —</text>
-                <text x="522" y="254" font-family="sans-serif" font-size="11" fill="#27536e">5-qword iretq frame</text>
-                <text x="522" y="270" font-family="sans-serif" font-size="11" fill="#27536e">(pushed first)</text>
-
-                <text x="16" y="330" font-family="sans-serif" font-size="11.5" fill="#141413">Interrupt entry handed the stub rsp ≡ 8 (mod 16); the 17 pushes below the iretq frame are 136 bytes ≡ 8 (mod 16), so rsp is 16-byte aligned at the call.</text>
+                <!-- Family 5: MSRs -->
+                <rect x="456" y="170" width="208" height="134" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="466" y="188" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">5 · MSRs (rdmsr / wrmsr)</text>
+                <text x="466" y="208" font-family="monospace" font-size="9.5" fill="#141413">0xC0000080 EFER (LME,NXE,SCE)</text>
+                <text x="466" y="226" font-family="monospace" font-size="9.5" fill="#141413">0xC0000081..84 STAR/LSTAR/FMASK</text>
+                <text x="466" y="244" font-family="monospace" font-size="9.5" fill="#141413">0xC0000101..02 GS_BASE/KERN</text>
+                <text x="466" y="262" font-family="monospace" font-size="9.5" fill="#5e4b27">0x000006E0 TSC_DEADLINE</text>
+                <text x="466" y="280" font-family="monospace" font-size="9.5" fill="#141413">0x0000001B APIC_BASE</text>
+                <text x="466" y="298" font-family="sans-serif" font-size="9.5" fill="#62625c">Ring 0 only; 32-bit index</text>
               </svg>
             </div>
             <figcaption>
-              <strong>Fig. 3 —</strong> The stack at dispatcher entry: 22 qwords in one fixed
-              order — GPR saves, the stub's vector and error-code slots, the CPU's iretq frame.
+              <strong>Figure 02</strong> The complete per-core register vocabulary of x86-64. Every
+              CPU core in an 8-core machine owns its own independent copy of all five families.
             </figcaption>
           </figure>
 
-          <p>
-            <code>has_error_code</code> is a const fn holding the architectural set {8, 10, 11,
-            12, 13, 14, 17, 20, 21, 29, 30} — #DF, #TS, #NP, #SS, #GP, #PF, #AC, #VE, #CP, #VC,
-            #SX.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a> The dispatcher
-            consults it after the fact: <code>Some(frame.error_code)</code> when the slot holds a
-            real CPU-pushed code, <code>None</code> when it holds our placeholder. One
-            classification, tested over the whole 0..=31 range plus a timer-vector negative.
-          </p>
-          <p>
-            The dispatcher's decision is two lines deep: vectors at or above 0x20 are external —
-            acknowledge through the LAPIC and return, which resumes through the pops and
-            <code>iretq</code>. Everything below is an exception — hand vector and error code to
-            the fatal path, which never returns.
-          </p>
-        </section>
-
-        <!-- 07 · Key realization III -->
-        <section id="fatal-path">
-          <h2><span class="sec-num">07</span>Key Realization III — The Fatal Path and Stray IRQs</h2>
-          <p>
-            The fatal path reads CR2 before it prints anything. For #PF, CR2 still names the
-            faulting virtual address at handler entry, and it stays stable until the next page
-            fault; reading it first means the serial report can point at the exact access that
-            died rather than a register that has since been clobbered. The asm block reads the
-            register with no memory operands and cannot itself fault.
-          </p>
-          <p>
-            The report is one line per fault on COM1, through the same bounds-checked 16550
-            driver the boot log uses:
-            <code>Soliton exception #14 err=0x… cr2=0x…</code> for a page fault,
-            <code>Soliton exception #13 err=0x…</code> for a general protection fault,
-            <code>Soliton exception #6</code> with no error-code field for an invalid opcode. The
-            port-range claim is sound in a way the code says out loud: the faulting context never
-            resumes, so exclusive ownership of COM1 for diagnostics cannot alias a live caller.
-          </p>
-          <p>
-            Exit semantics split by environment. Under QEMU, the path writes 0x11 to the
-            <code>isa-debug-exit</code> port 0xf4 and the process ends with exit code 35 — the
-            harness's guest-reported-failure signal.<a class="cite" href="#ref-9" aria-label="Reference 9">[9]</a>
-            On hardware, where that port write is inert, the path disables interrupts and spins in
-            <code>hlt</code> forever: halted, visible on serial, never resetting.
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            Pay special attention to two architectural facts in Figure 02 that trip up beginners:
+            first, <strong>the stack grows downward toward lower memory addresses</strong>. When the
+            CPU executes <code>push rax</code>, it subtracts 8 from <code>RSP</code> first and then
+            writes <code>RAX</code> to <code>[RSP]</code>. That is why every stack pointer we hand
+            to hardware (such as the TSS's <code>IST1</code> stack in
+            <a href="../06/index.html#p-5-2">Entry 06, &para;5.2</a>) must point to the
+            <em>top</em> (highest address) of the 16 KiB buffer, not its base! Second,
+            <strong>every CPU core has its own private copy</strong> of all these registers — its
+            own <code>CR3</code>, <code>GDTR</code>, <code>IDTR</code>, <code>TR</code>,
+            <code>GS_BASE</code>, and <code>IA32_TSC_DEADLINE</code>. That hardware fact is why
+            Soliton insists on per-CPU kernel state from day one.
           </p>
 
-          <aside class="margin-note">
-            <span class="mn-num">M4</span>vm.py: a guest write of <code>val</code> to port 0xf4
-            ends QEMU with exit <code>(val &lt;&lt; 1) | 1</code> — 0x10 → 33 (clean boot), 0x11 →
-            35 (failure). <code>run.py --smoke</code> reports state <code>exited</code> with that
-            code.
-          </aside>
-
-          <p>
-            The external stub is the anti-triple-fault half of the design.
-            <code>isr_dispatcher</code> sees a vector at or above 0x20, calls
-            <code>ack_timer_stub()</code> and returns; the trampoline pops the registers and
-            <code>iretq</code> resumes the interrupted code as if nothing happened.
-            <code>ack_timer_stub</code> writes the LAPIC EOI register only once the BSP LAPIC base
-            pointer has been armed — a null pointer means a no-op without any MMIO access, so the
-            stub is safe to install before <code>apic::bring_up</code> runs. Today IF is never
-            unmasked after boot, so these 223 gates stand guard rather than serve traffic; the
-            property that matters is that when traffic starts, a stray line is an acknowledged
-            hiccup, not a reset.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
+          <p id="p-3-3">
+            <a class="p-num" href="#p-3-3" aria-label="Link to paragraph 3.3">&para;3.3</a>
+            Notice also family 5:
+            <a class="term" href="#mn-2" id="t-mn-2">Model-Specific Registers (MSRs)</a>. Instead of
+            inventing new opcodes every time Intel or AMD adds a feature (like fast 64-bit syscalls
+            or the TSC-deadline timer), x86-64 assigns each new knob a 32-bit number accessed via
+            two privileged instructions: <code>rdmsr</code> (read) and <code>wrmsr</code> (write),
+            using <code>ECX</code> for the register number and <code>EDX:EAX</code> for the 64-bit
+            value.
           </p>
-        </section>
-
-        <!-- 08 · Verification -->
-        <section id="verification">
-          <h2><span class="sec-num">08</span>Verification: What Is Pinned, What Is Not</h2>
-          <p>
-            The <code>idt.rs</code> host suite is ten tests, each named for the claim it pins:
-          </p>
-          <ul>
-            <li><code>exception_stack_frame_matches_iretq_layout</code> — the 40-byte iretq frame at offsets 0/8/16/24/32.</li>
-            <li><code>isr_frame_matches_isr_common_push_order</code> — 176 bytes total; rax at 112, vector at 120, error code at 128, iretq fields 136..168.</li>
-            <li><code>idt_entries_are_16_bytes_and_gate_bits_roundtrip</code> — 16-byte size and alignment; the 0xffff_ffff_8001_2340 offset round trip; selector, IST and type/attr readback; plain 0x8E gate decode.</li>
-            <li><code>ist_field_uses_only_three_bits</code> — IST encodes 0..=7 and masks 0xff down to 0x7.</li>
-            <li><code>absent_entry_is_all_zero_and_not_present</code> — <code>ABSENT</code> is {0, 0}, present bit clear, <code>Idt::empty().entry(42)</code> absent.</li>
-            <li><code>error_code_vector_set_matches_the_architecture</code> — set equality for every vector 0..=31; the timer vector carries none.</li>
-            <li><code>gate_attribute_byte_encodes_present_dpl0_interrupt</code> — 0x8E; present bit set; DPL bits zero; low nibble 0xE.</li>
-            <li><code>idt_table_geometry_matches_lidt_contract</code> — 4096 bytes, 16-byte aligned, limit 4095.</li>
-            <li><code>set_encodes_entry_with_kernel_selector_and_vector_ist</code> — #DF gate carries IST 1, a non-DF vector stays IST 0, kernel selector, handler address preserved.</li>
-            <li><code>lapic_stub_vectors_are_disjoint_from_exceptions</code> — 0x20 is at or above the exception range; spurious is 0xff.</li>
-          </ul>
-          <p>
-            Two neighbours pin the rest of the path: <code>gdt.rs</code>'s
-            <code>ist1_arming_points_at_top_of_double_fault_stack</code> covers the IST1 stack the
-            #DF gate consumes, and <code>apic.rs</code>'s
-            <code>timer_stub_ack_is_noop_while_lapic_not_armed</code> covers the stub's EOI
-            no-op.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
-          </p>
-          <p>
-            Real run in this worktree, 2026-12-05: <code>cargo test -p sol-arch</code> reports
-            <strong>81 passed; 0 failed; 0 ignored</strong> — the ten <code>idt</code> tests are
-            part of that count, and the same one command reproduces it.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
-          </p>
-          <p>
-            In-guest, the boot prints a marker per step; the IDT's is <code>arch: idt ok</code>,
-            between <code>arch: cpuid ok</code> and <code>arch: tables armed</code>.
-            <code>run.py --smoke</code> boots headless and checks a serial marker list — the
-            default set asserts the boot banner, <code>M0 ok</code> and <code>M1 abi ok</code>,
-            and <code>--expect</code> can require any additional substring, <code>arch: idt
-            ok</code> included. Any in-guest fault before the markers would surface as exit 35
-            with the exception line on serial.<a class="cite" href="#ref-9" aria-label="Reference 9">[9]</a>
-          </p>
-
-          <aside class="note" aria-label="Verification limits">
-            <p class="note-label">What We Cannot Test Yet</p>
-            <p>
-              No user-mode transitions: every gate is DPL 0, so there is no DPL3 entry point, no
-              <code>swapgs</code>, no RSP0 switch — the delivery paths that vary by privilege are
-              unexercised. No IST nesting scenarios: a fault while already running on IST1 (the
-              #DF handler faulting again) has no test and no guard page. No scripted in-guest
-              fault: the <code>fault-injection</code> flag exists; the trigger does not. And the
-              naked stubs' instruction bytes execute only in a guest — host tests pin the data
-              they rely on, not their execution.
-            </p>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>MSR</strong> — a numbered 64-bit hardware control
+            register inside the CPU core (accessed via Ring-0 <code>rdmsr</code>/<code>wrmsr</code>)
+            controlling features like <code>EFER.NXE</code>, <code>syscall</code>, and timers.
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term MSR">&hookleftarrow;</a>
           </aside>
         </section>
 
-        <!-- 09 · Tradeoffs -->
-        <section id="tradeoffs">
-          <h2><span class="sec-num">09</span>Trade-offs, Stated Plainly</h2>
-          <p>
-            <strong>One shared dispatcher versus per-handler Rust handlers.</strong> Given up:
-            per-vector Rust context — no typed payloads, no per-IRQ closures, no handler-specific
-            arguments; a vector's identity is a <code>u8</code> in a frame, not a type. Gained: a
-            single frame format every tool and test can rely on, 34 tiny stubs instead of 34
-            handler bodies, one place where alignment and error-code presence are decided, and one
-            fatal path that cannot drift from the others.
+        <!-- 04 · Privilege rings -->
+        <section id="privilege-rings">
+          <h2><span class="sec-num">04</span>Hardware Privilege Rings: How the CPU Enforces the Kernel Wall</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            How does an operating system stop a buggy or malicious application from executing
+            <code>cli</code> (turning off interrupts to freeze the machine) or rewriting
+            <code>CR3</code> (to read another user's passwords in RAM)? Not by trusting the
+            program, and not solely by compiler checks — by enforcing a physical hardware gate
+            called the <a class="term" href="#mn-3" id="t-mn-3">Current Privilege Level (CPL)</a>.
           </p>
-          <p>
-            <strong>Interrupt gates versus trap gates.</strong> Every gate is type 0xE — IF
-            cleared on entry, restored by <code>iretq</code> from the saved RFLAGS. A trap gate
-            would let nested interrupts in while the handler prints or acknowledges; with one
-            frame on the interrupted stack and diagnostics on a polling UART, masked entry is the
-            conservative choice. The cost is entry latency for genuine device traffic later; when
-            a real IRQ path lands, gate type is one argument to the encoder's caller.
-          </p>
-          <p>
-            <strong>The zero placeholder.</strong> Keeping a fake error-code slot for the
-            twenty-one vectors that have none costs 8 stack bytes per entry and buys a single
-            frame shape: <code>isr_common</code> has no variants, <code>IsrFrame</code> has no
-            optional fields, and "is this error code real?" is a const-fn question rather than a
-            property of which stub ran.
-          </p>
-          <p>
-            <strong>Reserving 0x21..=0xff for stubs keeps the LAPIC's range intact:</strong> the
-            timer at 0x20, device IRQ space 0x21..=0xfe for whatever the I/O APIC routes later,
-            spurious at 0xff. Nothing above 0x20 is claimed by an exception, so a future routing
-            table can be programmed without moving a single entry.
+          <aside class="margin-note" id="mn-3">
+            <span class="mn-num">M3</span><strong>CPL</strong> — a 2-bit number (<code>0..=3</code>)
+            stored in the lowest two bits of the <code>CS</code> segment register; checked by CPU
+            circuitry on every privileged instruction and every page-table walk.
+            <a class="ref-back" href="#t-mn-3" aria-label="Return to term CPL">&hookleftarrow;</a>
+          </aside>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 212" role="img" aria-labelledby="rings-t rings-d">
+                <title id="rings-t">x86-64 Privilege Rings 0 through 3 and why modern OSes use only Ring 0 and Ring 3</title>
+                <desc id="rings-d">Left side: concentric squares/rings showing Ring 0 Kernel (full hardware access) at center, unused Rings 1 and 2 in dashed grey, and Ring 3 User Space (applications, drivers, UI) outside. Right side: comparison table of what succeeds in Ring 0 versus raises a General Protection Fault (#GP) in Ring 3.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">PRIVILEGE RINGS · HARDWARE ENFORCEMENT OF THE KERNEL BOUNDARY</text>
+
+                <!-- Concentric boxes representing rings -->
+                <rect x="20" y="38" width="244" height="156" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="30" y="55" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">RING 3 · USER SPACE (CPL = 3)</text>
+                <rect x="40" y="64" width="204" height="114" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" stroke-dasharray="4 3" />
+                <text x="50" y="80" font-family="monospace" font-size="9.5" fill="#62625c">Rings 1 &amp; 2 (unused by modern OSes)</text>
+                <rect x="64" y="92" width="156" height="68" fill="#ebf2f6" stroke="#27536e" stroke-width="1.4" />
+                <text x="142" y="118" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="600" fill="#27536e">RING 0 · KERNEL</text>
+                <text x="142" y="135" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#141413">CPL = 0 (Soliton frame)</text>
+                <text x="142" y="150" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">CS = 0x08 (RPL 0)</text>
+
+                <!-- Right panel: Enforcement rules -->
+                <rect x="284" y="38" width="380" height="156" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="298" y="58" font-family="monospace" font-size="10" font-weight="600" fill="#141413">WHAT HAPPENS IF RING 3 TRIES TO CHEAT?</text>
+                <line x1="298" y1="66" x2="650" y2="66" stroke="#e6e6e0" stroke-width="1" />
+                <text x="298" y="86" font-family="sans-serif" font-size="11" fill="#141413"><tspan font-family="monospace">cli, hlt, lgdt, lidt, mov cr3, wrmsr</tspan> &rarr; <tspan font-weight="600">#GP(0) trap</tspan></text>
+                <text x="298" y="108" font-family="sans-serif" font-size="11" fill="#141413">Read/write page with <tspan font-family="monospace">Pte::USER = 0</tspan> &rarr; <tspan font-weight="600">#PF trap</tspan></text>
+                <text x="298" y="130" font-family="sans-serif" font-size="11" fill="#141413">Port I/O (<tspan font-family="monospace">in/out</tspan>) with empty TSS IOPB &rarr; <tspan font-weight="600">#GP(0) trap</tspan></text>
+                <text x="298" y="152" font-family="sans-serif" font-size="11" fill="#141413">Only legal bridge into Ring 0: <tspan font-family="monospace">syscall</tspan> or hardware IRQ</text>
+                <text x="298" y="178" font-family="sans-serif" font-size="9.5" fill="#27536e">SMEP &amp; SMAP also stop Ring 0 from executing or touching Ring 3.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Hardware checks CPL on every privileged instruction and
+              memory access. Soliton uses Ring 0 for the minimal kernel frame and Ring 3 for every
+              driver, service, compositor, and application.
+            </figcaption>
+          </figure>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            Why do Linux, Windows, FreeBSD, Zircon, and Soliton ignore Rings 1 and 2? Two concrete
+            reasons: first, <strong>paging only has ONE privilege bit</strong> (<code>U/S</code>,
+            bit 2 of a page-table entry: "supervisor" = Rings 0–2 vs "user" = Ring 3), so the page
+            tables cannot isolate Ring 1 drivers from Ring 0 kernel RAM anyway! Second, other
+            architectures (ARM64 EL1/EL0, RISC-V S-mode/U-mode) expose two standard OS levels, so
+            portable kernels stick cleanly to Ring 0 and Ring 3. Notice also the reverse guards
+            Soliton enables in <code>CR4</code>: <strong>SMEP</strong> (prevents Ring 0 from
+            accidentally executing user-space code) and <strong>SMAP</strong> (prevents Ring 0 from
+            accidentally reading/writing user-space memory).
           </p>
         </section>
 
-        <!-- 10 · Verdict -->
-        <section id="verdict">
-          <h2><span class="sec-num">10</span>Sufficient or More?</h2>
-          <p>
-            Verdict: the fatal-first interrupt foundation is complete. Every vector lands in code
-            we wrote; the table is fully populated before the only risky segment surgery in
-            bring-up; a fault is a printed vector and exit 35, not a silent reset. For a kernel
-            whose boot self-diagnoses through serial markers, that is the load-bearing property.
+        <!-- 05 · Boot handoff: BIOS vs UEFI + Limine -->
+        <section id="boot-handoff">
+          <h2><span class="sec-num">05</span>From Power Button to <code>_start</code>: What UEFI &amp; Limine Already Did for Us</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Now we can answer the mystery of how our Rust kernel starts in 64-bit Long Mode. On a
+            legacy 1980s BIOS PC, the CPU woke up at physical address <code>0xFFFF_FFF0</code> in
+            16-bit Real Mode; a hobby OS had to squeeze a tiny assembly bootloader into 512 bytes,
+            enable the A20 line, construct a temporary 32-bit GDT, switch to 32-bit Protected Mode,
+            build temporary 4-level page tables, enable PAE + <code>EFER.LME</code> + paging, and
+            far-jump into 64-bit Long Mode — hundreds of lines of fragile boot assembly before
+            printing a single character!
           </p>
-          <p>
-            What would make it best-in-class rather than merely sound — all planned, none of it
-            in the tree yet:
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            Modern x86-64 machines boot via <strong>UEFI</strong>, which already puts the processor
+            into 64-bit Long Mode in firmware.<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+            Soliton pairs UEFI with the open <strong>Limine boot protocol (base revision
+            3)</strong>.<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+            Our kernel embeds small declarative request structs in its binary
+            (<code>kernel/arch/src/limine.rs</code>), and before jumping to our entry point
+            <code>_start</code>, Limine does six crucial setup steps:
           </p>
-          <ul>
-            <li>Per-vector Rust handlers with arguments: a dispatch table behind <code>isr_dispatcher</code> so IRQ vectors grow real handlers without new entry stubs.</li>
-            <li>APIC IRQ dispatch and the I/O APIC: route device interrupts; today the external half acknowledges and swallows.</li>
-            <li>A #PF handler that feeds the object model: demand paging and copy-on-write instead of dying on the first absent page.</li>
-            <li>NMI and MCE policy: vectors 2 and 18 are fatal today; machine-check reporting is a policy decision the kernel has not made yet.</li>
-            <li>IST guards and stack-overflow detection: the 16 KiB #DF stack has no guard page, so a fault on its last byte is undetected.</li>
-            <li>User-mode entry points when user mode lands: DPL3 gates, <code>swapgs</code>, RSP0 selection — the delivery paths section 08 admits are untested.</li>
-          </ul>
-          <p>
-            Next in this journal (Entry 05): <a href="../05/index.html">Counting Without a Clock</a>
-            — TSC reading, CPUID leaf 0x15 and deadline math, the time source this boot order
-            probes last. The series so far: Part 1, the GDT and the IST1 stack
-            (<a href="../02/index.html">Entry 02</a>); Part 2, paging and canonical bits
-            (<a href="../03/index.html">Entry 03</a>).
+          <ol>
+            <li>Exits UEFI boot services and leaves the bootstrap processor (BSP) in <strong>64-bit Long Mode, Ring 0, interrupts masked (<code>IF = 0</code>)</strong>.</li>
+            <li>Maps our kernel ELF into the <strong>higher half</strong> at virtual address <code>0xffff_ffff_8000_0000</code> (top 2 GiB of the 64-bit address space).</li>
+            <li>Creates a <a class="term is-long" href="#g-hhdm" id="t-g-hhdm">Higher-Half Direct Map (HHDM)</a> mapping all usable physical RAM and device windows at a fixed virtual offset (reported to us in <code>LIMINE_HHDM_REQUEST</code>).</li>
+            <li>Supplies a clean <strong>physical memory map</strong> listing every usable RAM region, ACPI table, and reserved range.</li>
+            <li>Configures a <strong>UEFI GOP framebuffer</strong> (linear pixel buffer) so our early kernel can draw its own boot log immediately.</li>
+            <li>Parks all secondary CPU cores (Application Processors, APs) neatly behind Limine's MP request until our kernel is ready to wake them.</li>
+          </ol>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 242" role="img" aria-labelledby="vmap-t vmap-d">
+                <title id="vmap-t">Virtual address space handed to Soliton at _start by Limine</title>
+                <desc id="vmap-d">Vertical 64-bit canonical virtual address map showing lower half 0x0000_0000_0000_0000 to 0x0000_7fff_ffff_ffff reserved for Ring 3 user processes, the giant unmapped non-canonical hole in the middle, the Higher-Half Direct Map (HHDM) starting around 0xffff_8000_0000_0000 mapping all physical RAM, and the Soliton kernel ELF pinned at 0xffff_ffff_8000_0000 at the very top 2 GiB.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">64-BIT CANONICAL VIRTUAL ADDRESS SPACE AT _start (LIMINE HANDOFF)</text>
+
+                <!-- Top: Kernel ELF -->
+                <rect x="220" y="36" width="440" height="36" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="208" y="58" text-anchor="end" font-family="monospace" font-size="10" fill="#27536e">0xffff_ffff_8000_0000</text>
+                <text x="234" y="52" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">Soliton Kernel ELF (.text, .rodata, .data, .bss)</text>
+                <text x="234" y="66" font-family="monospace" font-size="9.5" fill="#27536e">Top 2 GiB · allows compact RIP-relative addressing</text>
+
+                <!-- HHDM -->
+                <rect x="220" y="78" width="440" height="44" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="208" y="104" text-anchor="end" font-family="monospace" font-size="10" fill="#25563b">0xffff_8000_0000_0000+</text>
+                <text x="234" y="96" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">Higher-Half Direct Map (HHDM)</text>
+                <text x="234" y="113" font-family="monospace" font-size="9.5" fill="#25563b">virtual = phys + hhdm_offset (lets Ring 0 read any RAM frame &amp; LAPIC)</text>
+
+                <!-- Non-canonical hole -->
+                <rect x="220" y="128" width="440" height="42" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1.1" stroke-dasharray="4 3" />
+                <text x="208" y="153" text-anchor="end" font-family="monospace" font-size="10" fill="#5e4b27">non-canonical hole</text>
+                <text x="440" y="146" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#5e4b27">UNREACHABLE HARDWARE GAP (bits 63..48 != sign-ext of bit 47)</text>
+                <text x="440" y="162" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">Any pointer landing here triggers #GP immediately (Entry 07)</text>
+
+                <!-- Lower half: User space -->
+                <rect x="220" y="176" width="440" height="44" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="208" y="194" text-anchor="end" font-family="monospace" font-size="10" fill="#3b3b38">0x0000_7fff_ffff_ffff</text>
+                <text x="208" y="213" text-anchor="end" font-family="monospace" font-size="10" fill="#3b3b38">0x0000_0000_0000_0000</text>
+                <text x="234" y="194" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">Lower Half — 128 TiB Private User Space (Ring 3)</text>
+                <text x="234" y="211" font-family="sans-serif" font-size="10" fill="#62625c">Swapped per process via CR3; higher half stays mapped for syscalls/IRQs</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 04</strong> Why Soliton is a "higher-half" kernel: every Ring-3
+              process owns the full 128 TiB lower half, while the kernel lives cleanly above the
+              canonical gap.
+            </figcaption>
+          </figure>
+
+          <p id="p-5-3">
+            <a class="p-num" href="#p-5-3" aria-label="Link to paragraph 5.3">&para;5.3</a>
+            <strong>Wait — if Limine already built a GDT and page tables, why can't we just keep
+            using them forever?</strong> Three decisive reasons prove why our kernel MUST take
+            ownership on day one:
+          </p>
+          <ol>
+            <li>
+              <strong>No interrupt handlers:</strong> Limine leaves interrupts masked with no
+              kernel IDT. The moment any page fault, divide-by-zero, or timer interrupt occurs,
+              without our own IDT the CPU immediately triple-faults and reboots!
+            </li>
+            <li>
+              <strong>No TSS, no IST1 emergency stack, and no Ring-3 selectors:</strong> Limine's
+              boot GDT has no double-fault safety stack (<code>IST1</code>), no Ring-3-to-Ring-0
+              stack pointer (<code>RSP0</code>), and no user code/data descriptors arranged for
+              <code>syscall</code>/<code>sysretq</code> — plus its bootloader memory is marked
+              reclaimable once our allocator starts!
+            </li>
+            <li>
+              <strong>No per-process isolation or per-CPU tables:</strong> Limine's temporary page
+              tables have no concept of Ring-3 user processes, and every AP core needs its own
+              independent GDT, TSS, and kernel stack.
+            </li>
+          </ol>
+        </section>
+
+        <!-- 06 · Check & completeness -->
+        <section id="check">
+          <h2><span class="sec-num">06</span>How We Check This Knowledge &amp; What Comes Next</h2>
+          <p id="p-6-1">
+            <a class="p-num" href="#p-6-1" aria-label="Link to paragraph 6.1">&para;6.1</a>
+            Before moving on, test your mental model against four concrete checkpoints: (1) Can you
+            explain why AMD64 kept the GDT even though segment base and limit are ignored? (2) Why
+            must a hardware stack pointer point to the <em>highest</em> byte of its array? (3) Why
+            do modern OSes ignore Rings 1 and 2? (4) What breaks if a kernel stays on Limine's
+            temporary GDT after booting?
+          </p>
+
+          <p id="p-6-2">
+            <a class="p-num" href="#p-6-2" aria-label="Link to paragraph 6.2">&para;6.2</a>
+            You can also verify Limine's live handoff in Soliton right now: running
+            <code>python3 -I tools/scripts/run.py --smoke</code> boots our kernel through OVMF and
+            Limine and prints <code>Soliton x86-64 kernel (M0.4)</code>, the GOP framebuffer
+            dimensions, and <code>M0 ok</code> over COM1 serial — proving every step from power-on
+            to our higher-half Rust <code>_start</code> succeeded.<a class="cite" id="cite-5" href="#ref-5" aria-label="Reference 5">[5]</a>
+            Now one crucial conceptual question remains before writing a single descriptor:
+            <em>how do the GDT, TSS, IDT, Page Tables, APIC, and TSC all connect to each other, and
+            does every OS have to start with the GDT?</em> That is the subject of
+            <a href="../05/index.html">Entry 05</a>.
           </p>
         </section>
 
-        <!-- 11 · References -->
+        <!-- 07 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">07</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-hhdm">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Higher-Half Direct Map (HHDM)</strong> — Once 64-bit paging is enabled,
+                the CPU can <em>only</em> dereference virtual addresses — you can no longer read
+                physical RAM address <code>0x0010_0000</code> directly by casting it to a pointer!
+                That creates a chicken-and-egg puzzle when the kernel needs to inspect or edit a
+                physical page-table frame or talk to the Local APIC at physical
+                <code>0xfee0_0000</code>. The classic 64-bit solution (used by Linux, FreeBSD, and
+                Soliton via Limine) is to map the entire physical address space linearly at one
+                fixed virtual offset (<code>hhdm_offset</code>, typically
+                <code>0xffff_8000_0000_0000</code>). Converting any physical address into a
+                Ring-0 kernel pointer then becomes a single addition:
+                <code>virt = phys + hhdm_offset</code>.
+                <a class="ref-back" href="#t-g-hhdm" aria-label="Return to term HHDM">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 08 · References -->
         <section id="references">
-          <h2><span class="sec-num">11</span>References</h2>
+          <h2><span class="sec-num">08</span>References &amp; Further Study</h2>
           <ol class="ref-list">
             <li id="ref-1">
               <span class="ref-id">[1]</span>
-              <span>
-                Intel, <em>Intel 64 and IA-32 Architectures Software Developer's Manual</em>,
-                Vol. 3A, Chapter 6, "Interrupt and Exception Handling" — gate descriptor format,
-                stack pushes at entry, the exception error-code set, #GP/#NP delivery rules, and
-                the double/triple-fault definitions.
-                <a href="https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html">intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html</a>
-                <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a>
-              </span>
+              <span>Intel Corporation, <em>Intel 64 and IA-32 Architectures Software Developer's Manual</em>, Vol. 3A Ch. 2 "System Architecture Overview" &amp; Ch. 3 "Protected-Mode Memory Management" (open PDF). <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
             </li>
             <li id="ref-2">
               <span class="ref-id">[2]</span>
-              <span>
-                AMD, <em>AMD64 Architecture Programmer's Manual</em>, Vol. 2, "System
-                Programming", §8, "Interrupt and Exception Control" — the AMD-side specification
-                of the same delivery frame and error-code set.
-                <a href="https://developer.amd.com/resources/developer-guides-manuals/">developer.amd.com/resources/developer-guides-manuals/</a>
-                <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a>
-              </span>
+              <span>AMD, <em>AMD64 Architecture Programmer's Manual</em>, Vol. 2 "System Programming" Ch. 1–2 &amp; Ch. 4 "Segmented Virtual Memory" (open PDF) — Long Mode design rationale and flat-segment rules. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
             </li>
             <li id="ref-3">
               <span class="ref-id">[3]</span>
-              <span>
-                Linux: <code>arch/x86/entry/entry_64.S</code> (<code>idtentry</code> macro,
-                per-vector stubs, <code>asm_common_interrupt</code>) and
-                <code>arch/x86/kernel/idt.c</code> (<code>idt_setup_apic_and_irq_calls</code>).
-                <a href="https://github.com/torvalds/linux/blob/master/arch/x86/entry/entry_64.S">github.com/torvalds/linux/blob/master/arch/x86/entry/entry_64.S</a>
-                <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a>
-              </span>
+              <span>UEFI Forum, <em>Unified Extensible Firmware Interface (UEFI) Specification</em> v2.10, Ch. 2 "Overview" &amp; Ch. 7 "Services — Boot Services" (open specification). <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
             </li>
             <li id="ref-4">
               <span class="ref-id">[4]</span>
-              <span>
-                FreeBSD: amd64 exception-entry assembly and trap plumbing under
-                <code>sys/amd64/amd64/</code> in <code>freebsd-src</code> (per-vector entry
-                labels, common trap path, C handlers).
-                <a href="https://github.com/freebsd/freebsd-src/tree/main/sys/amd64/amd64">github.com/freebsd/freebsd-src/tree/main/sys/amd64/amd64</a>
-                <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a>
-              </span>
+              <span>Limine Boot Protocol Specification (base revision 3) &amp; Soliton's <code>kernel/arch/src/limine.rs</code> — higher-half ELF loading, HHDM, memory map, GOP framebuffer, and MP core parking. <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
             </li>
             <li id="ref-5">
               <span class="ref-id">[5]</span>
-              <span>
-                xv6 (MIT PDOS): <code>vectors.pl</code> generating <code>vectors.S</code> — one
-                labeled stub per vector with a shared <code>alltraps</code> trampoline — and
-                <code>trap.c</code> as the dispatcher.
-                <a href="https://github.com/mit-pdos/xv6-public">github.com/mit-pdos/xv6-public</a>
-                <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-6">
-              <span class="ref-id">[6]</span>
-              <span>
-                rust-osdev, <code>x86_64</code> crate, <code>structures::idt</code> module
-                documentation — the typed IDT model and its <code>extern "x86-interrupt"</code>
-                handler signatures.
-                <a href="https://docs.rs/x86_64/latest/x86_64/structures/idt/index.html">docs.rs/x86_64/latest/x86_64/structures/idt/</a>
-                <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-7">
-              <span class="ref-id">[7]</span>
-              <span>
-                Rust RFC 2203, "x86-interrupt calling convention" (accepted 2017) — the
-                compiler-owned iretq, error-code and register-preservation contract that Rust
-                kernels such as Theseus and Redox build on.
-                <a href="https://github.com/rust-lang/rfcs/blob/master/text/2203-x86-interrupt-calling-convention.md">github.com/rust-lang/rfcs/blob/master/text/2203-x86-interrupt-calling-convention.md</a>
-                <a class="ref-back" href="#cite-7" aria-label="Return to citation 7">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-8">
-              <span class="ref-id">[8]</span>
-              <span>
-                Soliton repository: <code>kernel/arch/src/idt.rs</code> (all quoted code; commit
-                <code>f91ba12</code>, "feat(arch): full x86-64 IDT — 32 exception entry points +
-                LAPIC timer stub"), <code>kernel/arch/src/main.rs</code> (bring-up order and
-                markers), <code>kernel/arch/src/gdt.rs</code> (IST1 stack),
-                <code>kernel/arch/src/apic.rs</code> (vector constants, EOI),
-                <code>tools/scripts/vm.py</code> and <code>tools/scripts/run.py</code> (harness),
-                and <code>ADR-006</code> in <code>docs/plan/18-decisions.md</code> (stable-source
-                rule). Reproduction: <code>cargo test -p sol-arch</code>.
-                <a class="ref-back" href="#cite-8" aria-label="Return to citation 8">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-9">
-              <span class="ref-id">[9]</span>
-              <span>
-                QEMU system emulation manual, <code>-device isa-debug-exit</code> — a guest write
-                of <code>val</code> to the configured port ends the process with exit code
-                <code>(val &lt;&lt; 1) | 1</code>.
-                <a href="https://www.qemu.org/docs/master/system/qemu-manpage.html">qemu.org/docs/master/system/qemu-manpage.html</a>
-                <a class="ref-back" href="#cite-9" aria-label="Return to citation 9">&hookleftarrow;</a>
-              </span>
+              <span>Soliton kernel entry, <code>kernel/arch/src/main.rs</code> (lines 58–185) and <code>tools/scripts/run.py</code> — live OVMF + Limine boot verification on QEMU/KVM. <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a></span>
             </li>
           </ol>
         </section>
 
         <nav class="post-pager" aria-label="Entry navigation">
-          <a class="pager-link" href="../03/index.html" title="Part 2 — Canonical Bits">
-            <span class="pager-dir">&larr; Part 2 · Canonical Bits</span>
-            <span class="pager-title">Paging &amp; the Canonical Bits</span>
+          <a class="pager-link" href="../03/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">03 — Building the Workshop: Toolchain, QEMU &amp; T0–T5</span>
           </a>
-          <a class="pager-link is-next" href="../05/index.html" title="Counting Without a Clock: TSC Reading, CPUID Leaf 0x15 and Deadline Math">
-            <span class="pager-dir">Part 4 · Counting Without a Clock &rarr;</span>
-            <span class="pager-title">TSC Reading, CPUID Leaf 0x15, Deadline Math</span>
+          <a class="pager-link is-next" href="../05/index.html">
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">05 — x86-64 Foundations, Part 2: How Structures Connect</span>
           </a>
         </nav>
       </article>
 
-      <aside class="toc-rail" aria-label="Article contents">
+      <aside class="toc-rail" aria-label="Table of contents">
         <p class="toc-title">Contents</p>
         <ol class="toc-list">
-          <li><a href="#mandate"><span class="toc-n">01</span><span>The Mandate</span></a></li>
-          <li><a href="#state-of-art"><span class="toc-n">02</span><span>How Others Enter Interrupts</span></a></li>
-          <li><a href="#design"><span class="toc-n">03</span><span>256 Gates, Zero Holes</span></a></li>
-          <li><a href="#why-method"><span class="toc-n">04</span><span>Why This Realization</span></a></li>
-          <li><a href="#gate-format"><span class="toc-n">05</span><span>Gate Bits</span></a></li>
-          <li><a href="#isr-frame"><span class="toc-n">06</span><span>Stubs &amp; the Frame</span></a></li>
-          <li><a href="#fatal-path"><span class="toc-n">07</span><span>Fatal Path &amp; Stray IRQs</span></a></li>
-          <li><a href="#verification"><span class="toc-n">08</span><span>Verification &amp; Limits</span></a></li>
-          <li><a href="#tradeoffs"><span class="toc-n">09</span><span>Trade-offs</span></a></li>
-          <li><a href="#verdict"><span class="toc-n">10</span><span>Sufficient or More?</span></a></li>
-          <li><a href="#references"><span class="toc-n">11</span><span>References</span></a></li>
+          <li><a href="#what-to-understand"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#history-of-modes"><span class="toc-n">02</span>History: 8086 to Long Mode</a></li>
+          <li><a href="#registers"><span class="toc-n">03</span>The Five Register Families</a></li>
+          <li><a href="#privilege-rings"><span class="toc-n">04</span>Hardware Privilege Rings</a></li>
+          <li><a href="#boot-handoff"><span class="toc-n">05</span>UEFI &amp; Limine Boot Handoff</a></li>
+          <li><a href="#check"><span class="toc-n">06</span>Checks &amp; Next Step</a></li>
+          <li><a href="#glossary"><span class="toc-n">07</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">08</span>References</a></li>
         </ol>
         <div class="toc-foot">
-          <a href="#main">&uarr; Top of page</a>
+          <a href="../index.html">&larr; All entries</a>
         </div>
       </aside>
     </div>
@@ -1042,7 +596,7 @@ extern "sysv64" fn isr_common() {
 
   <footer class="site-footer">
     <div class="shell footer-inner">
-      <span>Soliton OS · Entry 04</span>
+      <span>Soliton OS · Entry 04 · x86-64 Foundations Part 1</span>
       <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
     </div>
   </footer>

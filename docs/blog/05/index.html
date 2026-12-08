@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>05 — Counting Without a Clock: TSC Reading, CPUID Leaf 0x15 and Deadline Math · Soliton Journal</title>
+  <title>05 — x86-64 Foundations, Part 2: Memory, Interrupts, Timers, and How Hardware Structures Connect · Soliton Journal</title>
   <link rel="stylesheet" href="../css/style.css" />
 </head>
 <body>
@@ -32,975 +32,524 @@
   <main id="main" class="shell article-wrap">
     <div class="breadcrumb">
       <a href="../index.html">&larr; Back to Index</a>
-      <span>Entry 05 · kernel/arch Part 4</span>
+      <span>Entry 05 · x86-64 Foundations — Part 2 of 2</span>
     </div>
 
     <header class="article-header">
-      <p class="eyebrow">Entry № 05 · kernel/arch — Part 4 of 4</p>
-      <h1>Counting Without a Clock: TSC Reading, CPUID Leaf 0x15 and Deadline Math</h1>
+      <p class="eyebrow">Entry № 05 · Architecture Background — Part 2 of 2</p>
+      <h1>x86-64 Foundations, Part 2: Memory, Interrupts, Timers, and How Hardware Structures Connect</h1>
       <p class="standfirst">
-        Soliton reads the time-stamp counter with a one-instruction <code>asm!</code> block, derives
-        its frequency from CPUID leaf 0x15 — where a swapped argument pair once computed a silent
-        0 Hz — and turns deadlines into pure, overflow-checked tick arithmetic.
+        Does every operating system have to start with a Global Descriptor Table? No — and seeing
+        why separates universal OS physics from x86-64 hardware wiring. This lecture maps the exact
+        relationships between GDT, TSS, IDT, Page Tables, LAPIC, TSC, and syscalls, then walks
+        Soliton's real <code>main.rs</code> bring-up sequence so Entries 06–09 fit into one clear
+        mental blueprint.
       </p>
       <div class="article-meta">
-        <span>2026-12-05</span>
-        <span>Milestone M1.2</span>
-        <span>22 min read</span>
-        <span class="meta-pill">Implemented &amp; Verified</span>
+        <span>2026-12-08</span>
+        <span>Track · x86-64 Foundations · M1.2 Map</span>
+        <span>23 min read</span>
+        <span class="meta-pill">Architecture &amp; Boot Sequence</span>
       </div>
     </header>
 
     <div class="article-grid">
       <article class="prose">
-        <!-- 01 · The mandate -->
-        <section id="mandate">
-          <h2><span class="sec-num">01</span>The Mandate: a Number That Says Now</h2>
-          <p id="cite-1">
-            A scheduler has to answer "when does this task stop running" before it can schedule
-            anything, so the architecture layer owes the rest of the kernel two primitives: a number
-            that says <em>now</em>, and a way to be interrupted at <em>now + delay</em>. On x86-64
-            the raw material for both is the time-stamp counter (TSC), a 64-bit counter that the
-            CPU increments itself and that <code>rdtsc</code> can read without touching any device,
-            any MSR configuration, or any driver.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
-          </p>
-          <p>
-            The mechanism is worth stating plainly. <code>rdtsc</code> splits the counter into its
-            high half in EDX and low half in EAX; reassembling it is one shift and one OR. The
-            counter counts up from reset, every core on the package reads the same tick domain, and
-            the value is monotonically non-decreasing in practice — with two documented exceptions
-            the OS must keep in mind: software can write the counter, and the counter's rate is only
-            guaranteed constant on parts that enumerate an invariant TSC.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
-            That is why this entry says "monotonic-ish": the hardware promises more than a wall
-            clock gives us, but less than a mathematical axiom.
-          </p>
-          <p id="cite-2">
-            The one-shot half of the mandate is TSC-deadline mode. When CPUID leaf 1 ECX bit 24 is
-            set, the LAPIC timer gains a mode in which the IA32_TSC_DEADLINE MSR holds an
-            <em>absolute</em> TSC value: writing the MSR arms the timer, and the LAPIC raises its
-            LVT timer vector the moment the counter reaches that value.<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a>
-            No countdown register, no divide configuration, no periodic tick to disable — the
-            deadline is a compare against the counter you are already reading.
-          </p>
-          <p id="cite-3">
-            The MSR address is 0x6E0, and writing 0 cancels a pending deadline, because the counter
-            never returns to zero.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
-            The deadline lives in a per-CPU register, which matters later: each core arms its own
-            timer without contending for shared hardware.
-          </p>
-          <p id="cite-4">
-            The vector that fires comes from the LVT timer register, and in Soliton it is 0x20 —
-            the stub LAPIC timer vector that Part 3 of this series installed in the IDT alongside
-            the thirty-two exception gates.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
-            Everything this entry builds ends at that gate.
-          </p>
-
-          <figure class="diagram">
-            <div class="diagram-frame">
-              <svg viewBox="0 0 680 250" role="img" aria-labelledby="ddl-t ddl-d">
-                <title id="ddl-t">One-shot timing in TSC-deadline mode, from a nanosecond request to vector 0x20</title>
-                <desc id="ddl-d">Five-step pipeline: scheduler requests a delay, ns_to_ticks converts it to TSC ticks, a WRMSR to MSR 0x6E0 arms the absolute deadline, the LAPIC compares TSC against the deadline, and vector 0x20 fires into the IDT stub; below, a TSC axis marks now and now plus ticks.</desc>
-
-                <text x="20" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">ONE-SHOT TIMING · TSC-DEADLINE MODE (SDM VOL. 3A §11.5.4)</text>
-
-                <!-- Step boxes -->
-                <rect x="20" y="36" width="118" height="64" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="79" y="56" text-anchor="middle" font-family="monospace" font-size="10" fill="#141413">1 · REQUEST</text>
-                <text x="79" y="72" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">scheduler asks</text>
-                <text x="79" y="87" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">for delay d ns</text>
-
-                <rect x="150" y="36" width="128" height="64" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="214" y="56" text-anchor="middle" font-family="monospace" font-size="10" fill="#141413">2 · CONVERT</text>
-                <text x="214" y="72" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">ticks = ns_to_ticks</text>
-                <text x="214" y="87" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">(freq, d)</text>
-
-                <rect x="290" y="36" width="150" height="64" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
-                <text x="365" y="56" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">3 · ARM</text>
-                <text x="365" y="72" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">wrmsr 0x6E0</text>
-                <text x="365" y="87" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">now + ticks</text>
-
-                <rect x="452" y="36" width="100" height="64" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="502" y="56" text-anchor="middle" font-family="monospace" font-size="10" fill="#141413">4 · COMPARE</text>
-                <text x="502" y="72" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">LAPIC:</text>
-                <text x="502" y="87" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">TSC &gt;= deadline</text>
-
-                <rect x="564" y="36" width="96" height="64" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
-                <text x="612" y="56" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">5 · FIRE</text>
-                <text x="612" y="72" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">vector 0x20</text>
-                <text x="612" y="87" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">stub &rarr; EOI</text>
-
-                <!-- Arrows between boxes -->
-                <line x1="138" y1="68" x2="148" y2="68" stroke="#141413" stroke-width="1.1" />
-                <line x1="278" y1="68" x2="288" y2="68" stroke="#141413" stroke-width="1.1" />
-                <line x1="440" y1="68" x2="450" y2="68" stroke="#141413" stroke-width="1.1" />
-                <line x1="552" y1="68" x2="562" y2="68" stroke="#141413" stroke-width="1.1" />
-
-                <!-- TSC axis -->
-                <line x1="30" y1="150" x2="650" y2="150" stroke="#141413" stroke-width="1.3" />
-                <polygon points="650,150 642,146 642,154" fill="#141413" />
-                <text x="30" y="138" font-family="monospace" font-size="10" fill="#62625c">TSC TICK DOMAIN &rarr;</text>
-
-                <line x1="140" y1="142" x2="140" y2="158" stroke="#141413" stroke-width="1.2" />
-                <text x="140" y="176" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#141413">now = rdtsc()</text>
-                <text x="140" y="192" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#62625c">MSR 0x6E0 written here</text>
-
-                <line x1="502" y1="100" x2="502" y2="158" stroke="#27536e" stroke-width="1.1" stroke-dasharray="4 3" />
-                <line x1="502" y1="142" x2="502" y2="158" stroke="#141413" stroke-width="1.2" />
-                <text x="502" y="176" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#141413">deadline</text>
-                <text x="502" y="192" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#62625c">compare fires, no software poll</text>
-
-                <line x1="148" y1="212" x2="494" y2="212" stroke="#27536e" stroke-width="1" />
-                <text x="321" y="228" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#27536e">requested window: d ns &rarr; floor(d &times; freq / 10&#8313;) ticks</text>
-
-                <text x="650" y="228" text-anchor="end" font-family="sans-serif" font-size="10.5" fill="#62625c">cancel = write 0</text>
-              </svg>
-            </div>
-            <figcaption>
-              <strong>Figure 01</strong> The whole entry in one line: read <code>now</code>, add
-              converted ticks, write one MSR — the LAPIC does the compare in hardware and raises the
-              vector Part 3 already gated.
-            </figcaption>
-          </figure>
-
-          <aside class="margin-note">
-            <span class="mn-num">M1</span>
-            Part 3's stub at vector 0x20 has one job today: <code>ack_timer_stub()</code>, an EOI
-            write through the BSP LAPIC pointer in <code>apic.rs</code>. The deadline IRQ this
-            entry plans rides that exact gate — see
-            <a href="../04/index.html">Entry 04</a>.
-          </aside>
-        </section>
-
-        <!-- 02 · State of the art -->
-        <section id="state-of-art">
-          <h2><span class="sec-num">02</span>How Everyone Else Reads the Counter</h2>
-          <p id="cite-5">
-            Linux treats the TSC as the clocksource to beat. <code>arch/x86/kernel/tsc.c</code>
-            registers a clocksource named <code>tsc</code> with rating 300, which outranks HPET and
-            the ACPI PM timer, and demotes it at runtime via <code>mark_tsc_unstable()</code> if the
-            watchdog code catches it drifting. The kernel's nanosecond-to-tick conversion lives in
-            the <code>cyc2ns</code> multiplier/shift pair set by <code>set_cyc2ns_scale()</code> —
-            the same ns-to-ticks arithmetic we implement as a pure function, just cached per CPU
-            for speed.<a class="cite" href="#ref-5" aria-label="Reference 5">[5]</a>
-          </p>
-          <p>
-            Linux's frequency comes from a calibration ladder, not from trust.
-            <code>native_calibrate_tsc()</code> asks CPUID leaf 0x15 first; if the leaf is silent,
-            older paths fall back to calibrating against the PIT and platform references before
-            <code>tsc_init()</code> settles on <code>tsc_khz</code>. The lesson for us is not the
-            specific references — it is that Linux never ships a frequency it has not checked
-            against something.<a class="cite" href="#ref-5" aria-label="Reference 5">[5]</a>
-          </p>
-          <p id="cite-6">
-            Ordering is its own subfield. Plain <code>rdtsc</code> is not serializing — reads can
-            appear to happen out of order with nearby instructions — so Linux reads the counter
-            through <code>rdtsc_ordered()</code>, which issues an <code>lfence</code> on Intel
-            parts. AMD later added <code>RDPRU</code>, a lower-cost privileged counter read
-            documented in the AMD64 APM.<a class="cite" href="#ref-6" aria-label="Reference 6">[6]</a>
-            The invariant-TSC capability itself is CPUID leaf 0x80000007 EDX bit 8 — a constant
-            rate independent of P-states — which Linux names
-            <code>X86_FEATURE_CONSTANT_TSC</code> and requires before trusting the TSC as a
-            clocksource.<a class="cite" href="#ref-5" aria-label="Reference 5">[5]</a>
-          </p>
-          <p id="cite-7">
-            FreeBSD reaches the same conclusions through its timecounter interface:
-            <code>sys/x86/x86/tsc.c</code> registers <code>tsc_timecounter</code> with a quality
-            scaled by how much it knows about the frequency, and gates registration on the same
-            invariant-TSC bit.<a class="cite" href="#ref-7" aria-label="Reference 7">[7]</a>
-          </p>
-          <p id="cite-8">
-            The contrast that motivated teaching-era kernels is xv6: <code>timer.c</code> programs
-            the 8254 PIT for a periodic 100 Hz tick and <code>lapic.c</code> arms the LAPIC timer
-            for per-core scheduling interrupts. No TSC, no high-resolution time at all — "now" is
-            the tick counter.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
-            Soliton sits deliberately closer to the Linux/FreeBSD end of that spectrum.
-          </p>
-          <p>
-            One more context matters for honesty later: under virtualization the TSC is
-            virtualized. VT-x offers a TSC offset (IA32_TSC_ADJUST, MSR 0x3B) and full TSC scaling
-            so a migrated guest keeps a consistent counter, and the TSC values and leaf-0x15
-            registers a guest sees are whatever the hypervisor enumerates.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
-            We boot under QEMU/KVM, so that is our world too.
-          </p>
-        </section>
-
-        <!-- 03 · The design we chose -->
-        <section id="design">
-          <h2><span class="sec-num">03</span>The Design: Frequency First, Math Pure</h2>
-          <p id="cite-9">
-            Soliton derives the TSC frequency from CPUID leaf 0x15 whenever the CPU enumerates it.
-            The leaf hands back three registers: a denominator, a numerator, and the nominal core
-            crystal clock in Hz; the TSC frequency is crystal &times; numerator / denominator.<a class="cite" href="#ref-9" aria-label="Reference 9">[9]</a>
-          </p>
-          <p id="cite-10">
-            The decode is gated on the max-basic-leaf check — <code>cpuid.rs</code> never queries a
-            leaf the CPU has not declared, because queries beyond the declared maximum return
-            undefined values.<a class="cite" href="#ref-10" aria-label="Reference 10">[10]</a>
-          </p>
-          <p>
-            When the leaf is absent or unenumerated, a pure fallback computes frequency from any
-            external reference window: read the TSC, wait against some other clock, read again.
-            That function — <code>calibrate_hz</code> — does not know or care what the reference
-            was. PIT, HPET, a double read of a slower timer, another core's counter: all of them
-            reduce to <em>a tick delta over a nanosecond delta</em>.
-          </p>
-
-          <figure class="diagram">
-            <div class="diagram-frame">
-              <svg viewBox="0 0 680 230" role="img" aria-labelledby="cal-t cal-d">
-                <title id="cal-t">The calibration window: one tick delta over one reference nanosecond delta</title>
-                <desc id="cal-d">Two parallel timelines aligned by dashed verticals at the window edges: the upper track marks TSC reads t_start and t_end, the lower track marks the reference clock elapsed_ns; a formula box computes Some(hz) = (t_end - t_start) times 1e9 over elapsed_ns, with rejection rules listed below.</desc>
-
-                <text x="20" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">THE CALIBRATION WINDOW · calibrate_hz(t0, t1, elapsed_ns)</text>
-
-                <!-- TSC track -->
-                <text x="20" y="56" font-family="monospace" font-size="10.5" fill="#141413">TSC</text>
-                <line x1="70" y1="52" x2="470" y2="52" stroke="#141413" stroke-width="1.2" />
-                <line x1="130" y1="44" x2="130" y2="60" stroke="#141413" stroke-width="1.2" />
-                <line x1="390" y1="44" x2="390" y2="60" stroke="#141413" stroke-width="1.2" />
-                <text x="130" y="38" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#141413">t_start</text>
-                <text x="390" y="38" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#141413">t_end</text>
-                <text x="260" y="72" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#62625c">tick delta: t_end &minus; t_start</text>
-
-                <!-- Reference track -->
-                <text x="20" y="126" font-family="monospace" font-size="10.5" fill="#141413">REF</text>
-                <line x1="70" y1="122" x2="470" y2="122" stroke="#141413" stroke-width="1.2" />
-                <line x1="130" y1="114" x2="130" y2="130" stroke="#141413" stroke-width="1.2" />
-                <line x1="390" y1="114" x2="390" y2="130" stroke="#141413" stroke-width="1.2" />
-                <text x="130" y="108" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#141413">ref start</text>
-                <text x="390" y="108" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#141413">ref end</text>
-                <text x="260" y="142" text-anchor="middle" font-family="sans-serif" font-size="10.5" fill="#62625c">elapsed_ns — any reference clock works</text>
-
-                <!-- Alignment dashed lines -->
-                <line x1="130" y1="52" x2="130" y2="122" stroke="#b9d0de" stroke-width="1" stroke-dasharray="3 3" />
-                <line x1="390" y1="52" x2="390" y2="122" stroke="#b9d0de" stroke-width="1" stroke-dasharray="3 3" />
-
-                <!-- Formula box -->
-                <rect x="500" y="52" width="160" height="80" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
-                <text x="580" y="74" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">Some(hz) =</text>
-                <text x="580" y="92" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">(t_end &minus; t_start)</text>
-                <text x="580" y="110" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">&times; 10&#8313; / elapsed_ns</text>
-
-                <!-- Rejections -->
-                <text x="20" y="182" font-family="monospace" font-size="10.5" fill="#5e4b27">REJECT (None):</text>
-                <text x="120" y="182" font-family="sans-serif" font-size="11" fill="#3b3b38">t_end &lt; t_start (non-monotonic sample) · elapsed_ns = 0 (zero-length window)</text>
-                <text x="20" y="206" font-family="monospace" font-size="10.5" fill="#25563b">ACCEPT (Some(0)):</text>
-                <text x="150" y="206" font-family="sans-serif" font-size="11" fill="#3b3b38">t_end = t_start over a real window — a genuinely stopped counter is 0 Hz</text>
-              </svg>
-            </div>
-            <figcaption>
-              <strong>Figure 02</strong> Calibration as data, not ritual: any reference clock only
-              has to produce one honest window, and the function's rejection rules are part of its
-              return contract.
-            </figcaption>
-          </figure>
-
-          <p id="cite-11">
-            The third decision is the timer mode itself: TSC-deadline is the target, and the LAPIC
-            initial-count register is the fallback for parts without leaf 1 ECX bit 24. Both modes
-            consume only tick counts, so every conversion — ns to TSC ticks, ns to LAPIC periods,
-            frequency from a window — is a checked pure function over integers, unit-tested on the
-            host with zero hardware involvement.<a class="cite" href="#ref-11" aria-label="Reference 11">[11]</a>
-          </p>
-
-          <aside class="margin-note">
-            <span class="mn-num">M2</span>
-            AGENTS.md determinism rule: kernel and system code observe time, randomness and
-            ordering only through <code>Env</code>; (seed, commit) reproduces a run. Keeping
-            <code>tsc.rs</code>'s math pure is what will let the future <code>Env</code> wrapper
-            stay host-testable.
-          </aside>
-        </section>
-
-        <!-- 04 · The register-order trap -->
-        <section id="register-order">
-          <h2><span class="sec-num">04</span>The Register-Order Trap We Actually Fell Into</h2>
-          <p>
-            CPUID leaf 0x15 has a quiet usability flaw: its three registers do not arrive in an
-            order anyone would guess. EAX holds the <em>denominator</em>, EBX the
-            <em>numerator</em>, ECX the crystal frequency — denominator before numerator, the
-            reverse of how the ratio is written in prose.<a class="cite" href="#ref-9" aria-label="Reference 9">[9]</a>
-            Soliton stores the tuple in raw register order on purpose:
-            <code>FeatureSet::tsc_ratio()</code> is documented as
-            <code>Some((denominator, numerator, crystal_hz))</code>, and the decode is literally
-            <code>Some((r15.eax, r15.ebx, r15.ecx))</code>.<a class="cite" href="#ref-10" aria-label="Reference 10">[10]</a>
-          </p>
-          <p>
-            That positional contract bit us. The first version of boot step 6 unpacked the tuple
-            and called <code>tsc_freq_from_ratio(numer, denom, crystal)</code> — three plain u32
-            values, type-checked, compiled, and completely wrong. With the real Intel client ratio
-            (crystal 24 MHz, numerator 168, denominator 2) the swapped call computes
-            168 &times; 2 / 24 000 000, integer division rounds it to zero, and the function
-            returns <code>Some(0)</code>. No panic, no log line, just a TSC that officially runs at
-            0 Hz. Commit <code>85edc61</code> fixed it by making
-            <code>tsc_freq_from_features</code> the single unpacking point: the register-order
-            tuple is translated to ratio-argument order exactly once, and callers pass a
-            <code>&amp;FeatureSet</code> so there is nothing left to swap.<a class="cite" href="#ref-11" aria-label="Reference 11">[11]</a>
-          </p>
-
-          <figure class="diagram">
-            <div class="diagram-frame">
-              <svg viewBox="0 0 680 310" role="img" aria-labelledby="reg-t reg-d">
-                <title id="reg-t">CPUID leaf 0x15 register-to-frequency dataflow with the swap trap marked</title>
-                <desc id="reg-d">CPUID leaf 0x15 returns EAX 2 denominator, EBX 168 numerator, ECX 24 megahertz crystal; FeatureSet stores the tuple in register order; the correct path unpacks denominator, numerator, crystal into tsc_freq_from_ratio and yields 2.016 gigahertz, while the dashed trap path swaps the first two arguments and silently yields 0 hertz.</desc>
-
-                <text x="20" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">LEAF 0x15 DATAFLOW · REGISTER ORDER vs ARGUMENT ORDER</text>
-
-                <!-- Leaf box -->
-                <rect x="20" y="44" width="180" height="120" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="110" y="66" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#141413">CPUID leaf 0x15</text>
-                <text x="36" y="90" font-family="monospace" font-size="10.5" fill="#3b3b38">EAX = 2</text>
-                <text x="36" y="108" font-family="monospace" font-size="10.5" fill="#3b3b38">EBX = 168</text>
-                <text x="36" y="126" font-family="monospace" font-size="10.5" fill="#3b3b38">ECX = 24 000 000</text>
-                <text x="36" y="148" font-family="sans-serif" font-size="10" fill="#62625c">denominator · numerator · crystal</text>
-
-                <!-- FeatureSet box -->
-                <rect x="240" y="74" width="190" height="60" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
-                <text x="335" y="96" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#27536e">FeatureSet::tsc_ratio()</text>
-                <text x="335" y="114" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#27536e">Some((2, 168, 24_000_000))</text>
-
-                <line x1="200" y1="104" x2="238" y2="104" stroke="#141413" stroke-width="1.1" />
-
-                <!-- Correct path -->
-                <line x1="430" y1="94" x2="470" y2="84" stroke="#25563b" stroke-width="1.2" />
-                <text x="450" y="72" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#25563b">unpack</text>
-                <rect x="472" y="40" width="188" height="88" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
-                <text x="566" y="62" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">tsc_freq_from_features</text>
-                <text x="566" y="80" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">(crystal, numer, denom)</text>
-                <text x="566" y="100" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#25563b">24 MHz &times; 168 / 2</text>
-                <text x="566" y="118" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="600" fill="#25563b">= 2 016 000 000 Hz</text>
-
-                <!-- Trap path -->
-                <line x1="430" y1="114" x2="470" y2="228" stroke="#5e4b27" stroke-width="1.1" stroke-dasharray="5 4" />
-                <text x="424" y="180" text-anchor="end" font-family="sans-serif" font-size="10" fill="#5e4b27">(numer, denom, crystal) swap</text>
-                <text x="424" y="196" text-anchor="end" font-family="sans-serif" font-size="10" fill="#5e4b27">— the shipped bug, fixed in 85edc61</text>
-                <rect x="472" y="200" width="188" height="82" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
-                <text x="566" y="222" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#5e4b27">tsc_freq_from_ratio</text>
-                <text x="566" y="240" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#5e4b27">(168, 2, 24_000_000)</text>
-                <text x="566" y="260" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#5e4b27">168 &times; 2 / 24 000 000 &rarr; 0</text>
-                <text x="566" y="276" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#5e4b27">Some(0) — silent, type-checked, wrong</text>
-
-                <text x="20" y="296" font-family="sans-serif" font-size="10.5" fill="#62625c">Three u32 parameters cannot tell a numerator from a denominator; only one place in the tree translates the order.</text>
-              </svg>
-            </div>
-            <figcaption>
-              <strong>Figure 03</strong> The swap produces no error anywhere — integer division
-              quietly rounds the garbage ratio to 0 Hz, which is why the unpacking point is
-              singular and test-pinned.
-            </figcaption>
-          </figure>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/tsc.rs · lines 59–79</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code><span class="tok-cm">/// TSC frequency from CPUID leaf 0x15: crystal Hz × numerator / denominator.</span>
-<span class="tok-cm">///</span>
-<span class="tok-cm">/// Returns `None` for a zero crystal or denominator (leaf present but not</span>
-<span class="tok-cm">/// enumerated) and on u64 overflow.</span>
-<span class="tok-kw">pub fn</span> tsc_freq_from_ratio(crystal_hz: <span class="tok-ty">u32</span>, numerator: <span class="tok-ty">u32</span>, denominator: <span class="tok-ty">u32</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">u64</span>&gt; {<a class="code-mark" href="#cn-a1">01</a>
-    <span class="tok-kw">if</span> crystal_hz == <span class="tok-nu">0</span> || denominator == <span class="tok-nu">0</span> {
-        <span class="tok-kw">return</span> <span class="tok-ty">None</span>;
-    }
-    <span class="tok-kw">let</span> hz = <span class="tok-ty">u128</span>::from(crystal_hz) * <span class="tok-ty">u128</span>::from(numerator) / <span class="tok-ty">u128</span>::from(denominator);<a class="code-mark" href="#cn-a2">02</a>
-    <span class="tok-ty">u64</span>::try_from(hz).ok()
-}
-
-<span class="tok-cm">/// TSC frequency derived from CPUID leaf 0x15 on `features`.</span>
-<span class="tok-cm">///</span>
-<span class="tok-cm">/// Unpacks [`crate::cpuid::FeatureSet::tsc_ratio`]'s `(denominator, numerator,</span>
-<span class="tok-cm">/// crystal_hz)` register order into [`tsc_freq_from_ratio`] so callers cannot</span>
-<span class="tok-cm">/// swap the positional `u32` arguments.</span>
-<span class="tok-kw">pub fn</span> tsc_freq_from_features(features: &amp;<span class="tok-ty">crate::cpuid::FeatureSet</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">u64</span>&gt; {
-    <span class="tok-kw">let</span> (denom, numer, crystal) = features.tsc_ratio()?;<a class="code-mark" href="#cn-a3">03</a>
-    tsc_freq_from_ratio(crystal, numer, denom)
-}</code></pre>
-            <ol class="code-notes">
-              <li id="cn-a1">
-                <span class="note-num">01</span>
-                <span>Zero crystal or denominator means "leaf present but nothing enumerated" — that is a <code>None</code>, not a 0 Hz counter, so callers can distinguish "no data" from "measured zero".</span>
-              </li>
-              <li id="cn-a2">
-                <span class="note-num">02</span>
-                <span>Crystal times numerator can reach ~2<sup>64</sup> before the division; the u128 intermediate makes the multiply overflow-free and <code>u64::try_from</code> rejects only genuine overflow.</span>
-              </li>
-              <li id="cn-a3">
-                <span class="note-num">03</span>
-                <span>The single unpacking point added by commit <code>85edc61</code>: register order enters the tree in exactly one function and never escapes as raw positional arguments.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            The pin is a test, not a comment. <code>tsc_freq_from_features_unpacks_leaf_0x15_register_order</code>
-            drives <code>detect_features</code> with a fake <code>CpuIdReader</code> that returns
-            EAX=2, EBX=168, ECX=24 000 000 and asserts <code>Some(2_016_000_000)</code>; the same
-            test covers unenumerated crystal, unenumerated denominator, and a max-basic-leaf below
-            0x15 — each must be <code>None</code>, never a wrong number.<a class="cite" href="#ref-11" aria-label="Reference 11">[11]</a>
-            The same section of the file pins the u128 discipline:
-            <code>calibrate_hz_truncates_and_handles_large_deltas</code> runs a 2<sup>63</sup>-tick
-            delta through the conversion and asserts the exact 9 223 372 036 854 775 808 Hz result.
-            For scale, arithmetic rather than measurement: at the pinned 2.016 GHz ratio a u64
-            counter wraps after 2<sup>64</sup> / 2.016&times;10<sup>9</sup> seconds, roughly 290
-            years of uptime.
-          </p>
-
-          <aside class="margin-note">
-            <span class="mn-num">M3</span>
-            The swap shipped. Commit <code>85edc61</code>'s message: main.rs "previously passed
-            (numer, denom, crystal), which would silently compute 0 Hz for real ratios like
-            24 MHz &times; 168 / 2." The regression test above came out of that fix.
-          </aside>
-        </section>
-
-        <!-- 05 · Key realization I -->
-        <section id="pure-math">
-          <h2><span class="sec-num">05</span>Realization I: Kernel Math as Pure Functions</h2>
-          <p>
-            Every conversion in <code>tsc.rs</code> takes integers in and returns
-            <code>Option&lt;u64&gt;</code> out. No MSR access, no locking, no global state — which
-            is what lets the same functions run in ring 0 at boot and in a host unit test in
-            milliseconds. The contracts are worth reading precisely, because they encode decisions
-            about what "failure" even means.<a class="cite" href="#ref-11" aria-label="Reference 11">[11]</a>
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/tsc.rs · lines 15–33, 38–41</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code><span class="tok-kw">pub fn</span> calibrate_hz(tsc_start: <span class="tok-ty">u64</span>, tsc_end: <span class="tok-ty">u64</span>, elapsed_ns: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">u64</span>&gt; {<a class="code-mark" href="#cn-b1">01</a>
-    <span class="tok-kw">if</span> elapsed_ns == <span class="tok-nu">0</span> || tsc_end &lt; tsc_start {
-        <span class="tok-kw">return</span> <span class="tok-ty">None</span>;
-    }
-    <span class="tok-kw">let</span> delta = <span class="tok-ty">u128</span>::from(tsc_end - tsc_start);
-    <span class="tok-kw">let</span> hz = delta * <span class="tok-nu">1_000_000_000u128</span> / <span class="tok-ty">u128</span>::from(elapsed_ns);<a class="code-mark" href="#cn-b2">02</a>
-    <span class="tok-ty">u64</span>::try_from(hz).ok()
-}
-
-<span class="tok-cm">/// Converts a delay in nanoseconds to TSC ticks at `freq_hz`.</span>
-<span class="tok-cm">///</span>
-<span class="tok-cm">/// Returns `None` when `freq_hz == 0` or the result exceeds `u64::MAX` ticks.</span>
-<span class="tok-kw">pub fn</span> ns_to_ticks(freq_hz: <span class="tok-ty">u64</span>, delay_ns: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">u64</span>&gt; {
-    <span class="tok-kw">if</span> freq_hz == <span class="tok-nu">0</span> {
-        <span class="tok-kw">return</span> <span class="tok-ty">None</span>;
-    }
-    <span class="tok-kw">let</span> ticks = <span class="tok-ty">u128</span>::from(delay_ns) * <span class="tok-ty">u128</span>::from(freq_hz) / <span class="tok-nu">1_000_000_000</span>;
-    <span class="tok-ty">u64</span>::try_from(ticks).ok()
-}
-...
-<span class="tok-kw">pub fn</span> deadline_from_now(now: <span class="tok-ty">u64</span>, freq_hz: <span class="tok-ty">u64</span>, delay_ns: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">u64</span>&gt; {
-    <span class="tok-kw">let</span> delta = ns_to_ticks(freq_hz, delay_ns)?;
-    now.checked_add(delta)<a class="code-mark" href="#cn-b3">03</a>
-}</code></pre>
-            <ol class="code-notes">
-              <li id="cn-b1">
-                <span class="note-num">01</span>
-                <span><code>None</code> only when the sample carries no information: a zero-length window or a backwards read. A zero tick delta over a real window is <code>Some(0)</code> — a stopped counter is a fact about the hardware, not a failed measurement.</span>
-              </li>
-              <li id="cn-b2">
-                <span class="note-num">02</span>
-                <span>Tick deltas up to 2<sup>63</sup> scale through u128 without overflow; the test pins the exact 9.2&times;10<sup>18</sup> Hz result, so widening the intermediates later cannot silently change behavior.</span>
-              </li>
-              <li id="cn-b3">
-                <span class="note-num">03</span>
-                <span>Only a true u64 saturation returns <code>None</code>. A deadline landing exactly on <code>u64::MAX</code> is representable — <code>deadline_from_now_saturates_only_at_true_overflow</code> pins both edges.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            Two consequences follow from the contracts. First, truncation is biased early:
-            integer division floors the tick count, so an armed deadline lands at or slightly
-            before the exact requested instant — the conservative direction for a scheduler that
-            must not overshoot a time slice. Second, callers never need defensive arithmetic:
-            <code>?</code> propagation is the whole error path, because the functions already
-            exclude every representable-but-meaningless result (zero frequency, sub-tick periods,
-            deadlines past the counter's range).
-          </p>
-        </section>
-
-        <!-- 06 · Key realization II -->
-        <section id="rdtsc-seam">
-          <h2><span class="sec-num">06</span>Realization II: Reading the Counter in Ring 0</h2>
-          <p>
-            The pure math is useless without one honest read of the counter. <code>read_tsc</code>
-            is the smallest unsafe block in <code>kernel/arch</code>: one instruction, two output
-            registers, and an options list that states its entire side-effect contract.<a class="cite" href="#ref-11" aria-label="Reference 11">[11]</a>
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/tsc.rs · lines 87–103</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code><span class="tok-cm">/// Reads the TSC via `rdtsc` (ring 0).</span>
-<span class="tok-kw">#[must_use]</span>
-<span class="tok-kw">pub fn</span> read_tsc() -&gt; <span class="tok-ty">u64</span> {
-    <span class="tok-kw">let</span> lo: <span class="tok-ty">u32</span>;
-    <span class="tok-kw">let</span> hi: <span class="tok-ty">u32</span>;
-    <span class="tok-cm">// SAFETY: `rdtsc` needs no memory operands and no stack; the 64-bit</span>
-    <span class="tok-cm">// counter value arrives split across eax:edx.</span>
-    <span class="tok-kw">unsafe</span> {
-        core::arch::asm!(
-            <span class="tok-st">"rdtsc"</span>,
-            out(<span class="tok-st">"eax"</span>) lo,<a class="code-mark" href="#cn-c1">01</a>
-            out(<span class="tok-st">"edx"</span>) hi,
-            options(nomem, nostack, preserves_flags),<a class="code-mark" href="#cn-c2">02</a>
-        );
-    }
-    (<span class="tok-ty">u64</span>::from(hi) &lt;&lt; <span class="tok-nu">32</span>) | <span class="tok-ty">u64</span>::from(lo)
-}</code></pre>
-            <ol class="code-notes">
-              <li id="cn-c1">
-                <span class="note-num">01</span>
-                <span>The instruction fixes the register split — high half in EDX, low in EAX. It is the same positional-contract class of trap as leaf 0x15, but here the assembler operands pin it in one place by construction.</span>
-              </li>
-              <li id="cn-c2">
-                <span class="note-num">02</span>
-                <span>The options declare exactly what <code>rdtsc</code> does: no memory reads or writes, no stack use, flags preserved. The compiler may schedule freely around it because the state patch really is only eax:edx.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <figure class="margin-figure">
-            <svg viewBox="0 0 200 118" role="img" aria-labelledby="mrg-t mrg-d">
-              <title id="mrg-t">Reassembling the 64-bit counter from EDX and EAX</title>
-              <desc id="mrg-d">Two small registers, EDX holding the high 32 bits and EAX the low 32 bits, merge into one 64-bit value by shifting the high half left 32 and OR-ing the low half.</desc>
-              <rect x="10" y="6" width="120" height="26" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-              <text x="70" y="23" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">EDX · hi 32</text>
-              <rect x="10" y="40" width="120" height="26" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
-              <text x="70" y="57" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">EAX · lo 32</text>
-              <line x1="70" y1="66" x2="70" y2="82" stroke="#141413" stroke-width="1.1" />
-              <rect x="10" y="84" width="180" height="26" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
-              <text x="100" y="101" text-anchor="middle" font-family="monospace" font-size="10" fill="#141413">(hi &lt;&lt; 32) | lo</text>
-            </svg>
-            <figcaption>One shift, one OR — read_tsc's only arithmetic.</figcaption>
-          </figure>
-
-          <p>
-            The <code>TscSource</code> trait wraps that read behind the same seam as
-            <code>CpuIdReader</code> and <code>PortIo</code>: one <code>now()</code> method,
-            <code>NativeTscSource</code> as the ring-0 implementation, and synthetic sources in
-            tests so no timer math ever depends on the host machine's counter.<a class="cite" href="#ref-11" aria-label="Reference 11">[11]</a>
-            The pattern is now consistent across three hardware interfaces — CPUID, port I/O, and
-            the TSC — which means boot code reads the same in tests and in the guest except for
-            the leaf implementations.
-          </p>
-          <p id="cite-12">
-            Boot step 6 consumes the seam immediately: create a <code>NativeTscSource</code>, read
-            <code>t0</code>, read <code>t1</code>, and fail boot with "TSC not monotonic" if
-            <code>t1 &lt; t0</code>; then derive the frequency with
-            <code>tsc_freq_from_features(&amp;features)</code>.<a class="cite" href="#ref-12" aria-label="Reference 12">[12]</a>
-            Two honest observations about those nine lines. The check proves the counter is not
-            running backwards — a frozen counter passes, because <code>t1 == t0</code> is not less
-            than <code>t0</code>. And the derived frequency is computed and dropped: the
-            <code>let _ =</code> binding proves the derivation path executes on real hardware,
-            but nothing stores the value yet, because no timer driver exists to consume it.
-          </p>
-          <p>
-            A frozen TSC would break every TSC-deadline plan: an armed deadline would never fire,
-            and the scheduler's whole model of "now" would stop. The boot proof catches the
-            backwards case now; detecting the frozen case — reading twice with a real reference
-            gap — is exactly the runtime-calibration work listed in the verdict below.
-          </p>
-
-          <aside class="margin-note">
-            <span class="mn-num">M4</span>
-            RDTSC is not a serializing instruction — the SDM's own ordering example wraps it in
-            CPUID fences.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a> The
-            <code>options()</code> list tells the compiler what it may assume, not what the CPU
-            will order; that difference is why Linux needs <code>rdtsc_ordered</code>.
-          </aside>
-        </section>
-
-        <!-- 07 · Key realization III -->
-        <section id="lapic-fallback">
-          <h2><span class="sec-num">07</span>Realization III: The LAPIC Fallback and the Pinned MSR</h2>
-          <p id="cite-13">
-            TSC-deadline mode needs leaf 1 ECX bit 24, and not every part sets it — so
-            <code>tsc.rs</code> also owns the conversion into the classic LAPIC countdown. The
-            registers involved live in <code>apic.rs</code>: the LVT timer register at offset
-            0x320, the initial-count register at 0x380, the divide configuration at 0x3E0, and
-            the divide-by-1 encoding 0xB. Bring-up writes the LVT timer masked — bit 16 set — so
-            the timer is deterministic from reset rather than whatever firmware left behind, and
-            the stub vector 0x20 already has its EOI path.<a class="cite" href="#ref-13" aria-label="Reference 13">[13]</a>
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/tsc.rs · lines 43–57</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code><span class="tok-cm">/// LAPIC timer initial-count for a desired period at a known input frequency.</span>
-<span class="tok-cm">///</span>
-<span class="tok-cm">/// In non-TSC-deadline mode the LAPIC timer counts down from this value at</span>
-<span class="tok-cm">/// `input_hz` (after its divide-down); returns `None` when the period needs</span>
-<span class="tok-cm">/// zero or more than the 32-bit initial-count register can hold.</span>
-<span class="tok-kw">pub fn</span> lapic_initial_count(input_hz: <span class="tok-ty">u64</span>, period_ns: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">u32</span>&gt; {<a class="code-mark" href="#cn-d1">01</a>
-    <span class="tok-kw">if</span> input_hz == <span class="tok-nu">0</span> {
-        <span class="tok-kw">return</span> <span class="tok-ty">None</span>;
-    }
-    <span class="tok-kw">let</span> ticks = <span class="tok-ty">u128</span>::from(period_ns) * <span class="tok-ty">u128</span>::from(input_hz) / <span class="tok-nu">1_000_000_000</span>;
-    <span class="tok-kw">if</span> ticks == <span class="tok-nu">0</span> || ticks &gt; <span class="tok-ty">u128</span>::from(<span class="tok-ty">u32::MAX</span>) {<a class="code-mark" href="#cn-d2">02</a>
-        <span class="tok-kw">return</span> <span class="tok-ty">None</span>;
-    }
-    <span class="tok-ty">Some</span>(ticks <span class="tok-kw">as</span> <span class="tok-ty">u32</span>)
-}</code></pre>
-            <ol class="code-notes">
-              <li id="cn-d1">
-                <span class="note-num">01</span>
-                <span>The 32-bit initial-count register is a hard ceiling: in countdown mode, periods longer than <code>u32::MAX</code> ticks cannot be expressed, and the function says so instead of wrapping.</span>
-              </li>
-              <li id="cn-d2">
-                <span class="note-num">02</span>
-                <span>A period shorter than one tick is rejected, not floored to zero — zero ticks would either never fire or fire immediately, and neither is the delay the caller asked for.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            One subtlety the signature keeps visible: the LAPIC timer counts at its own input
-            frequency after the divide-down, which is <em>not</em> the TSC rate. The
-            <code>input_hz</code> parameter must come from measuring the LAPIC timer itself —
-            runtime work Soliton has not done yet. The fallback is correct-by-construction in its
-            arithmetic and unimplemented at its input, which is the honest way to leave it.
-          </p>
-          <p>
-            In TSC-deadline mode none of this math runs. The arm is one WRMSR to
-            IA32_TSC_DEADLINE — 0x6E0, a per-CPU register, so each core arms its own deadline —
-            and the precision is one TSC tick. Because that address is a magic constant with no
-            CPUID to derive it from, the test <code>deadline_msr_constant_is_0x6e0</code> pins it:
-            if an SDM revision or a typo ever moved the constant, the test fails before a wrong
-            MSR write reaches hardware.<a class="cite" href="#ref-11" aria-label="Reference 11">[11]</a>
-          </p>
-        </section>
-
-        <!-- 08 · Verification & comparison -->
-        <section id="verification">
-          <h2><span class="sec-num">08</span>Verification, and an Honest Comparison</h2>
-          <p>
-            The <code>tsc</code> module carries nine tests, and they are the specification: every
-            contract claimed above is a named assertion, not prose. They run as part of
-            <code>cargo test -p sol-arch</code>, which on 2026-12-05, in this worktree at commit
-            <code>85edc61</code>, passes <strong>81 tests, 0 failed, 0 skipped</strong>. The
-            workload is host unit tests of pure functions over synthetic CPUID leaves; the
-            reproduction is the single command <code>cargo test -p sol-arch</code>. That satisfies
-            the repository's rule (I8) for the claims made here — correctness claims gated by
-            tests — and no timing or latency number appears anywhere in this entry, because none
-            has been measured.<a class="cite" href="#ref-11" aria-label="Reference 11">[11]</a>
+        <!-- 01 · What is to be done -->
+        <section id="does-every-os-start-with-gdt">
+          <h2><span class="sec-num">01</span>Does Every OS Start With the GDT? Separating Universal Jobs from x86-64 Wiring</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            A sharp student looking at early kernel code asks: <em>"Does every operating system in
+            the world start by building a GDT? Or is there something more fundamental underneath?"</em>
+            The answer is liberating: <strong>no, the GDT is strictly an x86-64 historical
+            artifact</strong> — neither RISC-V nor ARM64 has a GDT or a TSS! What <em>is</em>
+            universal across every processor family is a set of five physical jobs a kernel must
+            establish in the first milliseconds after boot:<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
           </p>
 
           <div class="spec-table-wrap">
             <table class="spec-table">
               <thead>
                 <tr>
-                  <th scope="col">Test (kernel/arch/src/tsc.rs)</th>
-                  <th scope="col">What It Pins</th>
+                  <th scope="col">Universal Early-Boot Job</th>
+                  <th scope="col">x86-64 Mechanism (Soliton)</th>
+                  <th scope="col">RISC-V (Sv39/Sv48)</th>
+                  <th scope="col">ARM64 (AArch64)</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td><code>calibrate_hz_3ghz_from_one_second_sample</code></td>
-                  <td>3 GHz from a one-second window; offset start values count only via the delta.</td>
+                  <td><strong>1. Early diagnostic output</strong> (don't boot blind)</td>
+                  <td>COM1 UART 16550 (<code>0x3f8</code>) + GOP framebuffer</td>
+                  <td>SBI console / 16550 MMIO UART</td>
+                  <td>PL011 MMIO UART + GOP</td>
                 </tr>
                 <tr>
-                  <td><code>calibrate_hz_truncates_and_handles_large_deltas</code></td>
-                  <td>Exact truncation cases and the 2<sup>63</sup>-tick u128 overflow guard.</td>
+                  <td><strong>2. Catch CPU faults &amp; IRQs</strong></td>
+                  <td><strong>IDT</strong> (256 16-byte gates via <code>lidt</code>)</td>
+                  <td><code>stvec</code> CSR (single trap handler address)</td>
+                  <td><code>VBAR_EL1</code> (16-slot vector table)</td>
                 </tr>
                 <tr>
-                  <td><code>calibrate_rejects_zero_window_and_backwards_samples</code></td>
-                  <td><code>None</code> for zero windows and backwards reads; <code>Some(0)</code> for a stopped counter over a real window.</td>
+                  <td><strong>3. Privilege state &amp; Ring-0 stack</strong></td>
+                  <td><strong>GDT</strong> (selectors) + <strong>TSS</strong> (<code>RSP0</code>, <code>IST1</code>)</td>
+                  <td><code>sstatus.SPP</code> + <code>sscratch</code> CSR</td>
+                  <td><code>SPSR_EL1</code> + banked <code>SP_EL1</code></td>
                 </tr>
                 <tr>
-                  <td><code>ns_to_ticks_converts_and_rejects_zero_freq_and_overflow</code></td>
-                  <td>Exact tick conversion, zero-frequency rejection, beyond-u64 rejection.</td>
+                  <td><strong>4. Virtual memory &amp; isolation</strong></td>
+                  <td><strong>4-level page tables</strong> rooted in <code>CR3</code></td>
+                  <td>3- or 4-level tables rooted in <code>satp</code></td>
+                  <td><code>TTBR0_EL1</code> (user) &amp; <code>TTBR1_EL1</code> (kernel)</td>
                 </tr>
                 <tr>
-                  <td><code>deadline_from_now_saturates_only_at_true_overflow</code></td>
-                  <td>Deadline at <code>u64::MAX</code> is representable; one tick past is not.</td>
-                </tr>
-                <tr>
-                  <td><code>lapic_initial_count_bounds_to_32_bits</code></td>
-                  <td>Exact counts, over-32-bit and sub-tick periods rejected, zero input frequency rejected.</td>
-                </tr>
-                <tr>
-                  <td><code>tsc_freq_from_ratio_matches_cpuid_leaf_0x15_semantics</code></td>
-                  <td>24 MHz &times; 168 / 2 = 2.016 GHz; unenumerated registers are <code>None</code>.</td>
-                </tr>
-                <tr>
-                  <td><code>tsc_freq_from_features_unpacks_leaf_0x15_register_order</code></td>
-                  <td>The full <code>detect_features</code>-to-frequency path with the register-order regression case.</td>
-                </tr>
-                <tr>
-                  <td><code>deadline_msr_constant_is_0x6e0</code></td>
-                  <td>IA32_TSC_DEADLINE is 0x6E0, full stop.</td>
+                  <td><strong>5. Monotonic time &amp; preemption</strong></td>
+                  <td><strong>TSC</strong> (<code>rdtsc</code>) + <strong>LAPIC</strong> timer (MSR <code>0x6E0</code>)</td>
+                  <td><code>time</code> CSR + <code>stimecmp</code> (Sstc)</td>
+                  <td>Generic Timer (<code>CNTVCT_EL0</code> / <code>CNTP_CVAL</code>)</td>
                 </tr>
               </tbody>
             </table>
           </div>
 
-          <p>
-            The decode side is covered where it lives: <code>cpuid.rs</code>'s
-            <code>tsc_ratio_and_phys_width_decode_when_present</code> pins
-            <code>tsc_ratio() == Some((2, 168, 24_000_000))</code> from synthetic registers, and
-            <code>absent_leaves_decode_as_false_and_none</code> pins the max-leaf gating that
-            keeps undefined-leaf reads out of the picture.<a class="cite" href="#ref-10" aria-label="Reference 10">[10]</a>
-          </p>
-          <p>
-            Now the honest part. Linux measures its TSC frequency against PIT, platform counters,
-            and CPUID, then keeps a watchdog on the result forever; Soliton trusts CPUID leaf 0x15
-            and runs no cross-check. Under QEMU/KVM the leaf-0x15 registers a guest sees come from
-            the host CPU's enumeration or QEMU's CPU model configuration — either way they are
-            configuration, not a measurement this kernel performed. So the verified claim is
-            narrow and worth stating exactly: <em>our unpacking, register-order handling, and
-            conversion arithmetic behave as specified</em>. Calibration accuracy in Hz, timer
-            fire latency, and any comparison against Linux timekeeping are unmeasured, and they
-            stay unmeasured until an HPET- or PIT-anchored measurement exists with a workload and
-            a one-command reproduction on a named machine.
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            Seeing those three columns side by side dissolves half the mystery of OS development.
+            Every kernel — whether xv6 on RISC-V, Linux on ARM64, or Soliton on x86-64 — solves
+            the <strong>exact same five problems</strong> at bring-up. On x86-64, problem #3
+            (privilege levels and kernel trap stacks) happens to be wired through the GDT and TSS
+            because of the 80286→AMD64 lineage we traced in
+            <a href="../04/index.html#p-2-3">Entry 04 (&para;2.3–&para;2.4)</a>. And even on x86-64,
+            Soliton does <strong>not</strong> start with the GDT first! Before touching the GDT,
+            Soliton brings up serial output, checks CPU capabilities with <code>CPUID</code>, and
+            installs the <strong>IDT first</strong> — for a safety reason we will prove in
+            Section 04.
           </p>
         </section>
 
-        <!-- 09 · Tradeoffs -->
-        <section id="tradeoffs">
-          <h2><span class="sec-num">09</span>Tradeoffs We Chose Deliberately</h2>
-          <p>
-            <strong>Enumerated frequency vs measured calibration.</strong> CPUID leaf 0x15 costs
-            one instruction and no hardware programming, and on parts that enumerate a crystal it
-            is exact. It fails closed — <code>None</code> — on parts without the leaf, which
-            includes many AMD processors, and it inherits whatever the hypervisor enumerates.
-            Measured calibration works on everything with any reference clock, but it costs boot
-            time, inherits the reference's error, and must survive live migration, where the
-            hypervisor may rewrite TSC relationships via IA32_TSC_ADJUST.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
-            Choosing enumerated-first with a measured fallback keeps the fast path honest and the
-            slow path designed before it is needed.
+        <!-- 02 · Master Hardware Structure Connection Map -->
+        <section id="connection-map">
+          <h2><span class="sec-num">02</span>The Master Connection Graph: How CPU &amp; Memory Structures Wire Together</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Students often study the GDT, IDT, TSS, page tables, and Local APIC as five separate
+            islands and get lost when they try to debug a real crash. In reality, the CPU chains
+            them together with direct hardware pointers. Study Figure 01 slowly — every arrow is a
+            real lookup performed automatically by silicon circuitry:<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
           </p>
-          <p>
-            <strong>TSC-deadline vs LAPIC initial-count.</strong> Deadline mode arms with one MSR
-            write, needs no divide configuration, offers one-TSC-tick precision, and per-CPU
-            deadline registers mean cores do not contend for timer hardware. The initial-count
-            mode's countdown runs at the LAPIC's input frequency after the divide — slower ticks,
-            coarser precision — and its 32-bit register caps the maximum period: at the LAPIC's
-            own input frequency f, the ceiling is u32::MAX / f seconds by simple arithmetic (at
-            10 MHz, about 429 seconds). What countdown mode buys is periodic operation for free —
-            the register re-arms itself — which a deadline mode never does: every arm is a write.
-            A scheduler that wants periodic quanta and one-shot preemption timeouts will
-            eventually want both modes.
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 356" role="img" aria-labelledby="conn-t conn-d">
+                <title id="conn-t">Master hardware dependency graph connecting CR3/Paging, IDT, GDT, TSS/IST1, LAPIC, TSC, and Syscall MSRs</title>
+                <desc id="conn-d">Central CPU core register strip (IDTR, GDTR, TR, CR3, MSR 0x6E0, STAR/LSTAR) pointing to the exact memory tables they govern: IDTR points to 256-gate IDT, whose gates reference CS selector 0x08 in GDT and IST1 in TSS; GDTR points to 7-entry GDT, whose slot 3-4 points to the 104-byte TSS and slots 5-6 serve sysretq; TSS holds RSP0 and IST1 pointing to the 16 KiB DoubleFaultStack; CR3 points to the 4-level page-table tree translating every virtual address; LAPIC raises vector 0x20/0x50 into the IDT when TSC reaches MSR 0x6E0.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">THE LIVING x86-64 MACHINE · HOW EVERY STRUCTURE POINTS TO ITS NEIGHBOURS</text>
+
+                <!-- Top row: CPU Core Registers -->
+                <rect x="16" y="34" width="648" height="44" fill="#fafaf8" stroke="#141413" stroke-width="1.2" />
+                <text x="28" y="51" font-family="monospace" font-size="9.5" font-weight="600" fill="#62625c">CPU CORE REGISTERS:</text>
+                <text x="172" y="51" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">IDTR</text>
+                <text x="266" y="51" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">GDTR / TR</text>
+                <text x="394" y="51" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">CR3</text>
+                <text x="486" y="51" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">MSR 0x6E0 / STAR</text>
+                <text x="28" y="69" font-family="sans-serif" font-size="10" fill="#62625c">Every pointer lookup below goes through CR3 paging (except CR3 itself, which holds a physical frame address).</text>
+
+                <!-- Vertical arrows down from CPU regs -->
+                <line x1="110" y1="78" x2="110" y2="108" stroke="#27536e" stroke-width="1.2" />
+                <polygon points="110,112 106,105 114,105" fill="#27536e" />
+                <line x1="305" y1="78" x2="305" y2="108" stroke="#27536e" stroke-width="1.2" />
+                <polygon points="305,112 301,105 309,105" fill="#27536e" />
+                <line x1="556" y1="78" x2="556" y2="108" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="556,112 552,105 560,105" fill="#25563b" />
+
+                <!-- Box A: IDT (Entry 08) -->
+                <rect x="16" y="114" width="188" height="92" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="26" y="132" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">IDT (Entry 08)</text>
+                <text x="26" y="149" font-family="sans-serif" font-size="10.5" fill="#141413">256 gates (4,096 bytes)</text>
+                <text x="26" y="165" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Each gate names:</text>
+                <text x="26" y="180" font-family="monospace" font-size="9.5" fill="#27536e">&bull; CS selector (0x08)</text>
+                <text x="26" y="195" font-family="monospace" font-size="9.5" fill="#27536e">&bull; IST index (1 for #DF)</text>
+
+                <!-- Arrow IDT -> GDT (selector 0x08) -->
+                <line x1="204" y1="150" x2="222" y2="150" stroke="#141413" stroke-width="1.1" />
+                <polygon points="226,150 220,146 220,154" fill="#141413" />
+
+                <!-- Box B: GDT (Entry 06) -->
+                <rect x="228" y="114" width="196" height="92" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="238" y="132" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">GDT (Entry 06)</text>
+                <text x="238" y="149" font-family="sans-serif" font-size="10.5" fill="#141413">7 slots (64 bytes, per-CPU)</text>
+                <text x="238" y="165" font-family="monospace" font-size="9.5" fill="#141413">0x08/0x10: Ring 0 CS/DS</text>
+                <text x="238" y="180" font-family="monospace" font-size="9.5" fill="#25563b">0x18 (2 slots): TSS desc</text>
+                <text x="238" y="195" font-family="monospace" font-size="9.5" fill="#5e4b27">0x28/0x30: Ring 3 CS/SS</text>
+
+                <!-- Box C: 4-Level Page Tables (Entry 07) -->
+                <rect x="448" y="114" width="216" height="92" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="458" y="132" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">4-LEVEL PAGING (Entry 07)</text>
+                <text x="458" y="149" font-family="monospace" font-size="9.5" fill="#141413">PML4 &rarr; PDPT &rarr; PD &rarr; PT</text>
+                <text x="458" y="166" font-family="sans-serif" font-size="10.5" fill="#3b3b38">Translates every VA to PA;</text>
+                <text x="458" y="182" font-family="sans-serif" font-size="10.5" fill="#3b3b38">enforces R/W, USER, NX;</text>
+                <text x="458" y="198" font-family="sans-serif" font-size="10.5" fill="#25563b">bad access raises #PF &rarr; IDT</text>
+
+                <!-- Arrow GDT -> TSS -->
+                <line x1="326" y1="206" x2="326" y2="236" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="326,240 322,233 330,233" fill="#25563b" />
+
+                <!-- Box D: LAPIC + TSC (Entry 09) -->
+                <rect x="16" y="242" width="188" height="86" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="26" y="260" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">TSC &amp; LAPIC (Entry 09)</text>
+                <text x="26" y="277" font-family="sans-serif" font-size="10.5" fill="#141413">TSC counts cycles; LAPIC</text>
+                <text x="26" y="292" font-family="sans-serif" font-size="10.5" fill="#141413">mapped via HHDM 0xfee00000.</text>
+                <text x="26" y="310" font-family="monospace" font-size="9.5" fill="#5e4b27">Fires vector 0x20 / 0x50 &uarr;</text>
+
+                <!-- Arrow LAPIC -> IDT -->
+                <line x1="110" y1="242" x2="110" y2="212" stroke="#5e4b27" stroke-width="1.2" />
+                <polygon points="110,208 106,215 114,215" fill="#5e4b27" />
+
+                <!-- Box E: TSS + IST1 Stack (Entry 06) -->
+                <rect x="228" y="242" width="204" height="86" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <text x="238" y="260" font-family="monospace" font-size="10" font-weight="600" fill="#141413">TSS (104 B) &amp; STACKS</text>
+                <text x="238" y="277" font-family="monospace" font-size="9.5" fill="#27536e">RSP0 &rarr; Ring 3&rarr;0 kernel stack</text>
+                <text x="238" y="294" font-family="monospace" font-size="9.5" fill="#25563b">IST1 &rarr; 16 KiB #DF stack</text>
+                <text x="238" y="312" font-family="sans-serif" font-size="10" fill="#62625c">Selected by TR + IDT gate IST</text>
+
+                <!-- Arrow IDT IST -> TSS -->
+                <line x1="204" y1="192" x2="226" y2="262" stroke="#27536e" stroke-width="1" stroke-dasharray="3 2" />
+
+                <!-- Box F: Syscall & Serial -->
+                <rect x="448" y="242" width="216" height="86" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="458" y="260" font-family="monospace" font-size="10" font-weight="600" fill="#141413">SYSCALL &amp; COM1 SERIAL</text>
+                <text x="458" y="277" font-family="sans-serif" font-size="10.5" fill="#141413"><tspan font-family="monospace">STAR</tspan> names GDT 0x08 &amp; 0x28.</text>
+                <text x="458" y="293" font-family="sans-serif" font-size="10.5" fill="#141413"><tspan font-family="monospace">LSTAR</tspan> jumps to Rust entry.</text>
+                <text x="458" y="311" font-family="sans-serif" font-size="10" fill="#62625c">COM1 (0x3f8) logs every step.</text>
+
+                <text x="16" y="348" font-family="sans-serif" font-size="10" fill="#62625c">Tight coupling: IDT gates depend on a valid GDT CS (0x08), and #DF depends on TSS.IST1 to avoid triple faults.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> The master connection map of x86-64 kernel architecture.
+              Entries 06, 07, 08, and 09 each build one boxed module in this diagram.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · Three concrete walkthroughs across the graph -->
+        <section id="three-walks">
+          <h2><span class="sec-num">03</span>Three Concrete Scenarios: Watching the Structures Work Together</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Static diagrams become unforgettable once you trace real events moving through them.
+            Follow three everyday hardware events step by step:
           </p>
-          <p>
-            <strong>Monotonicity-checked but not yet invariant-aware.</strong> The boot proof
-            rejects counters that run backwards; it does not consult CPUID leaf 0x80000007 EDX
-            bit 8, the invariant-TSC bit that Linux and FreeBSD both gate on before trusting the
-            counter's rate.<a class="cite" href="#ref-6" aria-label="Reference 6">[6]</a>
-            On a variable-frequency TSC every conversion in this entry computes the wrong number
-            silently, and on a counter that stops in deep C-states, deadlines quietly never fire.
-            The gap is named, tested-around for now by our QEMU target, and first in the verdict's
-            list.
+
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            <strong>Scenario A — A Ring-3 program reads an unmapped pointer (Page Fault
+            <code>#PF</code>):</strong> (1) The CPU feeds the virtual address into the
+            <a class="term" href="#mn-1" id="t-mn-1">MMU</a>, starting at the physical table in
+            <code>CR3</code>; (2) the 4-level walk hits an entry with <code>PRESENT = 0</code>;
+            (3) hardware writes the offending virtual address into <code>CR2</code> and raises
+            exception vector <code>14</code>; (4) the CPU reads gate <code>14</code> out of the
+            <strong>IDT</strong>, validates its code selector <code>0x08</code> against the
+            <strong>GDT</strong> (switching CPL from 3 to 0!), reads the kernel stack pointer
+            <code>RSP0</code> out of the <strong>TSS</strong>, pushes the interrupted Ring-3
+            <code>SS, RSP, RFLAGS, CS, RIP</code> plus a hardware error code onto that kernel stack,
+            and jumps straight into Soliton's naked stub <code>exc_pf_14</code>!
+          </p>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>MMU (Memory Management Unit)</strong> — hardware
+            inside the CPU core (backed by the TLB cache) that translates every virtual address to
+            a physical RAM frame using <code>CR3</code>'s page tables.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term MMU">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-3-3">
+            <a class="p-num" href="#p-3-3" aria-label="Link to paragraph 3.3">&para;3.3</a>
+            <strong>Scenario B — A kernel stack overflows in Ring 0 (Double Fault
+            <code>#DF</code>):</strong> Suppose a buggy recursive Ring-0 function runs past the
+            bottom of its stack onto an unmapped guard page. The CPU tries to push a
+            <code>#PF</code> frame onto <code>RSP</code> — which itself faults because
+            <code>RSP</code> is unmapped! Fault-while-delivering-fault escalates to
+            <strong>Double Fault (<code>#DF</code>, vector 8)</strong>. Hardware reads IDT gate 8,
+            sees <code>IST = 1</code>, looks up slot <code>IST1</code> inside the
+            <strong>TSS</strong>, swaps <code>RSP</code> onto our pristine 16 KiB
+            <code>DOUBLE_FAULT_STACK</code>, and lands cleanly in our fatal reporter instead of
+            executing a silent
+            <a class="term is-long" href="#g-triple-fault" id="t-g-triple-fault">triple fault</a>
+            reboot!
+          </p>
+
+          <p id="p-3-4">
+            <a class="p-num" href="#p-3-4" aria-label="Link to paragraph 3.4">&para;3.4</a>
+            <strong>Scenario C — A timer deadline fires during scheduling:</strong> The kernel
+            converts a nanosecond slice into TSC ticks, writes the target tick to
+            <code>IA32_TSC_DEADLINE</code> (MSR <code>0x6E0</code>), and resumes user code. When the
+            CPU's 64-bit TSC reaches that deadline, the core's on-chip <strong>Local APIC</strong>
+            injects vector <code>0x20</code> into the <strong>IDT</strong>, enters Ring 0,
+            acknowledges the interrupt via the LAPIC's End-Of-Interrupt (EOI) MMIO register (mapped
+            through Limine's HHDM), and hands control to the scheduler.
           </p>
         </section>
 
-        <!-- 10 · Sufficient or more? -->
-        <section id="sufficient">
-          <h2><span class="sec-num">10</span>Sufficient or More?</h2>
-          <p>
-            For M1.2's scope — reading the counter, deriving its frequency safely, and owning the
-            deadline arithmetic — the work is done and tested: nine tests pin the contracts, the
-            register-order regression is pinned by name, boot proves a backwards counter fails
-            fast, and the MSR constant cannot drift. It is not best-in-class yet. The distance,
-            concretely:
+        <!-- 04 · Why exact initialization order matters (Soliton's main.rs) -->
+        <section id="boot-order">
+          <h2><span class="sec-num">04</span>Why Initialization Order Is Load-Bearing: Soliton's Real <code>main.rs</code></h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Because these structures point into one another, initializing them in the wrong order
+            causes silent resets or uncatchable bugs. Look at one subtle ordering decision that
+            catches almost every first-time OS writer: <strong>should you load the GDT first or the
+            IDT first?</strong>
+          </p>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            Many hobby tutorials load the GDT first. Soliton deliberately loads the
+            <strong>IDT BEFORE the GDT swap</strong>.<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+            Why does that work, and why is it strictly better? First, <code>lidt</code> only writes
+            a 10-byte base/limit pointer into <code>IDTR</code>; it does not reload any segment
+            registers. Second, Limine's temporary GDT already places 64-bit kernel code at selector
+            <code>0x08</code> (the exact same selector our IDT gates use!). Therefore, once our IDT
+            is installed in Step 2, <em>any</em> mistake inside Step 3's GDT/TSS/<code>retfq</code>
+            surgery immediately traps into our own exception handler, prints the exact vector number
+            and error code on COM1 serial, and exits QEMU with code <code>35</code> — instead of
+            vanishing into a silent triple fault!
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 236" role="img" aria-labelledby="bootseq-t bootseq-d">
+                <title id="bootseq-t">Soliton exact boot initialization order in kernel/arch/src/main.rs</title>
+                <desc id="bootseq-d">Seven ordered steps from kernel/arch/src/main.rs with their exact COM1 serial markers: 0 Serial + GOP banner (M0 ok); 1 CPUID check (arch: cpuid ok); 2 IDT loaded FIRST (arch: idt ok); 3 GDT + CS far-return + TSS (arch: gdt+cs+tr ok); 4 LAPIC via HHDM + 8-core SMP wake (arch: lapic ok); 5 Per-CPU GS + swapgs arming (arch: percpu gs ok); 6 TSC monotonicity + Syscall MSRs (arch: syscall interface ok -> M1 arch ok).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">EXACT BRING-UP ORDER · kernel/arch/src/main.rs (VERIFIED ON HEAD 324afb4)</text>
+
+                <!-- Step 0 -->
+                <rect x="16" y="36" width="150" height="72" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="24" y="53" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">0 · SERIAL + GOP</text>
+                <text x="24" y="69" font-family="sans-serif" font-size="10.5" fill="#141413">Eyes &amp; voice first</text>
+                <text x="24" y="84" font-family="sans-serif" font-size="10" fill="#62625c">UART 0x3f8 + FB</text>
+                <text x="24" y="99" font-family="monospace" font-size="9" fill="#5e4b27">"M0 ok"</text>
+
+                <line x1="166" y1="72" x2="180" y2="72" stroke="#141413" stroke-width="1.1" />
+                <polygon points="184,72 178,68 178,76" fill="#141413" />
+
+                <!-- Step 1 -->
+                <rect x="186" y="36" width="142" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="194" y="53" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">1 · CPUID CHECK</text>
+                <text x="194" y="69" font-family="sans-serif" font-size="10.5" fill="#141413">Verify APIC + LM</text>
+                <text x="194" y="84" font-family="sans-serif" font-size="10" fill="#62625c">Fail early if absent</text>
+                <text x="194" y="99" font-family="monospace" font-size="9" fill="#3b3b38">"arch: cpuid ok"</text>
+
+                <line x1="328" y1="72" x2="342" y2="72" stroke="#141413" stroke-width="1.1" />
+                <polygon points="346,72 340,68 340,76" fill="#141413" />
+
+                <!-- Step 2 (Highlighted: IDT BEFORE GDT) -->
+                <rect x="348" y="36" width="150" height="72" fill="#ebf2f6" stroke="#27536e" stroke-width="1.4" />
+                <text x="356" y="53" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">2 · IDT FIRST!</text>
+                <text x="356" y="69" font-family="sans-serif" font-size="10.5" fill="#141413">256 gates armed</text>
+                <text x="356" y="84" font-family="sans-serif" font-size="10" fill="#27536e">Catches GDT bugs</text>
+                <text x="356" y="99" font-family="monospace" font-size="9" fill="#27536e">"arch: idt ok"</text>
+
+                <line x1="498" y1="72" x2="512" y2="72" stroke="#141413" stroke-width="1.1" />
+                <polygon points="516,72 510,68 510,76" fill="#141413" />
+
+                <!-- Step 3 -->
+                <rect x="518" y="36" width="146" height="72" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="526" y="53" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">3 · GDT + TSS</text>
+                <text x="526" y="69" font-family="sans-serif" font-size="10.5" fill="#141413">lgdt, retfq, ltr</text>
+                <text x="526" y="84" font-family="sans-serif" font-size="10" fill="#27536e">IST1 #DF stack</text>
+                <text x="526" y="99" font-family="monospace" font-size="9" fill="#27536e">"arch: gdt+cs+tr ok"</text>
+
+                <!-- Connector down -->
+                <line x1="591" y1="108" x2="591" y2="132" stroke="#141413" stroke-width="1.1" />
+                <polygon points="591,136 587,129 595,129" fill="#141413" />
+
+                <!-- Row 2 right to left: Step 4, 5, 6, 7 -->
+                <rect x="464" y="138" width="200" height="72" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="474" y="155" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">4 · LAPIC + SMP APs</text>
+                <text x="474" y="171" font-family="sans-serif" font-size="10.5" fill="#141413">Map 0xfee00000 via HHDM,</text>
+                <text x="474" y="186" font-family="sans-serif" font-size="10.5" fill="#141413">wake parked APs (up to 8)</text>
+                <text x="474" y="201" font-family="monospace" font-size="9" fill="#25563b">"arch: lapic ok"</text>
+
+                <line x1="464" y1="174" x2="446" y2="174" stroke="#141413" stroke-width="1.1" />
+                <polygon points="442,174 448,170 448,178" fill="#141413" />
+
+                <rect x="240" y="138" width="200" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="250" y="155" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">5 · PER-CPU GS + TSC</text>
+                <text x="250" y="171" font-family="sans-serif" font-size="10.5" fill="#141413">GS_BASE &amp; swapgs pair,</text>
+                <text x="250" y="186" font-family="sans-serif" font-size="10.5" fill="#141413">check rdtsc + CPUID 0x15</text>
+                <text x="250" y="201" font-family="monospace" font-size="9" fill="#3b3b38">"arch: percpu gs ok"</text>
+
+                <line x1="240" y1="174" x2="222" y2="174" stroke="#141413" stroke-width="1.1" />
+                <polygon points="218,174 224,170 224,178" fill="#141413" />
+
+                <rect x="16" y="138" width="200" height="72" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="26" y="155" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">6 · SYSCALL + CORE + GUEST</text>
+                <text x="26" y="171" font-family="sans-serif" font-size="10.5" fill="#141413">STAR/LSTAR/NXE/SMEP/SMAP,</text>
+                <text x="26" y="186" font-family="sans-serif" font-size="10.5" fill="#141413">then abi, core &amp; Ring 3</text>
+                <text x="26" y="201" font-family="monospace" font-size="9" fill="#25563b">"M1 arch ok" &rarr; "M1 boots ok"</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> The exact dependency-respecting boot order in
+              <code>kernel/arch/src/main.rs</code>. Every milestone prints a deterministic COM1
+              marker so any failure immediately pinpoints which step broke.
+            </figcaption>
+          </figure>
+
+          <p id="p-4-3">
+            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
+            Here is the actual Rust code executing Steps 1 through 3 inside
+            <code>kernel/arch/src/main.rs</code> — notice how short, linear, and transparent the
+            real kernel entry becomes once every hardware mechanism is cleanly modularized:
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/main.rs · lines 191–236 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code>    <span class="tok-kw">fn</span> bring_up_m1_arch(serial: &amp;<span class="tok-kw">mut</span> <span class="tok-ty">Uart16550</span>&lt;<span class="tok-ty">X86PortRange</span>&gt;) -&gt; <span class="tok-ty">Result</span>&lt;<span class="tok-ty">u32</span>, &amp;<span class="tok-st">'static</span> <span class="tok-ty">str</span>&gt; {
+        <span class="tok-kw">let mut</span> cpu = <span class="tok-ty">NativeCpuId</span>;
+        <span class="tok-kw">let</span> features = detect_features(&amp;<span class="tok-kw">mut</span> cpu);<a class="code-mark" href="#cn-m1">01</a>
+        <span class="tok-kw">if</span> !features.has_apic() { <span class="tok-kw">return</span> <span class="tok-ty">Err</span>(<span class="tok-st">"no on-chip local APIC"</span>); }
+        <span class="tok-kw">if</span> !features.is_long_mode() { <span class="tok-kw">return</span> <span class="tok-ty">Err</span>(<span class="tok-st">"long mode unsupported"</span>); }
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: cpuid ok (apic, long mode)"</span>);
+
+        <span class="tok-cm">// 2. IDT FIRST: any fault during the GDT/TSS swap lands in our handler.</span>
+        <span class="tok-kw">unsafe</span> { idt::load_idt(); }<a class="code-mark" href="#cn-m2">02</a>
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: idt ok"</span>);
+
+        <span class="tok-cm">// 3. GDT/TSS: our own selectors and the IST1 #DF stack.</span>
+        <span class="tok-kw">unsafe</span> { gdt::arm_bsp_tables(); }<a class="code-mark" href="#cn-m3">03</a>
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: tables armed"</span>);
+        <span class="tok-kw">unsafe</span> { gdt::lgdt_kernel(); }
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: lgdt ok"</span>);
+        <span class="tok-kw">unsafe</span> { gdt::reload_cs_and_load_data_selectors(); }
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: cs+data ok"</span>);
+        <span class="tok-kw">unsafe</span> { gdt::load_task_register(); }
+        <span class="tok-kw">let</span> _ = writeln!(serial, <span class="tok-st">"arch: gdt+cs+tr ok"</span>);</code></pre>
+            <ol class="code-notes">
+              <li id="cn-m1">
+                <span class="note-num">01</span>
+                <span>Before poking any Local APIC register, ask the CPU via <code>CPUID</code> whether an on-chip APIC and long mode are actually present — failing cleanly with a readable message instead of faulting blindly.</span>
+              </li>
+              <li id="cn-m2">
+                <span class="note-num">02</span>
+                <span>Loading the IDT <em>before</em> touching the GDT means a malformed descriptor or broken far-return in Step 3 produces a named vector on serial and QEMU exit <code>35</code> instead of a silent reset.</span>
+              </li>
+              <li id="cn-m3">
+                <span class="note-num">03</span>
+                <span>Splitting the GDT bring-up into four tiny steps with a serial marker after each means even a catastrophic hardware bug immediately narrows down to a single 5-line function.</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 05 · Verification & readiness for Entries 06–09 -->
+        <section id="ready-for-arch">
+          <h2><span class="sec-num">05</span>How We Check This Architecture Map — and Entering the Real Code</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Notice how every single marker printed by <code>bring_up_m1_arch()</code> acts as a
+            live runtime proof of Figure 01: when QEMU boots Soliton, watching COM1 emit
+            <code>arch: cpuid ok</code> &rarr; <code>arch: idt ok</code> &rarr;
+            <code>arch: gdt+cs+tr ok</code> &rarr; <code>arch: lapic ok</code> &rarr;
+            <code>arch: percpu gs ok</code> &rarr; <code>arch: syscall interface ok</code> &rarr;
+            <code>M1 arch ok</code> confirms that every hardware structure is wired, mapped, and
+            live on real virtualized x86-64 silicon.<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            You now possess the complete conceptual blueprint that earlier tutorials skipped. From
+            this point forward, we build each of the four core <code>kernel/arch</code> structures
+            one focused entry at a time — moving gently from a toy mental model to real,
+            byte-verified Soliton Rust code:
           </p>
           <ul>
-            <li>
-              <strong>An invariant-TSC gate.</strong> Read leaf 0x80000007 EDX bit 8 and refuse to
-              trust the counter's rate — or demote to measured calibration — when it is absent,
-              the way Linux and FreeBSD do.<a class="cite" href="#ref-6" aria-label="Reference 6">[6]</a>
-            </li>
-            <li>
-              <strong>A reference-anchored cross-check.</strong> Calibrate against HPET or the PIT
-              at runtime and compare with the CPUID-derived Hz, closing the loop Linux keeps open
-              with its watchdogs.<a class="cite" href="#ref-5" aria-label="Reference 5">[5]</a>
-            </li>
-            <li>
-              <strong>The timer driver itself.</strong> A per-CPU TSC-deadline driver on top of
-              the LAPIC bring-up and Part 3's vector 0x20 stub — including consuming the frequency
-              boot step 6 currently computes and drops, and an initial-count path for parts
-              without deadline mode.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
-            </li>
-            <li>
-              <strong>Migration awareness.</strong> Handling IA32_TSC_ADJUST and hypervisor TSC
-              scaling so deadlines survive live migration rather than firing at a pre-migration
-              "now".<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
-            </li>
-            <li>
-              <strong>Measured budgets.</strong> Timer arm-to-fire latency and scheduling jitter,
-              against Linux on the same machine with a stated workload and reproduction — the only
-              kind of number the repository's rules allow to gate a merge.<a class="cite" href="#ref-11" aria-label="Reference 11">[11]</a>
-            </li>
+            <li><a href="../06/index.html"><strong>Entry 06</strong></a> — GDT, TSS, and the IST1 double-fault safety net (<code>kernel/arch/src/gdt.rs</code>)</li>
+            <li><a href="../07/index.html"><strong>Entry 07</strong></a> — Virtual memory and four-level paging (<code>kernel/arch/src/paging.rs</code>)</li>
+            <li><a href="../08/index.html"><strong>Entry 08</strong></a> — Interrupts, exceptions, and naked entry stubs (<code>kernel/arch/src/idt.rs</code>)</li>
+            <li><a href="../09/index.html"><strong>Entry 09</strong></a> — Hardware timekeeping: TSC, CPUID Leaf 0x15, and deadline math (<code>tsc.rs</code> &amp; <code>cpuid.rs</code>)</li>
           </ul>
-          <p>
-            That closes the four-part <code>kernel/arch</code> arc: Part 1 built the segment
-            selectors, Part 2 the page tables, Part 3 the interrupt gates, and this entry gave the
-            kernel a clock. The arch layer can now say "now" and mean it; making the scheduler
-            agree is the next milestone's work, tracked on the milestones page.
-          </p>
         </section>
 
-        <!-- 11 · References -->
+        <!-- 06 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">06</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-triple-fault">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Triple Fault</strong> — The x86-64 processor handles exceptions in a
+                three-stage escalation ladder. Stage 1: a normal exception fires (such as a Page
+                Fault <code>#PF</code> or General Protection Fault <code>#GP</code>). Stage 2: if
+                another contributory exception occurs <em>while the CPU is still trying to deliver
+                Stage 1</em> (for example, the <code>#PF</code> handler's IDT gate is invalid, or
+                the kernel stack pointer <code>RSP</code> points to unmapped RAM so the CPU cannot
+                push the exception frame), the CPU escalates to a <strong>Double Fault
+                (<code>#DF</code>, vector 8)</strong>. Stage 3: if delivering <code>#DF</code>
+                <em>also</em> faults, the CPU enters Shutdown state — which motherboard chipsets
+                and hypervisors immediately turn into a hard machine reset with zero log output.
+                Giving vector 8 its own dedicated, always-mapped <code>IST1</code> emergency stack
+                in the TSS breaks that escalation chain before Stage 3 can ever happen.
+                <a class="ref-back" href="#t-g-triple-fault" aria-label="Return to term triple fault">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 07 · References -->
         <section id="references">
-          <h2><span class="sec-num">11</span>References</h2>
+          <h2><span class="sec-num">07</span>References &amp; Further Study</h2>
           <ol class="ref-list">
             <li id="ref-1">
               <span class="ref-id">[1]</span>
-              <span>
-                Intel 64 and IA-32 Architectures Software Developer's Manual, Vol. 3B &sect;17.15,
-                "Time-Stamp Counter" (rdtsc register split, non-serializing behavior, invariant TSC).
-                <a href="https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html">intel.com/sdm</a>.
-                <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a>
-              </span>
+              <span>Russ Cox, Frans Kaashoek &amp; Robert Morris (MIT PDOS), <em>xv6: a simple, Unix-like teaching operating system</em> (RISC-V book, Ch. 3–4) vs xv6-x86 — illustrating universal OS duties across CPU architectures. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
             </li>
             <li id="ref-2">
               <span class="ref-id">[2]</span>
-              <span>
-                Intel SDM, Vol. 3A &sect;11.5.4, "TSC-Deadline Mode" (absolute deadline MSR,
-                arming, cancellation, leaf 1 ECX bit 24).
-                <a href="https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html">intel.com/sdm</a>.
-                <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a>
-              </span>
+              <span>Intel SDM Vol. 3A Ch. 3 (Segmentation), Ch. 4 (Paging), Ch. 6 (Interrupt and Exception Handling), Ch. 7 (Task Management), and Ch. 11 (APIC) — primary specification for Figure 01. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
             </li>
             <li id="ref-3">
               <span class="ref-id">[3]</span>
-              <span>
-                Intel SDM, Vol. 4, Model-Specific Register list — IA32_TSC_DEADLINE (0x6E0) and
-                IA32_TSC_ADJUST (0x3B).
-                <a href="https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html">intel.com/sdm</a>.
-                <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a>
-              </span>
+              <span>Soliton kernel boot choreography, <code>kernel/arch/src/main.rs</code> (lines 191–302) — exact verified initialization sequence and IDT-before-GDT invariant. <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
             </li>
             <li id="ref-4">
               <span class="ref-id">[4]</span>
-              <span>
-                Soliton, <code>kernel/arch/src/idt.rs</code> — stub LAPIC timer vector 0x20 beside
-                the 32 exception gates; series Part 3,
-                <a href="../04/index.html">Entry 04</a> ("Interrupts Before Trouble").
-                <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-5">
-              <span class="ref-id">[5]</span>
-              <span>
-                Linux, <code>arch/x86/kernel/tsc.c</code> — <code>tsc_init</code>,
-                <code>native_calibrate_tsc</code>, <code>clocksource_tsc</code> (rating 300),
-                <code>mark_tsc_unstable</code>, <code>set_cyc2ns_scale</code>.
-                <a href="https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/kernel/tsc.c">git.kernel.org</a>.
-                <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-6">
-              <span class="ref-id">[6]</span>
-              <span>
-                AMD64 Architecture Programmer's Manual, Vol. 3, General-Purpose and System
-                Instructions (order 24594) — invariant TSC (CPUID Fn8000_0007 EDX bit 8) and RDPRU.
-                <a href="https://developer.amd.com/resources/developer-guides-manuals/">developer.amd.com</a>.
-                <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-7">
-              <span class="ref-id">[7]</span>
-              <span>
-                FreeBSD, <code>sys/x86/x86/tsc.c</code> — <code>tsc_timecounter</code> registration
-                and invariant-TSC gating.
-                <a href="https://github.com/freebsd/freebsd-src/blob/main/sys/x86/x86/tsc.c">github.com/freebsd/freebsd-src</a>.
-                <a class="ref-back" href="#cite-7" aria-label="Return to citation 7">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-8">
-              <span class="ref-id">[8]</span>
-              <span>
-                xv6-public, <code>timer.c</code> (PIT periodic ticks) and <code>lapic.c</code>
-                (<code>lapictimerinit</code>) — the pre-TSC contrast.
-                <a href="https://github.com/mit-pdos/xv6-public">github.com/mit-pdos/xv6-public</a>.
-                <a class="ref-back" href="#cite-8" aria-label="Return to citation 8">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-9">
-              <span class="ref-id">[9]</span>
-              <span>
-                Intel SDM, Vol. 2A, CPUID instruction reference — leaf 0x15, "Time Stamp Counter
-                and Nominal Core Crystal Clock Information" (EAX denominator, EBX numerator,
-                ECX crystal Hz).
-                <a href="https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html">intel.com/sdm</a>.
-                <a class="ref-back" href="#cite-9" aria-label="Return to citation 9">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-10">
-              <span class="ref-id">[10]</span>
-              <span>
-                Soliton, <code>kernel/arch/src/cpuid.rs</code> — <code>CPUID_TSC_RATIO_LEAF</code>
-                (line 15), <code>FeatureSet::tsc_ratio</code> register-order contract
-                (lines 111–114), decode (lines 178–183).
-                <a class="ref-back" href="#cite-10" aria-label="Return to citation 10">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-11">
-              <span class="ref-id">[11]</span>
-              <span>
-                Soliton, <code>kernel/arch/src/tsc.rs</code> (287 lines) — commits
-                <code>d72d556</code> ("feat(arch): TSC reading + TSC-deadline calibration math")
-                and <code>85edc61</code> ("fix(arch): pass CPUID leaf 0x15 crystal/numer/denom in
-                right order", 81 tests passing at commit time).
-                <a class="ref-back" href="#cite-11" aria-label="Return to citation 11">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-12">
-              <span class="ref-id">[12]</span>
-              <span>
-                Soliton, <code>kernel/arch/src/main.rs</code> lines 231–239 — boot step 6:
-                monotonicity proof and frequency derivation.
-                <a class="ref-back" href="#cite-12" aria-label="Return to citation 12">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-13">
-              <span class="ref-id">[13]</span>
-              <span>
-                Soliton, <code>kernel/arch/src/apic.rs</code> — <code>REG_LVT_TIMER</code> 0x320,
-                <code>REG_TIMER_INITIAL_COUNT</code> 0x380, <code>REG_TIMER_DIVIDE</code> 0x3E0,
-                <code>LAPIC_TIMER_VECTOR</code> 0x20, masked timer in <code>enable()</code>.
-                <a class="ref-back" href="#cite-13" aria-label="Return to citation 13">&hookleftarrow;</a>
-              </span>
+              <span>Soliton guest boot runner, <code>tools/scripts/vm.py</code> and <code>tools/scripts/verify.py</code> — automated QEMU/KVM verification of the COM1 marker ladder through <code>M1 boots ok</code>. <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
             </li>
           </ol>
         </section>
 
         <nav class="post-pager" aria-label="Entry navigation">
           <a class="pager-link" href="../04/index.html">
-            <span class="pager-dir">&larr; Part 3 · Interrupts Before Trouble</span>
-            <span class="pager-title">Entry 04 · The IDT</span>
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">04 — x86-64 Foundations, Part 1: Reset to Long Mode</span>
           </a>
-          <a class="pager-link is-next" href="../milestones/index.html">
-            <span class="pager-dir">Progress &rarr;</span>
-            <span class="pager-title">Milestones &amp; Visual Timeline</span>
+          <a class="pager-link is-next" href="../06/index.html">
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">06 — The GDT, TSS, and Double-Fault Safety Net (gdt.rs)</span>
           </a>
         </nav>
       </article>
 
-      <aside class="toc-rail" aria-label="Article contents">
+      <aside class="toc-rail" aria-label="Table of contents">
         <p class="toc-title">Contents</p>
         <ol class="toc-list">
-          <li><a href="#mandate"><span class="toc-n">01</span><span>The Mandate</span></a></li>
-          <li><a href="#state-of-art"><span class="toc-n">02</span><span>How Others Read TSC</span></a></li>
-          <li><a href="#design"><span class="toc-n">03</span><span>The Design We Chose</span></a></li>
-          <li><a href="#register-order"><span class="toc-n">04</span><span>Register-Order Trap</span></a></li>
-          <li><a href="#pure-math"><span class="toc-n">05</span><span>Pure-Function Math</span></a></li>
-          <li><a href="#rdtsc-seam"><span class="toc-n">06</span><span>rdtsc in Ring 0</span></a></li>
-          <li><a href="#lapic-fallback"><span class="toc-n">07</span><span>LAPIC Fallback</span></a></li>
-          <li><a href="#verification"><span class="toc-n">08</span><span>Verification &amp; Honesty</span></a></li>
-          <li><a href="#tradeoffs"><span class="toc-n">09</span><span>Tradeoffs</span></a></li>
-          <li><a href="#sufficient"><span class="toc-n">10</span><span>Sufficient or More?</span></a></li>
-          <li><a href="#references"><span class="toc-n">11</span><span>References</span></a></li>
+          <li><a href="#does-every-os-start-with-gdt"><span class="toc-n">01</span>Why x86-64 vs RISC-V/ARM?</a></li>
+          <li><a href="#connection-map"><span class="toc-n">02</span>Master Connection Graph</a></li>
+          <li><a href="#three-walks"><span class="toc-n">03</span>Three Hardware Scenarios</a></li>
+          <li><a href="#boot-order"><span class="toc-n">04</span>Soliton's Boot Order</a></li>
+          <li><a href="#ready-for-arch"><span class="toc-n">05</span>Verification &amp; Next Steps</a></li>
+          <li><a href="#glossary"><span class="toc-n">06</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">07</span>References</a></li>
         </ol>
         <div class="toc-foot">
-          <a href="#main">&uarr; Top of page</a>
+          <a href="../index.html">&larr; All entries</a>
         </div>
       </aside>
     </div>
@@ -1008,7 +557,7 @@
 
   <footer class="site-footer">
     <div class="shell footer-inner">
-      <span>Soliton OS · Entry 05</span>
+      <span>Soliton OS · Entry 05 · x86-64 Foundations Part 2</span>
       <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
     </div>
   </footer>

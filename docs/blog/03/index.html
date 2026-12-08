@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>03 — Canonical Bits: Four-Level Paging as Host-Testable Pure Logic · Soliton Journal</title>
+  <title>03 — Building the Workshop: Toolchain, Cross-Compilation, QEMU, and Verification Tiers · Soliton Journal</title>
   <link rel="stylesheet" href="../css/style.css" />
 </head>
 <body>
@@ -32,21 +32,21 @@
   <main id="main" class="shell article-wrap">
     <div class="breadcrumb">
       <a href="../index.html">&larr; Back to Index</a>
-      <span>Entry 03 · kernel/arch Part 2</span>
+      <span>Entry 03 · M0.1–M0.5 Workshop &amp; Verification</span>
     </div>
 
     <header class="article-header">
-      <p class="eyebrow">Entry № 03 · kernel/arch — Part 2 of 4</p>
-      <h1>Canonical Bits: Four-Level Paging as Host-Testable Pure Logic</h1>
+      <p class="eyebrow">Entry № 03 · Foundations — Development Environment</p>
+      <h1>Building the Workshop: Toolchain, Cross-Compilation, QEMU, and Verification Tiers</h1>
       <p class="standfirst">
-        Before Soliton maps a single page of its own, it proves the x86-64 page-table
-        format itself: canonical-address math, the PML4&#8594;PDPT&#8594;PD&#8594;PT walk,
-        leaf and table entry encodings, and CR3/PCID packing &mdash; all as pure functions
-        that cargo test checks byte-exact against the Intel SDM on the host.
+        Before writing a single hardware descriptor, you need a workshop that compiles bare-metal
+        machine code, packs a UEFI boot image, boots it inside a virtual CPU, and tests changes in
+        seconds. This tutorial explains cross-compilation, linkers, virtual machines, and how
+        Soliton builds a zero-shell, pinned, tiered verification loop verified on every commit.
       </p>
       <div class="article-meta">
-        <span>2026-12-05</span>
-        <span>Milestone M1.2</span>
+        <span>2026-12-08</span>
+        <span>Milestone M0.1–M0.5 · ADR-024 / ADR-025</span>
         <span>22 min read</span>
         <span class="meta-pill">Implemented &amp; Verified</span>
       </div>
@@ -54,955 +54,612 @@
 
     <div class="article-grid">
       <article class="prose">
-        <!-- 01 · The mandate -->
-        <section id="mandate">
-          <h2><span class="sec-num">01</span>The Mandate: A Walk on Every Memory Access</h2>
-          <p id="cite-1">
-            Long mode hands the kernel a 64-bit virtual address space and charges for it on
-            every access: the CPU translates each address through four page-table levels
-            before a single byte moves.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
-            CR3 names the root table (PML4, page-map level 4). Nine address bits pick one of
-            512 entries in the PML4, nine more pick an entry in the PDPT (page-directory
-            pointer table), then the PD (page directory), then the PT (page table); the low
-            twelve bits are the byte offset inside the final 4&nbsp;KiB page. Four table reads
-            per access &mdash; PML4E, PDPTE, PDE, PTE &mdash; performed by hardware, with no
-            instruction from us. Each table is 512 eight-byte entries, one page; each entry
-            points at the frame (one physical 4&nbsp;KiB page) holding the next table.
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Building the Ruler Before the Kernel</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            Normal application development spoils us: you type <code>cargo run</code>, and the host
+            operating system loads your binary, opens standard output, and catches crashes with a
+            clean stack trace. When you build an operating system, none of that exists for your
+            kernel binary. Your development laptop runs Linux (the <em>host</em>), while your
+            kernel must execute on raw x86-64 UEFI silicon (the <em>target</em>) with no Linux
+            syscalls, no glibc, and no terminal unless you build a bootable disk image and feed it
+            to a firmware-equipped virtual machine.
           </p>
-          <p id="cite-2">
-            A 64-bit pointer cannot use bits 48..63 freely. Intel requires bits 63..48 to be
-            copies of bit 47 &mdash; a <em>canonical</em> address. Addresses with bit 47 clear
-            belong to the lower half (0..0x0000_7fff_ffff_ffff); addresses with bit 47 set must
-            carry ones up to bit 63 (0xffff_8000_0000_0000..u64::MAX). Everything between the
-            halves is a structural hole: the CPU raises #GP on a non-canonical address instead
-            of translating it.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
-            AMD's manual states the identical rule for its own implementation, which is why the
-            format is portable across both vendors.<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            Our job in Milestone M0 is therefore to engineer the <strong>workshop and
+            ruler</strong> before writing kernel features: a repeatable toolchain that compiles
+            bare-metal Rust in under five seconds for daily edits, packages a UEFI disk image,
+            boots it automatically in headless QEMU/KVM, and enforces policy and correctness gates
+            mechanically so build complexity can never quietly rot the repository.
           </p>
-          <aside class="margin-note" aria-label="Margin note M1">
-            <span class="mn-num">M1</span>Intel states the canonical rule in Vol.&nbsp;3A,
-            Ch.&nbsp;4; AMD repeats it in APM Vol.&nbsp;2 &sect;5.3: bits 63:48 must equal bit
-            47. Any other combination faults (#GP) instead of translating &mdash; the hole
-            between the halves is unreachable.
-          </aside>
+        </section>
+
+        <!-- 02 · What we need: student primer on cross-compilation & VMs -->
+        <section id="background">
+          <h2><span class="sec-num">02</span>What Do We Need? Cross-Compilation, Linkers, Firmware, and VMs</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Four host concepts confuse almost every student on their first OS build. Understanding
+            them turns mysterious compiler flags into obvious mechanics:
+          </p>
 
           <figure class="diagram">
             <div class="diagram-frame">
-              <svg viewBox="0 0 680 216" role="img" aria-labelledby="va-map-t va-map-d">
-                <title id="va-map-t">A canonical 64-bit virtual address split into the four 9-bit walk fields and the 12-bit offset</title>
-                <desc id="va-map-d">A single bar spanning 64 bits: bits 63 to 48 are the sign extension of bit 47, bits 47 to 39 index the PML4, bits 38 to 30 the PDPT, bits 29 to 21 the PD, bits 20 to 12 the PT, and bits 11 to 0 are the byte offset inside the 4 KiB page.</desc>
+              <svg viewBox="0 0 680 184" role="img" aria-labelledby="pipe-t pipe-d">
+                <title id="pipe-t">From Rust source code to a booting kernel inside QEMU/KVM with OVMF UEFI firmware</title>
+                <desc id="pipe-d">Five-stage horizontal pipeline: 1 Rust source compiled with target x86_64-unknown-none into object files; 2 rust-lld plus linker script pins kernel to higher half 0xffff_ffff_8000_0000 producing an ELF64 kernel; 3 image.py packs Limine bootloader and ELF into a UEFI FAT32/GPT disk image; 4 OVMF UEFI firmware boots the image inside QEMU/KVM; 5 COM1 serial output and isa-debug-exit return pass/fail to verify.py.</desc>
 
-                <text x="16" y="22" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">CANONICAL VIRTUAL ADDRESS &#183; WALK FIELDS PER INTEL SDM VOL. 3A CH. 4</text>
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">HOST-TO-TARGET PIPELINE · HOW RUST SOURCE BECOMES A BOOTING VIRTUAL MACHINE</text>
 
-                <!-- 64-bit address bar -->
-                <rect x="16" y="40" width="160" height="58" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
-                <text x="96" y="66" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="600" fill="#5e4b27">sign-ext</text>
-                <text x="96" y="86" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#5e4b27">bits 63..48</text>
+                <rect x="16" y="38" width="118" height="84" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="24" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">1 · COMPILE</text>
+                <text x="24" y="73" font-family="sans-serif" font-size="11" fill="#141413">rustc 1.100.1</text>
+                <text x="24" y="89" font-family="monospace" font-size="9" fill="#62625c">x86_64-unknown</text>
+                <text x="24" y="103" font-family="monospace" font-size="9" fill="#62625c">-none (#![no_std])</text>
 
-                <rect x="177" y="40" width="88" height="58" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="221" y="66" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">PML4</text>
-                <text x="221" y="86" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#3b3b38">47..39</text>
+                <line x1="134" y1="80" x2="148" y2="80" stroke="#141413" stroke-width="1.1" />
+                <polygon points="152,80 146,76 146,84" fill="#141413" />
 
-                <rect x="266" y="40" width="88" height="58" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="310" y="66" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">PDPT</text>
-                <text x="310" y="86" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#3b3b38">38..30</text>
+                <rect x="154" y="38" width="118" height="84" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="162" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">2 · LINK</text>
+                <text x="162" y="73" font-family="sans-serif" font-size="11" fill="#141413">rust-lld + .ld</text>
+                <text x="162" y="89" font-family="monospace" font-size="9" fill="#62625c">0xffffffff80000000</text>
+                <text x="162" y="103" font-family="monospace" font-size="9" fill="#25563b">ELF &lt;= 2 MiB</text>
 
-                <rect x="355" y="40" width="88" height="58" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="399" y="66" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">PD</text>
-                <text x="399" y="86" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#3b3b38">29..21</text>
+                <line x1="272" y1="80" x2="286" y2="80" stroke="#141413" stroke-width="1.1" />
+                <polygon points="290,80 284,76 284,84" fill="#141413" />
 
-                <rect x="444" y="40" width="88" height="58" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="488" y="66" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">PT</text>
-                <text x="488" y="86" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#3b3b38">20..12</text>
+                <rect x="292" y="38" width="118" height="84" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="300" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">3 · IMAGE</text>
+                <text x="300" y="73" font-family="sans-serif" font-size="11" fill="#141413">image.py (Py3)</text>
+                <text x="300" y="89" font-family="sans-serif" font-size="10" fill="#3b3b38">GPT + FAT32 ESP</text>
+                <text x="300" y="103" font-family="sans-serif" font-size="10" fill="#3b3b38">+ Limine + ELF</text>
 
-                <rect x="536" y="40" width="120" height="58" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
-                <text x="596" y="66" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="600" fill="#27536e">offset</text>
-                <text x="596" y="86" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#27536e">11..0</text>
+                <line x1="410" y1="80" x2="424" y2="80" stroke="#141413" stroke-width="1.1" />
+                <polygon points="428,80 422,76 422,84" fill="#141413" />
 
-                <!-- Boundary bit ticks -->
-                <line x1="16" y1="98" x2="16" y2="108" stroke="#62625c" stroke-width="1" />
-                <text x="16" y="122" font-family="monospace" font-size="10" fill="#62625c">63</text>
-                <line x1="176" y1="98" x2="176" y2="108" stroke="#62625c" stroke-width="1" />
-                <text x="176" y="122" font-family="monospace" font-size="10" fill="#62625c">48</text>
-                <line x1="265" y1="98" x2="265" y2="108" stroke="#62625c" stroke-width="1" />
-                <text x="265" y="122" font-family="monospace" font-size="10" fill="#62625c">39</text>
-                <line x1="354" y1="98" x2="354" y2="108" stroke="#62625c" stroke-width="1" />
-                <text x="354" y="122" font-family="monospace" font-size="10" fill="#62625c">30</text>
-                <line x1="443" y1="98" x2="443" y2="108" stroke="#62625c" stroke-width="1" />
-                <text x="443" y="122" font-family="monospace" font-size="10" fill="#62625c">21</text>
-                <line x1="536" y1="98" x2="536" y2="108" stroke="#62625c" stroke-width="1" />
-                <text x="536" y="122" font-family="monospace" font-size="10" fill="#62625c">12</text>
-                <line x1="656" y1="98" x2="656" y2="108" stroke="#62625c" stroke-width="1" />
-                <text x="656" y="122" text-anchor="end" font-family="monospace" font-size="10" fill="#62625c">0</text>
+                <rect x="430" y="38" width="112" height="84" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="438" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">4 · BOOT</text>
+                <text x="438" y="73" font-family="sans-serif" font-size="11" fill="#141413">QEMU + KVM</text>
+                <text x="438" y="89" font-family="sans-serif" font-size="10" fill="#3b3b38">EDK2 OVMF UEFI</text>
+                <text x="438" y="103" font-family="sans-serif" font-size="10" fill="#3b3b38">1..8 vCPUs</text>
 
-                <text x="16" y="152" font-family="monospace" font-size="10.5" fill="#3b3b38">9 + 9 + 9 + 9 + 12 = 51 bits locate the byte;</text>
-                <text x="16" y="170" font-family="monospace" font-size="10.5" fill="#3b3b38">each index selects one of 512 entries per level.</text>
-                <text x="16" y="196" font-family="sans-serif" font-size="11.5" fill="#62625c">Bits 63..48 must repeat bit 47 &#8212; a non-canonical address raises #GP instead of translating.</text>
+                <line x1="542" y1="80" x2="556" y2="80" stroke="#141413" stroke-width="1.1" />
+                <polygon points="560,80 554,76 554,84" fill="#141413" />
+
+                <rect x="562" y="38" width="102" height="84" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="570" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">5 · VERIFY</text>
+                <text x="570" y="73" font-family="sans-serif" font-size="11" fill="#141413">COM1 serial</text>
+                <text x="570" y="89" font-family="monospace" font-size="9" fill="#25563b">exit 33 = ok</text>
+                <text x="570" y="103" font-family="monospace" font-size="9" fill="#5e4b27">exit 35 = fault</text>
+
+                <text x="16" y="150" font-family="sans-serif" font-size="10" fill="#3b3b38">Host unit tests bypass stages 3&ndash;5: pure Rust in kernel/arch &amp; kernel/abi runs natively on Linux in &lt; 2 s.</text>
+                <text x="16" y="168" font-family="monospace" font-size="9" fill="#62625c">Host binaries link with mold (fast parallel linker); bare-metal kernel ELFs always link with rust-lld.</text>
               </svg>
             </div>
             <figcaption>
-              <strong>Figure 01</strong> The bit map every x86-64 memory access walks through:
-              four 9-bit table indexes and a 12-bit offset, wrapped in a 16-bit sign extension.
+              <strong>Figure 01</strong> The five-stage journey from Rust source to a verified boot
+              in QEMU/KVM, alongside the fast host-test bypass that keeps daily iteration rapid.
             </figcaption>
           </figure>
 
-          <p id="cite-3">
-            Soliton's kernel is a higher-half binary: the linker script pins it at
-            <code>0xffff_ffff_8000_0000</code> &mdash; the minus-2&nbsp;GiB sign-extended
-            address.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a> In walk terms
-            that base resolves through PML4[511] &#8594; PDPT[510] &#8594; PD[0] &#8594; PT[0],
-            the classic kernel-half slots; every kernel address shares that prefix and only
-            bits 29..0 vary. Boot hands us this world rather than asking us to build it: Limine
-            loads the image already in the higher half and answers two requests the early kernel
-            leans on &mdash; the higher-half placement itself, and the HHDM (higher-half direct
-            map) offset that maps <em>all</em> physical memory, which is how the LAPIC page at
-            physical <code>0xfee0_0000</code> is reached before Soliton owns any page table
-            at all.<a class="cite" href="#ref-3" aria-label="Reference 3">[3]</a>
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            <strong>1. Target triple (<code>x86_64-unknown-none</code>):</strong> A
+            <a class="term" href="#mn-1" id="t-mn-1">target triple</a> tells <code>rustc</code>
+            what CPU, vendor, and operating system it is emitting code for. Your laptop's native
+            triple is <code>x86_64-unknown-linux-gnu</code> (emit ELF code assuming Linux syscalls
+            and glibc). Switching to <code>x86_64-unknown-none</code> tells the compiler: emit
+            64-bit x86 instructions assuming <em>no operating system at all</em> — no red-zone
+            optimization on the stack, no SSE floating-point registers in Ring 0, and no OS dynamic
+            loader.
           </p>
-          <aside class="margin-note is-plain" aria-label="Margin note M2">
-            <span class="mn-num">M2</span>Series context: <a href="../02/index.html">Part 1
-            (Entry 02)</a> armed the GDT/TSS; Part 3 covers the IDT. In all of them the kernel
-            still runs on Limine's page tables &mdash; boot halts long before our paging types
-            reach CR3.
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>Target triple</strong> — a 3- or 4-part string
+            (<code>arch-vendor-os[-abi]</code>) selecting CPU instruction set, calling convention,
+            and runtime assumptions in LLVM/rustc.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term target triple">&hookleftarrow;</a>
           </aside>
 
-          <figure class="diagram">
-            <div class="diagram-frame">
-              <svg viewBox="0 0 680 256" role="img" aria-labelledby="hh-walk-t hh-walk-d">
-                <title id="hh-walk-t">The walk of the higher-half kernel base 0xffff_ffff_8000_0000</title>
-                <desc id="hh-walk-d">A vertical chain: CR3, loaded by Limine today, points at the PML4 whose slot 511 selects the PDPT frame; PDPT slot 510 selects the PD frame; PD slot 0 and PT slot 0 lead to the 4 KiB page frame at the base of the two-GiB kernel window.</desc>
-
-                <text x="16" y="22" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">HIGHER-HALF KERNEL BASE 0xFFFF_FFFF_8000_0000 &#183; KERNEL/ARCH/LINKER-X86_64.LD</text>
-
-                <!-- CR3 row -->
-                <rect x="30" y="40" width="300" height="32" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
-                <text x="180" y="61" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#5e4b27">CR3 &#8212; loaded by Limine today</text>
-                <line x1="180" y1="72" x2="180" y2="96" stroke="#141413" stroke-width="1.1" />
-                <text x="192" y="90" font-family="monospace" font-size="10.5" fill="#27536e">index 511</text>
-
-                <!-- PML4 row -->
-                <rect x="30" y="96" width="300" height="32" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="180" y="117" text-anchor="middle" font-family="monospace" font-size="11" fill="#141413">PML4[511] &#8594; PDPT frame</text>
-                <line x1="180" y1="128" x2="180" y2="152" stroke="#141413" stroke-width="1.1" />
-                <text x="192" y="146" font-family="monospace" font-size="10.5" fill="#27536e">index 510</text>
-
-                <!-- PDPT row -->
-                <rect x="30" y="152" width="300" height="32" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="180" y="173" text-anchor="middle" font-family="monospace" font-size="11" fill="#141413">PDPT[510] &#8594; PD frame</text>
-                <line x1="180" y1="184" x2="180" y2="208" stroke="#141413" stroke-width="1.1" />
-                <text x="192" y="202" font-family="monospace" font-size="10.5" fill="#27536e">index 0 &#215;2</text>
-
-                <!-- PD/PT row -->
-                <rect x="30" y="208" width="300" height="32" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
-                <text x="180" y="229" text-anchor="middle" font-family="monospace" font-size="11" fill="#141413">PD[0] &#8594; PT[0] &#8594; 4 KiB page</text>
-
-                <!-- Right annotations -->
-                <text x="380" y="58" font-family="sans-serif" font-size="12" fill="#3b3b38">Limine owns CR3 at boot; Soliton has</text>
-                <text x="380" y="76" font-family="sans-serif" font-size="12" fill="#3b3b38">not written a page table yet.</text>
-                <text x="380" y="118" font-family="sans-serif" font-size="12" fill="#3b3b38">Slots 511 and 510 are the classic</text>
-                <text x="380" y="136" font-family="sans-serif" font-size="12" fill="#3b3b38">kernel-half entries (test-pinned).</text>
-                <text x="380" y="194" font-family="sans-serif" font-size="12" fill="#3b3b38">PD and PT indexes are 0: the base</text>
-                <text x="380" y="212" font-family="sans-serif" font-size="12" fill="#3b3b38">of the 2 GiB kernel window.</text>
-
-                <text x="16" y="248" font-family="monospace" font-size="10.5" fill="#62625c">Every higher-half kernel address shares this walk prefix; only bits 29..0 vary.</text>
-              </svg>
-            </div>
-            <figcaption>
-              <strong>Figure 02</strong> Where the kernel lives: the fixed PML4[511] &#8594;
-              PDPT[510] prefix of the higher half, walked today on page tables Limine built.
-            </figcaption>
-          </figure>
-
-          <p>
-            The mandate for this entry's layer follows: own virtual memory in long mode. That
-            means three concrete abilities &mdash; split any address into its four indexes,
-            build entries whose bits the hardware decodes exactly as the manual says, and pack
-            CR3 &mdash; each provable before a frame allocator exists. Mechanism first;
-            composition later.
+          <p id="p-2-3">
+            <a class="p-num" href="#p-2-3" aria-label="Link to paragraph 2.3">&para;2.3</a>
+            <strong>2. Linker &amp; linker script:</strong> Compiling turns each Rust crate into
+            object files (<code>.o</code>) containing code (<code>.text</code>), constants
+            (<code>.rodata</code>), and globals (<code>.data</code>/<code>.bss</code>) without final
+            memory addresses. A <em>linker</em> glues those pieces together and assigns every
+            function and global its final virtual address. Soliton uses two linkers for two
+            different jobs: <code>rust-lld</code> paired with our kernel linker script (pinning the
+            kernel to the higher-half address <code>0xffff_ffff_8000_0000</code>), and
+            <code>mold</code> on the Linux host so incremental unit-test rebuilds link in
+            milliseconds instead of seconds.
           </p>
-        </section>
 
-        <!-- 02 · State of the art -->
-        <section id="prior-art">
-          <h2><span class="sec-num">02</span>State of the Art: How Others Build Paging Layers</h2>
-          <p id="cite-4">
-            Every mature kernel keeps the same physical data structure &mdash; 512-entry
-            tables of 64-bit entries &mdash; but the software shape around it differs. Linux
-            declares the level types (<code>pgd_t</code>, <code>pud_t</code>,
-            <code>pmd_t</code>, <code>pte_t</code>) and the <code>_PAGE_*</code> bit macros in
-            <code>arch/x86/include/asm/pgtable_types.h</code>, with the level count as a build
-            choice: four levels by default, five (LA57) behind <code>CONFIG_X86_5LEVEL</code>,
-            and per-level accessors hiding the plumbing above the bit layer.<a class="cite" href="#ref-4" aria-label="Reference 4">[4]</a>
+          <p id="p-2-4">
+            <a class="p-num" href="#p-2-4" aria-label="Link to paragraph 2.4">&para;2.4</a>
+            <strong>3. OVMF UEFI firmware &amp; Limine bootloader:</strong> Real PCs boot through
+            <a class="term" href="#mn-2" id="t-mn-2">UEFI</a> firmware stored on motherboard flash.
+            Inside a virtual machine, EDK2's open-source <strong>OVMF</strong> plays the role of
+            that motherboard flash, reads our FAT32 EFI System Partition (ESP), launches the
+            <strong>Limine</strong> bootloader, and hands our kernel a clean 64-bit environment
+            (<a href="../04/index.html#p-5-1">Entry 04, &para;5.1</a>).
           </p>
-          <p id="cite-5">
-            FreeBSD concentrates its x86-64 virtual memory in one large body of C:
-            <code>sys/amd64/amd64/pmap.c</code>. The pmap owns the pool of page-table pages,
-            walks them with its own helpers, and manages huge pages, A/D-bit tracking, and PCID
-            inside the same file &mdash; powerful, but a single unit that resists partial
-            testing.<a class="cite" href="#ref-5" aria-label="Reference 5">[5]</a>
-          </p>
-          <p id="cite-6">
-            xv6-riscv is the minimal teaching counterpart, and a useful contrast at the ISA
-            level: its <code>kernel/vm.c</code> implements <code>walk()</code> by hand across
-            RISC-V Sv39's three levels (a 27-bit VPN split 9+9+9 over a 12-bit offset, one level
-            fewer than x86-64), and Sv39's flag set &mdash; V, R, W, X, U, A, D &mdash; has no
-            NX bit because execute permission is a first-class PTE bit. Reading
-            <code>walk()</code> shows exactly the shift-and-mask shape our module mirrors.<a class="cite" href="#ref-6" aria-label="Reference 6">[6]</a>
-          </p>
-          <p id="cite-7">
-            The Rust OSes split the concern along crate lines. Redox keeps an object-per-level
-            paging module under <code>src/arch/x86_64/paging/</code> in its kernel; Theseus goes
-            further and gives Intel page-table logic its own <code>page_table_intel</code>
-            crate inside the workspace &mdash; the same isolation instinct as Soliton's
-            single-purpose crate rule.<a class="cite" href="#ref-7" aria-label="Reference 7">[7]</a>
-          </p>
-          <p id="cite-8">
-            The closest prior art is the rust-osdev <code>x86_64</code> crate, whose
-            <code>structures::paging</code> module ships <code>PageTable</code>,
-            <code>PageTableEntry</code>, <code>PhysFrame</code>, <code>Page</code>,
-            <code>PageSize</code>, and <code>PageTableFlags</code>. It validates alignment where
-            it constructs frames and pages (Result-returning constructors), but its entry type
-            accepts any raw <code>u64</code> through <code>set_bits</code>, and CR3/PCID packing
-            lives outside the paging module.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a>
-            What we chose differently: make the constructors themselves <code>const</code> and
-            <code>Option</code>-returning, push leaf/table discrimination into construction
-            (&sect;06), and pin the whole format with byte-exact host tests (&sect;04).
-          </p>
-        </section>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>UEFI</strong> — Unified Extensible Firmware
+            Interface, the modern replacement for 1980s BIOS that understands GPT disks, FAT32
+            filesystems, and high-resolution framebuffers natively.
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term UEFI">&hookleftarrow;</a>
+          </aside>
 
-        <!-- 03 · The design -->
-        <section id="design">
-          <h2><span class="sec-num">03</span>The Design: A Pure-Logic Layer</h2>
-          <p id="cite-9">
-            Soliton's answer lives in one file: <code>kernel/arch/src/paging.rs</code>, 494
-            lines, zero dependencies, no allocation, and no hardware writes
-            (commit <code>52260a1</code>).<a class="cite" href="#ref-9" aria-label="Reference 9">[9]</a>
-            The module doc states the contract itself: pure entry/flag/CR3 arithmetic, with a
-            frame allocator that owns real memory composing these types later &mdash; roadmap
-            1.2 hands <code>sol-arch</code> paging and TLB strategy, so this file is the
-            foundation that package builds on.<a class="cite" href="#ref-9" aria-label="Reference 9">[9]</a>
+          <p id="p-2-5">
+            <a class="p-num" href="#p-2-5" aria-label="Link to paragraph 2.5">&para;2.5</a>
+            <strong>4. QEMU/KVM versus VMware:</strong> Running a buggy kernel directly on your
+            laptop costs a 30-second physical reboot per mistake. <strong>QEMU</strong> emulates a
+            complete x86-64 PC inside a host process; adding Linux's
+            <a class="term" href="#mn-3" id="t-mn-3">KVM</a> lets guest instructions run directly
+            on your real CPU cores at near-native speed (whereas software emulation,
+            <strong>TCG</strong>, runs 10&times;–100&times; slower and cannot measure timing).
+            Soliton enforces a strict VM split: <strong>QEMU/KVM</strong> runs 100% of automated
+            and AI-driven checks (headless, scriptable over QMP sockets, parallelized with
+            <code>flock</code> slot locks), while <strong>VMware Workstation/Player</strong>
+            (<code>.vmdk</code>/<code>.iso</code>) is reserved for the owner's interactive human
+            checks.
           </p>
-          <p>
-            The inventory is small. Constants pin the geometry: <code>PAGE_SIZE_4K</code>,
-            <code>PAGE_SIZE_2M</code>, <code>PAGE_SIZE_1G</code>,
-            <code>ENTRIES_PER_TABLE = 512</code>, <code>FRAME_BITS = 52</code> (the widest
-            physical-frame field the entry reserves &mdash; <code>MAXPHYS &le; 52</code>),
-            <code>PCID_BITS = 12</code>, and <code>MAX_PCID = 4095</code>. Types carry the
-            semantics: <code>is_canonical</code> gates addresses; <code>VaddrParts</code> splits
-            and joins them; <code>Pte</code> is a <code>u64</code> newtype with the flag
-            constants and leaf/table constructors; <code>Pcid</code> validates the 12-bit tag;
-            <code>Cr3</code> packs the root frame, optional PCID, and the no-flush control bit.
-          </p>
-          <p>
-            Three rules run through all of it. <strong>Refuse, don't clamp:</strong> every
-            constructor returns <code>None</code> on invalid input rather than silently masking
-            it (&sect;05&ndash;06). <strong>Const everywhere:</strong> every constructor is a
-            <code>const fn</code>, so a later layer can build entries in <code>const</code>
-            contexts and static initializers. <strong>No hardware here:</strong> nothing in the
-            module executes <code>mov cr3</code> or <code>invlpg</code>; TLB strategy and frame
-            allocation belong to layers that do not exist yet.
-          </p>
-          <aside class="note" aria-label="Implemented versus planned">
-            <p class="note-label">State of This Module</p>
-            <p>
-              Implemented and host-verified: the format layer above, with 11 unit tests
-              (&sect;08). Not implemented: any kernel path that consumes it &mdash; boot still
-              runs on Limine's page tables, and no CR3 write exists in the tree. The next part
-              of this design, the frame allocator, is roadmap work, not shipped code.
-            </p>
+          <aside class="margin-note" id="mn-3">
+            <span class="mn-num">M3</span><strong>KVM</strong> — Kernel-based Virtual Machine,
+            using Intel VT-x / AMD-V hardware virtualization extensions so guest code executes on
+            real silicon rather than software emulation.
+            <a class="ref-back" href="#t-mn-3" aria-label="Return to term KVM">&hookleftarrow;</a>
           </aside>
         </section>
 
-        <!-- 04 · Why host bit math -->
-        <section id="host-testing">
-          <h2><span class="sec-num">04</span>Why the Realization Method Is Host Bit Math</h2>
-          <p>
-            Purity buys a specific verification property: every byte of the format is a host
-            unit test. No QEMU, no hardware, no allocator &mdash; <code>cargo test -p
-            sol-arch</code> compiles the module into the host test binary and runs everything.
-            The full crate suite passes <strong>81 tests, 0 failed</strong> (cargo-reported
-            0.01&nbsp;s); the paging module owns 11 of them. Reproduction is one command in the
-            repository: <code>cargo test -p sol-arch</code> (Arch Linux dev host, worktree
-            <code>blog-arch-series</code>, 2026-12-05). That is the entire measurement claim of
-            this entry &mdash; a count, a workload, and a command. No time or latency number
-            appears here, so nothing needs a Linux baseline yet; that rule (&sect;08) applies
-            when TLB behavior gets measured.
-          </p>
-          <p>
-            The vectors are hand-computed first, tests second. The canonical address
-            <code>0x0000_1234_5678_9abc</code> must split to pml4&nbsp;=&nbsp;36,
-            pdpt&nbsp;=&nbsp;209, pd&nbsp;=&nbsp;179, pt&nbsp;=&nbsp;393, offset&nbsp;=&nbsp;0xabc
-            &mdash; five numbers derived by shift-and-mask by hand before the assertions were
-            written, then pinned so a compiler update or a refactor cannot drift them.
-          </p>
-
-          <aside class="margin-figure">
-            <figure>
-              <svg viewBox="0 0 200 186" role="img" aria-labelledby="split-fig-t split-fig-d">
-                <title id="split-fig-t">Hand-computed split vector for 0x1234_5678_9abc</title>
-                <desc id="split-fig-d">Six rows of shift-and-mask arithmetic producing the four table indexes 36, 209, 179, 393 and the page offset 0xabc.</desc>
-                <text x="10" y="16" font-family="monospace" font-size="9.5" fill="#5e4b27" letter-spacing="0.06em">SPLIT VECTOR &#183; SPLIT_4K</text>
-                <line x1="10" y1="24" x2="190" y2="24" stroke="#e6e6e0" stroke-width="1" />
-                <text x="10" y="44" font-family="monospace" font-size="11" fill="#141413">0x1234_5678_9abc</text>
-                <line x1="10" y1="54" x2="190" y2="54" stroke="#efefea" stroke-width="1" />
-                <text x="10" y="72" font-family="monospace" font-size="11" fill="#3b3b38">&gt;&gt; 39 &amp; 0x1ff</text>
-                <text x="190" y="72" text-anchor="end" font-family="monospace" font-size="11" fill="#27536e">36</text>
-                <line x1="10" y1="80" x2="190" y2="80" stroke="#efefea" stroke-width="1" />
-                <text x="10" y="98" font-family="monospace" font-size="11" fill="#3b3b38">&gt;&gt; 30 &amp; 0x1ff</text>
-                <text x="190" y="98" text-anchor="end" font-family="monospace" font-size="11" fill="#27536e">209</text>
-                <line x1="10" y1="106" x2="190" y2="106" stroke="#efefea" stroke-width="1" />
-                <text x="10" y="124" font-family="monospace" font-size="11" fill="#3b3b38">&gt;&gt; 21 &amp; 0x1ff</text>
-                <text x="190" y="124" text-anchor="end" font-family="monospace" font-size="11" fill="#27536e">179</text>
-                <line x1="10" y1="132" x2="190" y2="132" stroke="#efefea" stroke-width="1" />
-                <text x="10" y="150" font-family="monospace" font-size="11" fill="#3b3b38">&gt;&gt; 12 &amp; 0x1ff</text>
-                <text x="190" y="150" text-anchor="end" font-family="monospace" font-size="11" fill="#27536e">393</text>
-                <line x1="10" y1="158" x2="190" y2="158" stroke="#efefea" stroke-width="1" />
-                <text x="10" y="176" font-family="monospace" font-size="11" fill="#3b3b38">&amp; 0xfff</text>
-                <text x="190" y="176" text-anchor="end" font-family="monospace" font-size="11" fill="#27536e">0xabc</text>
-              </svg>
-              <figcaption>
-                Fig. 03 &#8212; the hand-computed split of 0x1234_5678_9abc; test
-                vaddr_split_matches_x86_64_bit_fields asserts these exact five numbers.
-              </figcaption>
-            </figure>
-          </aside>
-
-          <p>
-            The strongest single test is byte-exact against the manual's entry format. Intel
-            Vol.&nbsp;3A Table&nbsp;4-6 gives the PTE layout for a 4&nbsp;KiB page; the test
-            assembles one word from those fields and checks every accessor against it.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/paging.rs &#183; lines 436&ndash;452</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code>    <span class="tok-kw">#[test]</span>
-    <span class="tok-kw">fn</span> pte_bit_layout_matches_intel_sdm_vol3_table_4_6() {
-        <span class="tok-cm">// Byte-exact encoding: present | rw | user | a | d | nx at fixed bits.</span>
-        <span class="tok-kw">let</span> raw = Pte::PRESENT
-            | Pte::WRITABLE
-            | Pte::USER
-            | Pte::ACCESSED
-            | Pte::DIRTY
-            | Pte::NO_EXECUTE
-            | <span class="tok-nu">0x0000_0001_2345_6000</span>;<a class="code-mark" href="#cn-a1">01</a>
-        <span class="tok-kw">let</span> pte = Pte::from_bits(raw);
-        assert_eq!(size_of::&lt;Pte&gt;(), size_of::&lt;u64&gt;());<a class="code-mark" href="#cn-a2">02</a>
-        assert!(pte.is_present() &amp;&amp; !pte.is_huge() &amp;&amp; pte.is_no_execute());
-        assert_eq!(pte.page_base(), <span class="tok-nu">0x0000_0001_2345_6000</span>);<a class="code-mark" href="#cn-a3">03</a>
-        assert_eq!(Pte::none().bits(), <span class="tok-nu">0</span>);
-        assert!(!Pte::none().is_present());
-    }</code></pre>
-            <ol class="code-notes">
-              <li id="cn-a1">
-                <span class="note-num">01</span>
-                <span>One <code>u64</code> assembled from the exact Table 4-6 fields &mdash; P, R/W, U/S at bits 0..2, A and D at 5/6, NX at bit 63. No enum, no padding, no host-only representation: the value is what <code>mov</code> would put in the table slot.</span>
-              </li>
-              <li id="cn-a2">
-                <span class="note-num">02</span>
-                <span>The newtype must stay the hardware word width. If <code>Pte</code> ever grew a tag or discriminant, this assertion breaks before any kernel code could mis-encode.</span>
-              </li>
-              <li id="cn-a3">
-                <span class="note-num">03</span>
-                <span><code>page_base()</code> must recover exactly the frame field with the flag bits stripped &mdash; the proof that address bits 12..51 and flag bits 0..8 share the word without overlapping.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            The contrast with general-purpose crates is direct. A type that accepts raw bits
-            defers correctness to whoever calls <code>set_bits</code> at runtime; a wrong layout
-            shows up as a fault in a VM, if at all. Here a wrong layout fails
-            <code>cargo test</code> on a laptop, and the failing assertion names the byte that
-            drifted. That is why the realization method is bit math on the host, not encodings
-            checked at boot.
-          </p>
-        </section>
-
-        <!-- 05 · Realization I: VaddrParts -->
-        <section id="vaddr-parts">
-          <h2><span class="sec-num">05</span>Key Realization I &mdash; VaddrParts: Split, Join, Refuse</h2>
-          <p>
-            <code>VaddrParts</code> is five numbers: four 9-bit indexes and the page offset.
-            <code>split_4k</code> has exactly one rejection path &mdash; the canonical gate
-            &mdash; because hardware would raise #GP on any other failure a split could have.
-            Pure logic refuses to compute indexes for an address the CPU itself would fault on;
-            inventing indexes for it would hide the fault one layer deeper.
-          </p>
-
-          <figure class="code-figure">
-            <div class="code-head">
-              <span>kernel/arch/src/paging.rs &#183; lines 58&ndash;71</span>
-              <span class="code-lang">Rust</span>
-            </div>
-            <pre><code><span class="tok-kw">impl</span> VaddrParts {
-    <span class="tok-cm">/// Splits `vaddr` into table indexes plus 4 KiB page offset.</span>
-    <span class="tok-kw">pub const fn</span> split_4k(vaddr: u64) -&gt; Option&lt;Self&gt; {<a class="code-mark" href="#cn-b1">01</a>
-        <span class="tok-kw">if</span> !is_canonical(vaddr) {
-            <span class="tok-kw">return</span> <span class="tok-ty">None</span>;
-        }
-        <span class="tok-ty">Some</span>(<span class="tok-kw">Self</span> {
-            pml4: level_index(vaddr, <span class="tok-nu">39</span>),<a class="code-mark" href="#cn-b2">02</a>
-            pdpt: level_index(vaddr, <span class="tok-nu">30</span>),
-            pd: level_index(vaddr, <span class="tok-nu">21</span>),
-            pt: level_index(vaddr, <span class="tok-nu">12</span>),
-            offset: vaddr &amp; (PAGE_SIZE_4K - <span class="tok-nu">1</span>),
-        })<a class="code-mark" href="#cn-b3">03</a>
-    }</code></pre>
-            <ol class="code-notes">
-              <li id="cn-b1">
-                <span class="note-num">01</span>
-                <span><code>const fn</code> returning <code>Option</code>: the split runs at compile time in a later layer's static tables, and the failure value is data, not a panic &mdash; kernel construction paths stay panic-free by construction.</span>
-              </li>
-              <li id="cn-b2">
-                <span class="note-num">02</span>
-                <span><code>level_index</code> is shift-and-mask with <code>0x1ff</code>; the four lines differ only in shift 39/30/21/12 &mdash; the entire walk geometry in one place, mirroring Figure 01.</span>
-              </li>
-              <li id="cn-b3">
-                <span class="note-num">03</span>
-                <span>The offset is masked, not shifted: bits 0..11 pass through unchanged, which is what makes <code>join()</code> an exact inverse rather than an approximation.</span>
-              </li>
-            </ol>
-          </figure>
-
-          <p>
-            Split and join are exact inverses for every canonical input:
-            <code>join(split_4k(v)) == v</code>, asserted across the 4&nbsp;KiB, 2&nbsp;MiB, and
-            1&nbsp;GiB paths. Huge-page splits make this symmetry the interesting part. A 2&nbsp;MiB
-            leaf has no PT on the walk, so <code>split_2m</code> folds the PT index into the
-            in-page offset (<code>offset += pt * 4096; pt = 0</code>), and <code>split_1g</code>
-            folds the PD index the same way on top. The fold is addition of the dropped indexes'
-            place value &mdash; not masking &mdash; so <code>join()</code> reconstructs the
-            original bits bit-for-bit. The test drives a deliberately awkward address
-            (<code>0x0000_4321_fff8_fffd</code>) through both folds and checks the round trip.
-          </p>
-          <p>
-            One subtlety is deliberate: <code>join()</code> carries only bits 0..47. For the
-            kernel base it returns <code>0x7fff_ffff_8000_0000</code> &mdash; the sign extension
-            (bits 48..63) belongs to the address, not to the indexes.<a class="cite" href="#ref-9" aria-label="Reference 9">[9]</a>
-            Thirty-six index bits hold no information about the upper half; re-deriving it
-            inside <code>join()</code> would bake 48-bit canonicality into a data type, and the
-            5-level (LA57) question of &sect;10 would then be a type change instead of a caller
-            decision. The same test pins the extreme cases: <code>u64::MAX</code> splits to
-            511/511/511/511/0xfff &mdash; the very last slot of every level &mdash; and the
-            kernel base to 511/510/0/0, with <code>join()</code> returning bits 0..47 only.
-          </p>
-        </section>
-
-        <!-- 06 · Realization II: Pte -->
-        <section id="pte-constructors">
-          <h2><span class="sec-num">06</span>Key Realization II &mdash; Pte: Refuse, Don't Truncate</h2>
-          <p>
-            <code>Pte</code> is a <code>u64</code> newtype whose flag constants sit at their
-            manual positions (&sect;04, Figure 04). Its constructors &mdash;
-            <code>leaf_4k</code>, <code>leaf_2m</code>, <code>leaf_1g</code>, and
-            <code>table</code> &mdash; all check alignment first and return <code>None</code> on
-            a misaligned frame. The stakes differ per level, and both failure modes are silent
-            corruption when unchecked:
+        <!-- 03 · Why we do it this way: history, shell swamp, Study 19 measurements -->
+        <section id="why-this-way">
+          <h2><span class="sec-num">03</span>Why This Stack? Earlier Projects' Faults and Measured Evidence</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Operating system repositories rarely die from one heroic kernel bug; they suffocate
+            under fragile build glue and compiler drift. Our primary-source studies uncovered two
+            opposite failure modes across earlier Rust operating systems:<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
           </p>
           <ul>
             <li>
-              <strong>4&nbsp;KiB leaves forge permissions.</strong> A misaligned frame's bits
-              0..11 land exactly on the flag bits. <code>leaf_4k(0x1234_5004, 0)</code>,
-              masked without the check, would set bit 2 &mdash; the USER bit &mdash; and bit 8,
-              the GLOBAL bit, silently granting ring-3 access to a page the caller never asked
-              to expose.
+              <strong>The shell-script swamp:</strong> Projects that glued QEMU, disk formatting,
+              and CI together with Bash scripts grew untestable, word-splitting-prone jungles —
+              <strong>Asterinas</strong> carries <strong>198 <code>.sh</code> files (9,046
+              lines)</strong>, and <strong>DragonOS</strong> carries <strong>9,540 lines of
+              shell</strong> including a single 38 KiB QEMU launcher.<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
             </li>
             <li>
-              <strong>2&nbsp;MiB and 1&nbsp;GiB leaves remap.</strong> Their masks drop bits
-              0..20 and 0..29, so an unaligned input would silently discard address bits and map
-              a different physical page than the caller named.
+              <strong>The monolithic Rust wrapper trap:</strong> Trying to put every 20-line check
+              into one Rust build tool failed in the opposite direction — our earlier research OS
+              <em>F</em> accumulated a single-file <strong>40,433-line <code>xtask</code></strong>
+              and <em>still</em> leaked seven shell hooks because nobody wants to recompile Rust
+              just to tweak a quick script.
+            </li>
+            <li>
+              <strong>Toolchain rot:</strong> Unpinned nightlies broke <em>Fomos</em> completely on
+              modern compilers and froze <em>Theseus</em> on <code>nightly-2023-10-27</code>.<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
             </li>
           </ul>
-          <p>
-            Table pointers get their own constructor with one extra discipline: the leaf-only
-            DIRTY bit is stripped from the flags (<code>flags &amp; !Self::DIRTY</code>).
-            Hardware ignores bit&nbsp;6 above leaf level, so the strip is not for the CPU &mdash;
-            it is for us. A table pointer that claims DIRTY would be indistinguishable, in a
-            uniform <code>flags()</code> read, from a leaf entry's real dirty state, poisoning
-            any future software walker that does A/D accounting across levels. Keeping bit 6 out
-            makes "table pointer" a property the type enforces, not a convention the caller
-            remembers. The same constructor sets PRESENT unconditionally: a table pointer that
-            is not present points at nothing, and nothing is what the hardware does with it.
+
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            Before choosing our host scripting language, we refused to guess. Study 19
+            (<code>docs/research/19-bench/</code>, Intel Core i7-5500U Arch VM, three correctness-gated
+            rounds, reproducible via <code>cargo run --release --bin driver -- 3</code>) benchmarked
+            compiled Rust, Lua 5.5, Perl 5.44, and Python 3.14 head to head, and audited LuaJIT,
+            Lune, Bun, and Nushell:<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a>
           </p>
-          <aside class="margin-note" aria-label="Margin note M3">
-            <span class="mn-num">M3</span>Bit 7 is level-polymorphic by design: PS (page size)
-            in PDPT/PD slots, PAT-select in PT slots, ignored in PML4 slots. The SDM folds three
-            meanings into one bit; the type documents that instead of hiding it.
-          </aside>
-          <p>
-            The HUGE bit deserves its own honesty note. Bit&nbsp;7 means page-size in PDPT/PD
-            slots but PAT-select in PT slots, so <code>is_huge()</code> is only meaningful where
-            the caller knows the level &mdash; the constant's doc comment says so plainly rather
-            than pretending the bit is global.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
-            Likewise, one seam is documented truncation rather than rejection:
-            <code>leaf_4k(1 &lt;&lt; 52)</code> succeeds and yields frame&nbsp;0, because bits
-            above <code>FRAME_BITS = 52</code> are dropped by the masks, mirroring the hardware
-            field width. The test pins the drop ("bits above MAXPHYS are dropped, not
-            rejected") so it cannot silently change &mdash; and the layer that must prevent such
-            inputs entirely is the frame allocator, which does not exist yet (&sect;09).
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 264" role="img" aria-labelledby="bench-t bench-d">
+                <title id="bench-t">Measured host scripting runtimes comparison (Study 19)</title>
+                <desc id="bench-d">Horizontal bar chart comparing median runtime in milliseconds across Rust, Python 3.14, and Lua 5.5 for bare startup, 50 subprocess spawns, and 50,000-row TSV statistics.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">HOST MEASUREMENT (MS, LOWER IS BETTER · I7-5500U ARCH VM · 19-BENCH)</text>
+
+                <!-- Group 1: Startup noop -->
+                <text x="16" y="48" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">1. Bare startup (noop)</text>
+                <text x="16" y="68" font-family="monospace" font-size="10.5" fill="#3b3b38">rust-bin</text>
+                <rect x="122" y="58" width="5" height="12" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="134" y="68" font-family="monospace" font-size="10.5" fill="#25563b">0.79 ms</text>
+
+                <text x="16" y="86" font-family="monospace" font-size="10.5" fill="#3b3b38">lua 5.5</text>
+                <rect x="122" y="76" width="6" height="12" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="134" y="86" font-family="monospace" font-size="10.5" fill="#5e4b27">0.88 ms</text>
+
+                <text x="16" y="104" font-family="monospace" font-size="10.5" fill="#3b3b38">python 3.14</text>
+                <rect x="122" y="94" width="70" height="12" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
+                <text x="198" y="104" font-family="monospace" font-size="10.5" fill="#27536e">15.21 ms (beats warm cargo run: 36.75 ms)</text>
+
+                <!-- Group 2: 50x subprocess -->
+                <line x1="16" y1="118" x2="664" y2="118" stroke="#efefea" stroke-width="1" />
+                <text x="16" y="138" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">2. Subprocess burst (50&times; /usr/bin/true)</text>
+                <text x="16" y="158" font-family="monospace" font-size="10.5" fill="#3b3b38">rust-bin</text>
+                <rect x="122" y="148" width="118" height="12" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="246" y="158" font-family="monospace" font-size="10.5" fill="#25563b">27.11 ms</text>
+
+                <text x="16" y="176" font-family="monospace" font-size="10.5" fill="#3b3b38">python 3.14</text>
+                <rect x="122" y="166" width="342" height="12" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
+                <text x="470" y="176" font-family="monospace" font-size="10.5" fill="#27536e">78.82 ms (posix_spawn)</text>
+
+                <text x="16" y="194" font-family="monospace" font-size="10.5" fill="#3b3b38">lua 5.5</text>
+                <rect x="122" y="184" width="366" height="12" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="494" y="194" font-family="monospace" font-size="10.5" fill="#5e4b27">84.24 ms (forks /bin/sh!)</text>
+
+                <!-- Group 3: 50k TSV stats -->
+                <line x1="16" y1="208" x2="664" y2="208" stroke="#efefea" stroke-width="1" />
+                <text x="16" y="226" font-family="sans-serif" font-size="12" font-weight="600" fill="#141413">3. CPU loop (50,000-row TSV stats, stdlib)</text>
+                <text x="16" y="246" font-family="monospace" font-size="10.5" fill="#3b3b38">rust vs py</text>
+                <rect x="122" y="236" width="36" height="12" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="164" y="246" font-family="monospace" font-size="10.5" fill="#25563b">8.04 ms (Rust)</text>
+                <rect x="292" y="236" width="232" height="12" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
+                <text x="530" y="246" font-family="monospace" font-size="10.5" fill="#27536e">103.87 ms (Py, 13&times;)</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Study 19 measured host runtimes
+              (<code>docs/research/19-bench/</code>). Python beats Lua on subprocess bursts because
+              Lua's <code>os.execute</code> shells out through <code>/bin/sh -c</code>, while Rust
+              dominates CPU loops by 13&times;.
+            </figcaption>
+          </figure>
+
+          <p id="p-3-3">
+            <a class="p-num" href="#p-3-3" aria-label="Link to paragraph 3.3">&para;3.3</a>
+            The measurements settled <strong>ADR-025</strong> cleanly: <strong>zero shell scripts
+            anywhere</strong>, <strong>isolated Python 3 (<code>python3 -I</code>)</strong> for all
+            dev orchestration (QEMU/QMP, disk images, hooks, CI, setup TUI — and GNU GDB 18.1 embeds
+            Python 3.14 natively, keeping the entire host stack to <em>two</em> languages instead of
+            three), and <strong>thin modular Rust (<code>tools/xtask</code>, capped at 3,100
+            LOC)</strong> strictly for Cargo profiles, AST policy lints, error-catalogue codegen,
+            and pure-Rust ELF64 size checks.<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+            One concrete measurement governs Python hooks: never import <code>asyncio</code> in a
+            synchronous hook, because it adds <strong>+78 ms</strong> to startup alone.
           </p>
-          <p>
-            One accessor unifies the leaf sizes: <code>page_base()</code> returns the physical
-            base for 4&nbsp;KiB, 2&nbsp;MiB, and 1&nbsp;GiB entries alike. It works because a
-            1&nbsp;GiB leaf never sets bits 21..29 &mdash; alignment was enforced at
-            construction &mdash; so the 2&nbsp;MiB mask already covers both huge sizes, and the
-            accessor needs no level argument it could be handed wrongly.
+        </section>
+
+        <!-- 04 · Real Soliton realization: single source of truth & code -->
+        <section id="realization">
+          <h2><span class="sec-num">04</span>What Result We Build: One Pin File, Two Languages, Six Verification Tiers</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            A classic engineering flaw is duplicating version pins in five places (README, CI YAML,
+            setup script, Rust toolchain file, and linter) until they drift apart. Soliton puts
+            every version, budget, and host sysctl knob in <strong>one</strong> TOML file —
+            <code>tools/toolchain-pins.toml</code> — read by both Python's stdlib
+            <code>tomllib</code> (<code>tools/scripts/setup.py</code>) and Rust
+            (<code>tools/xtask</code>):<a class="cite" id="cite-5" href="#ref-5" aria-label="Reference 5">[5]</a>
           </p>
 
           <figure class="code-figure">
             <div class="code-head">
-              <span>kernel/arch/src/paging.rs &#183; lines 153&ndash;174</span>
-              <span class="code-lang">Rust</span>
+              <span>tools/toolchain-pins.toml · lines 5–31 (verified on main)</span>
+              <span class="code-lang">TOML</span>
             </div>
-            <pre><code>    <span class="tok-cm">/// A pointer to the next-level page table at `frame` (4 KiB aligned).</span>
-    <span class="tok-cm">///</span>
-    <span class="tok-cm">/// Returns `None` when `frame` is not 4 KiB aligned — a misaligned table</span>
-    <span class="tok-cm">/// pointer would silently truncate address bits.</span>
-    <span class="tok-kw">pub const fn</span> table(frame: u64, flags: u64) -&gt; Option&lt;Self&gt; {
-        <span class="tok-kw">if</span> frame &amp; (PAGE_SIZE_4K - <span class="tok-nu">1</span>) != <span class="tok-nu">0</span> {<a class="code-mark" href="#cn-c1">01</a>
-            <span class="tok-kw">return</span> <span class="tok-ty">None</span>;
-        }
-        <span class="tok-cm">// Table pointers must not claim the leaf-only DIRTY bit; the hardware</span>
-        <span class="tok-cm">// ignores it but keeping it out enforces leaf/table discrimination.</span>
-        <span class="tok-ty">Some</span>(<span class="tok-kw">Self</span>(
-            (frame &amp; FRAME_MASK_4K) | flags &amp; !Self::DIRTY | Self::PRESENT,<a class="code-mark" href="#cn-c2">02</a>
-        ))
-    }
+            <pre><code>[rust]
+stable = <span class="tok-st">"1.100.1"</span><a class="code-mark" href="#cn-a1">01</a>
+stable_components = [<span class="tok-st">"rust-src"</span>, <span class="tok-st">"clippy"</span>, <span class="tok-st">"rustfmt"</span>, <span class="tok-st">"llvm-tools-preview"</span>]
+stable_targets = [<span class="tok-st">"x86_64-unknown-none"</span>, <span class="tok-st">"x86_64-unknown-uefi"</span>]
 
-    <span class="tok-cm">/// A 4 KiB leaf entry mapping `frame`.</span>
-    <span class="tok-kw">pub const fn</span> leaf_4k(frame: u64, flags: u64) -&gt; Option&lt;Self&gt; {
-        <span class="tok-kw">if</span> frame &amp; (PAGE_SIZE_4K - <span class="tok-nu">1</span>) != <span class="tok-nu">0</span> {
-            <span class="tok-kw">return</span> <span class="tok-ty">None</span>;
-        }
-        <span class="tok-ty">Some</span>(<span class="tok-kw">Self</span>((frame &amp; FRAME_MASK_4K) | flags | Self::PRESENT))<a class="code-mark" href="#cn-c3">03</a>
-    }</code></pre>
+nightly = <span class="tok-st">"nightly-2026-11-30"</span><a class="code-mark" href="#cn-a2">02</a>
+nightly_components = [<span class="tok-st">"rust-src"</span>, <span class="tok-st">"llvm-tools-preview"</span>, <span class="tok-st">"miri"</span>]
+nightly_optional_components = [<span class="tok-st">"rustc-codegen-cranelift-preview"</span>]
+nightly_targets = [<span class="tok-st">"x86_64-unknown-none"</span>, <span class="tok-st">"x86_64-unknown-uefi"</span>]
+nightly_target_dir = <span class="tok-st">"target/nightly"</span>
+
+[limits]
+minimal_kernel_max_bytes = <span class="tok-nu">2097152</span><a class="code-mark" href="#cn-a3">03</a>
+xtask_max_loc = <span class="tok-nu">3100</span>
+
+[host_sysctl]
+perf_event_paranoid = <span class="tok-nu">0</span>
+kptr_restrict = <span class="tok-nu">0</span></code></pre>
             <ol class="code-notes">
-              <li id="cn-c1">
+              <li id="cn-a1">
                 <span class="note-num">01</span>
-                <span>The alignment check is the feature; the mask is just the encoding. Order matters &mdash; rejecting before masking is what makes the constructor total over its <code>Some</code> branch.</span>
+                <span>All workspace Rust source compiles under stable <code>1.100.1</code> with zero <code>#![feature(...)]</code> (ADR-006); <code>xtask toolchain</code> fails CI immediately if <code>rust-toolchain.toml</code> drifts from this pin.</span>
               </li>
-              <li id="cn-c2">
+              <li id="cn-a2">
                 <span class="note-num">02</span>
-                <span>DIRTY is stripped, not rejected: a caller passing it still gets a valid table pointer, minus the bit it may not claim. PRESENT is ORed unconditionally &mdash; a table pointer that is not present is a contradiction.</span>
+                <span>A separate <code>target/nightly</code> directory stops nightly <code>-Zbuild-std</code> or Miri runs from trashing your warm stable incremental cache in <code>target/</code> during daily edits.</span>
               </li>
-              <li id="cn-c3">
+              <li id="cn-a3">
                 <span class="note-num">03</span>
-                <span>The leaf constructor ORs flags as given: leaf entries may legitimately carry DIRTY. Only table pointers may not &mdash; the asymmetry is the discrimination.</span>
+                <span>Hard budgets live as machine-checked data, not prose: <code>xtask size</code> enforces <code>minimal &lt;= 2 MiB</code> on every kernel build, and <code>xtask_max_loc = 3100</code> keeps <code>tools/xtask</code> thin (currently 3,063 LOC across 10 files).</span>
               </li>
             </ol>
           </figure>
 
           <figure class="diagram">
             <div class="diagram-frame">
-              <svg viewBox="0 0 680 200" role="img" aria-labelledby="pte-map-t pte-map-d">
-                <title id="pte-map-t">Page-table entry bit layout for a 4 KiB page, per Intel SDM Vol. 3A Table 4-6</title>
-                <desc id="pte-map-d">A 64-bit entry bar: bit 63 is NX, bits 62 to 52 are reserved, bits 51 to 12 hold the physical frame, bits 11 to 9 are ignored, and bits 8 to 0 are the flags P, R/W, U/S, PWT, PCD, A, D, PAT, G from bit 0 upward.</desc>
+              <svg viewBox="0 0 680 232" role="img" aria-labelledby="arch-t arch-d">
+                <title id="arch-t">Soliton development environment architecture</title>
+                <desc id="arch-d">Unified architecture showing tools/toolchain-pins.toml feeding tools/scripts/ (Python 3 -I, 22 files) on the left and tools/xtask/ (thin Rust, 3,063 of 3,100 LOC) on the right, both converging into verify.py tiered gates T0 through T4.</desc>
 
-                <text x="16" y="22" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">PTE, 4 KI PAGE &#183; BIT LAYOUT PER INTEL SDM VOL. 3A TABLE 4-6</text>
+                <rect x="190" y="14" width="300" height="42" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="340" y="31" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#5e4b27">tools/toolchain-pins.toml</text>
+                <text x="340" y="47" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#3b3b38">Single source: Rust pins, groups, sysctl, limits</text>
 
-                <!-- bit numbers above -->
-                <text x="16" y="36" font-family="monospace" font-size="9" fill="#62625c">63</text>
-                <text x="26" y="36" font-family="monospace" font-size="9" fill="#62625c">52</text>
-                <text x="136" y="36" font-family="monospace" font-size="9" fill="#62625c">12</text>
-                <text x="536" y="36" font-family="monospace" font-size="9" fill="#62625c">9</text>
-                <text x="566" y="36" font-family="monospace" font-size="9" fill="#62625c">8</text>
-                <text x="656" y="36" text-anchor="end" font-family="monospace" font-size="9" fill="#62625c">0</text>
+                <line x1="270" y1="56" x2="175" y2="88" stroke="#141413" stroke-width="1.1" />
+                <line x1="410" y1="56" x2="505" y2="88" stroke="#141413" stroke-width="1.1" />
 
-                <!-- entry bar -->
-                <rect x="16" y="40" width="10" height="44" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
-                <rect x="27" y="40" width="109" height="44" fill="#ffffff" stroke="#e6e6e0" stroke-width="1" />
-                <text x="81" y="66" text-anchor="middle" font-family="monospace" font-size="10" fill="#62625c">62..52 reserved</text>
-                <rect x="137" y="40" width="399" height="44" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
-                <text x="336" y="66" text-anchor="middle" font-family="sans-serif" font-size="12" font-weight="600" fill="#27536e">physical frame &#183; bits 51..12</text>
-                <rect x="537" y="40" width="29" height="44" fill="#ffffff" stroke="#e6e6e0" stroke-width="1" />
-                <rect x="567" y="40" width="79" height="44" fill="#ffffff" stroke="#b9d0de" stroke-width="1" />
-                <rect x="586" y="40" width="10" height="44" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
-                <rect x="647" y="40" width="9" height="44" fill="#ffffff" stroke="#b9d0de" stroke-width="1" />
+                <rect x="20" y="88" width="300" height="74" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="34" y="108" font-family="monospace" font-size="10.5" font-weight="600" fill="#27536e">PYTHON 3 (-I) · tools/scripts/ (22 files)</text>
+                <text x="34" y="127" font-family="sans-serif" font-size="11.5" fill="#141413">setup.py (cross-platform TUI/CLI), build.py, run.py</text>
+                <text x="34" y="145" font-family="sans-serif" font-size="11.5" fill="#141413">vm.py (QMP + flock), image.py, lint_no_shell.py</text>
 
-                <!-- below-bar tick labels -->
-                <text x="21" y="98" text-anchor="middle" font-family="monospace" font-size="9" fill="#25563b">NX</text>
-                <text x="551" y="98" text-anchor="middle" font-family="monospace" font-size="9" fill="#62625c">11..9</text>
-                <text x="606" y="98" text-anchor="middle" font-family="monospace" font-size="9" fill="#62625c">flags</text>
+                <rect x="360" y="88" width="300" height="74" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="374" y="108" font-family="monospace" font-size="10.5" font-weight="600" fill="#25563b">THIN RUST · tools/xtask/ (3,063 / 3,100 LOC)</text>
+                <text x="374" y="127" font-family="sans-serif" font-size="11.5" fill="#141413">doctor (43 probes) · setup-cargo · gen-errors</text>
+                <text x="374" y="145" font-family="sans-serif" font-size="10.5" fill="#141413">lint (6 families / 14 fixtures) · profile · size</text>
 
-                <text x="16" y="120" font-family="monospace" font-size="10" fill="#3b3b38">bits 8..0, low to high: P &#183; R/W &#183; U/S &#183; PWT &#183; PCD &#183; A &#183; D &#183; PAT &#183; G</text>
+                <line x1="175" y1="162" x2="290" y2="184" stroke="#141413" stroke-width="1.1" />
+                <line x1="505" y1="162" x2="390" y2="184" stroke="#141413" stroke-width="1.1" />
 
-                <text x="16" y="146" font-family="sans-serif" font-size="11.5" fill="#3b3b38">Bit 63 NX needs IA32_EFER.NXE = 1. Bit 7 is level-polymorphic:</text>
-                <text x="16" y="164" font-family="sans-serif" font-size="11.5" fill="#3b3b38">PS in PDPT/PD slots, PAT-select in PT slots. Bit 6 D (shaded) is</text>
-                <text x="16" y="182" font-family="sans-serif" font-size="11.5" fill="#3b3b38">leaf-only &#8212; table() strips it; bits above 51 are dropped, never set.</text>
+                <rect x="70" y="184" width="540" height="38" fill="#ffffff" stroke="#141413" stroke-width="1.3" />
+                <text x="340" y="200" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#141413">tools/scripts/verify.py · Authoritative T0&ndash;T4 Driver</text>
+                <text x="340" y="215" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#62625c">Diff blast-radius classifier · T2 (27&ndash;30 checks) · T3 (40 checks) · 15 no_skip.txt guards</text>
               </svg>
             </div>
             <figcaption>
-              <strong>Figure 04</strong> One 64-bit word, two roles: bits 51..12 name a frame,
-              bits 8..0 carry permissions and walk hints &mdash; and two of those bits change
-              meaning by level.
+              <strong>Figure 03</strong> Configuration, host setup, Rust policy checks, and tiered
+              verification share one pin file with zero duplicated version tables.
             </figcaption>
           </figure>
-        </section>
 
-        <!-- 07 · Realization III: CR3 and PCID -->
-        <section id="cr3-pcid">
-          <h2><span class="sec-num">07</span>Key Realization III &mdash; CR3 and PCID Packing</h2>
-          <p>
-            CR3 is the one paging register the kernel rewrites constantly, and with PCID enabled
-            it packs three fields: bits 11:0 hold the PCID tag, bits 51:12 the root-frame
-            address, and bit 63 the PCID_NOFLUSH control bit. With CR4.PCIDE = 0 the CPU
-            requires the low twelve bits to be zero &mdash; so an unvalidated tag is not a
-            cosmetics bug, it is a fault at <code>mov cr3</code>.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            To prevent shell scripts from creeping back through clever workarounds,
+            <code>tools/scripts/lint_no_shell.py</code> parses every Python file's
+            <a class="term" href="#mn-4" id="t-mn-4">abstract syntax tree (AST)</a> rather than
+            running brittle regular expressions that choke on comments. Look at how it catches both
+            <code>shell=True</code> and the classic <code>["bash", "-c", ...]</code> bypass:
           </p>
-          <aside class="margin-note" aria-label="Margin note M4">
-            <span class="mn-num">M4</span>CR4.PCIDE (bit 17) gates the scheme: when it is 0 the
-            CPU requires CR3 bits 11:0 to be zero, so an unvalidated tag would fault at
-            <code>mov cr3</code> &#8212; one more reason constructors refuse rather than
-            truncate.
+          <aside class="margin-note" id="mn-4">
+            <span class="mn-num">M4</span><strong>AST (Abstract Syntax Tree)</strong> — the
+            structured tree a parser builds from source code, letting a linter distinguish real
+            function calls from words inside comments or string documentation.
+            <a class="ref-back" href="#t-mn-4" aria-label="Return to term AST">&hookleftarrow;</a>
           </aside>
 
           <figure class="code-figure">
             <div class="code-head">
-              <span>kernel/arch/src/paging.rs &#183; lines 271&ndash;284</span>
-              <span class="code-lang">Rust</span>
+              <span>tools/scripts/lint_no_shell.py · lines 61–71</span>
+              <span class="code-lang">Python</span>
             </div>
-            <pre><code>    <span class="tok-cm">/// CR3 bit 63: preserve cached translations for this PCID on the write.</span>
-    <span class="tok-kw">pub const</span> PCID_NOFLUSH: u64 = <span class="tok-nu">1</span> &lt;&lt; <span class="tok-nu">63</span>;<a class="code-mark" href="#cn-d1">01</a>
-
-    <span class="tok-cm">/// Packs `frame` (4 KiB aligned page-table root) with an optional PCID.</span>
-    <span class="tok-kw">pub const fn new</span>(frame: u64, pcid: Option&lt;Pcid&gt;) -&gt; Option&lt;Self&gt; {
-        <span class="tok-kw">if</span> frame &amp; (PAGE_SIZE_4K - <span class="tok-nu">1</span>) != <span class="tok-nu">0</span> {
-            <span class="tok-kw">return</span> <span class="tok-ty">None</span>;
-        }
-        <span class="tok-kw">let</span> tag = <span class="tok-kw">match</span> pcid {
-            <span class="tok-ty">Some</span>(p) =&gt; p.<span class="tok-nu">0</span> <span class="tok-kw">as</span> u64,<a class="code-mark" href="#cn-d2">02</a>
-            <span class="tok-ty">None</span> =&gt; <span class="tok-nu">0</span>,
-        };
-        <span class="tok-ty">Some</span>(<span class="tok-kw">Self</span>(tag | (frame &amp; FRAME_MASK_4K)))<a class="code-mark" href="#cn-d3">03</a>
-    }</code></pre>
+            <pre><code>        <span class="tok-kw">for</span> kw <span class="tok-kw">in</span> node.keywords:<a class="code-mark" href="#cn-b1">01</a>
+            <span class="tok-kw">if</span> kw.arg == <span class="tok-st">"shell"</span> <span class="tok-kw">and</span> isinstance(kw.value, ast.Constant) <span class="tok-kw">and</span> kw.value.value <span class="tok-kw">is</span> <span class="tok-kw">True</span>:
+                violations.append(<span class="tok-st">f"{path}:{node.lineno}: forbidden shell=True argument (ADR-025)"</span>)
+        <span class="tok-kw">if</span> node.args <span class="tok-kw">and</span> isinstance(node.args[<span class="tok-nu">0</span>], (ast.List, ast.Tuple)):<a class="code-mark" href="#cn-b2">02</a>
+            elts = node.args[<span class="tok-nu">0</span>].elts
+            <span class="tok-kw">if</span> len(elts) &gt;= <span class="tok-nu">2</span> <span class="tok-kw">and</span> isinstance(elts[<span class="tok-nu">0</span>], ast.Constant) <span class="tok-kw">and</span> isinstance(elts[<span class="tok-nu">0</span>].value, str):
+                first = elts[<span class="tok-nu">0</span>].value
+                second = elts[<span class="tok-nu">1</span>].value <span class="tok-kw">if</span> isinstance(elts[<span class="tok-nu">1</span>], ast.Constant) <span class="tok-kw">and</span> isinstance(elts[<span class="tok-nu">1</span>].value, str) <span class="tok-kw">else</span> <span class="tok-st">""</span>
+                <span class="tok-kw">if</span> first <span class="tok-kw">in</span> SHELL_BINS <span class="tok-kw">and</span> second == <span class="tok-st">"-c"</span>:
+                    violations.append(<span class="tok-st">f"{path}:{node.lineno}: forbidden shell invocation `{first} -c` (ADR-025)"</span>)</code></pre>
             <ol class="code-notes">
-              <li id="cn-d1">
+              <li id="cn-b1">
                 <span class="note-num">01</span>
-                <span>Bit 63 is control, not address: <code>frame()</code> masks it away, and the test asserts a no-flush CR3 still reports the same root frame.</span>
+                <span>Inspecting AST keyword nodes catches real <code>subprocess</code> calls with zero false positives in documentation strings.</span>
               </li>
-              <li id="cn-d2">
+              <li id="cn-b2">
                 <span class="note-num">02</span>
-                <span><code>Option&lt;Pcid&gt;</code> rather than a raw <code>u16</code>: the type system carries the "PCID disabled" case, and <code>Pcid::new</code> has already bounded the tag to 12 bits before it gets here.</span>
-              </li>
-              <li id="cn-d3">
-                <span class="note-num">03</span>
-                <span>The OR cannot collide: the tag lives in bits 0..11, the frame field starts at bit 12, and both masks are disjoint &mdash; so packing is lossless by layout, checked by the round-trip test.</span>
+                <span>Blocks passing <code>["/bin/sh", "-c", "..."]</code> with <code>shell=False</code>; the same function also bans <code>os.system</code> and <code>os.popen</code>, and is proved by 7 negative + 1 positive self-test fixtures.</span>
               </li>
             </ol>
           </figure>
 
-          <p>
-            The tag is twelve bits by definition, so <code>MAX_PCID</code> is 4095 and
-            <code>Pcid::new</code> rejects 4096 and up &mdash; the test pins <code>u16::MAX</code>
-            as refused. Whether a given CPU implements PCID at all is a CPUID question the
-            runtime must answer before using the feature; the type only enforces the format, and
-            says so.
-          </p>
-          <p>
-            Zero PCID means "untagged" &mdash; a Soliton convention, not a hardware rule. The
-            CPU treats PCID&nbsp;0 as an ordinary tag; our <code>Cr3::new</code> writes 0 when
-            handed <code>None</code>, and <code>pcid()</code> reads 0 back as <code>None</code>,
-            so "no PCID chosen yet" round-trips the register encoding losslessly. When the TLB
-            strategy lands it may spend 0 like any other tag; the getter is the single place
-            that would change, and the change would be deliberate.
-          </p>
-          <p>
-            What this buys later is TLB strategy. Writing a new CR3 with PCID_NOFLUSH set keeps
-            the outgoing address space's cached translations while loading the next one &mdash;
-            the basis of no-flush context switches &mdash; and INVPCID provides targeted
-            invalidation for the cases a preserved tag cannot cover. All of that is named as
-            future work on purpose: no CR3 write exists in the kernel today, and no TLB behavior
-            has been measured (&sect;08). What exists is the encoding, proven, so the strategy
-            layer starts from types it cannot mispack.
-          </p>
-        </section>
-
-        <!-- 08 · Verification -->
-        <section id="verification">
-          <h2><span class="sec-num">08</span>Verification and What We Cannot Yet Claim</h2>
-          <p>
-            The tests are the specification's shadow. Run with
-            <code>cargo test -p sol-arch paging</code> (subset) or
-            <code>cargo test -p sol-arch</code> (full crate suite): <strong>11 paging tests
-            passed, 0 failed</strong>, inside the crate's 81 passing tests, cargo-reported
-            0.01&nbsp;s, on the Arch Linux dev host, 2026-12-05. Workload: the host unit-test
-            binary, no VM involved. Reproduction: the command, in the worktree &mdash; nothing
-            else required.
+          <p id="p-4-3">
+            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
+            Finally, why does Soliton split verification into <strong>six tiers (T0–T5)</strong>
+            instead of running every test on every keystroke? Because a 10-minute KVM + formal-proof
+            run destroys flow if forced on every edit, while skipping deep checks lets subtle bugs
+            escape to <code>main</code>. Running cheapest signals first via
+            <a class="term is-long" href="#g-blast-radius" id="t-g-blast-radius">blast-radius classification</a>
+            gives sub-5-second inner edits (T0), 30-second commits (T1), 1–3 minute PR gates (T2),
+            and full multi-profile KVM boots + negative escapes on every merge (T3):<a class="cite" id="cite-6" href="#ref-6" aria-label="Reference 6">[6]</a>
           </p>
 
           <div class="spec-table-wrap">
             <table class="spec-table">
               <thead>
                 <tr>
-                  <th scope="col">Test (paging::tests)</th>
-                  <th scope="col">What It Pins</th>
+                  <th scope="col">Tier</th>
+                  <th scope="col">Target Budget</th>
+                  <th scope="col">What Runs</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td class="num">canonical_addresses_follow_bit47_sign_extension</td>
-                  <td>Canonical set boundaries: 0, both hole edges, the kernel base, <code>u64::MAX</code>.</td>
+                  <td class="num"><strong>T0</strong></td>
+                  <td class="num">&le; 5 s</td>
+                  <td><code>cargo fmt</code> + <code>cargo check -p &lt;crate&gt;</code> + targeted <code>cargo nextest</code> (zero VM boots).</td>
                 </tr>
                 <tr>
-                  <td class="num">vaddr_split_matches_x86_64_bit_fields</td>
-                  <td>Hand-computed split vectors 36/209/179/393/0xabc; kernel base 511/510; <code>u64::MAX</code>; join symmetry bits 0..47.</td>
+                  <td class="num"><strong>T1</strong></td>
+                  <td class="num">&le; 30 s</td>
+                  <td>Workspace formatting, fast policy lints, <code>clippy -D warnings</code>, crate unit tests, <code>xtask size</code> if kernel touched.</td>
                 </tr>
                 <tr>
-                  <td class="num">vaddr_split_rejects_non_canonical</td>
-                  <td>All three splits return <code>None</code> on hole addresses.</td>
+                  <td class="num"><strong>T2</strong></td>
+                  <td class="num">1–3 min</td>
+                  <td><code>verify.py --tier 2</code>: 27 standard checks (+3 ring litmus = 30 when touching rings): all lints + fixtures, <code>cargo-deny</code>, <code>gungraun</code>, <code>loom</code>/<code>Miri</code>/<code>herd7</code>, 15 <code>no_skip.txt</code> guards.</td>
                 </tr>
                 <tr>
-                  <td class="num">huge_splits_fold_lower_indexes_into_offset</td>
-                  <td>2&nbsp;MiB and 1&nbsp;GiB folds are exact (join recovers the input).</td>
+                  <td class="num"><strong>T3</strong></td>
+                  <td class="num">3–10 min</td>
+                  <td>Merged-tree KVM gate (40 checks): full T2 + boot all 3 profiles (<code>minimal</code>/<code>desktop</code>/<code>debug</code>) + 8-vCPU SMP + all 11 ADR-028 negative boots + mutations.</td>
                 </tr>
                 <tr>
-                  <td class="num">pte_leaf_constructors_align_frames_and_set_bits</td>
-                  <td>Aligned frames accepted; flags, PRESENT, HUGE, NX, <code>page_base()</code> per size.</td>
-                </tr>
-                <tr>
-                  <td class="num">pte_leaf_constructors_reject_misaligned_frames</td>
-                  <td>Misaligned frames are <code>None</code>; the documented above-MAXPHYS truncation.</td>
-                </tr>
-                <tr>
-                  <td class="num">pte_table_pointers_exclude_leaf_only_bits</td>
-                  <td><code>table()</code> strips DIRTY, sets PRESENT, rejects misalignment.</td>
-                </tr>
-                <tr>
-                  <td class="num">pte_bit_layout_matches_intel_sdm_vol3_table_4_6</td>
-                  <td>Byte-exact PTE word; newtype width; all-zero = not present.</td>
-                </tr>
-                <tr>
-                  <td class="num">cr3_packs_frame_pcid_and_noflush_bit</td>
-                  <td>Tag/frame/no-flush packing; bit 63 excluded from the frame field.</td>
-                </tr>
-                <tr>
-                  <td class="num">cr3_and_pcid_reject_out_of_range_values</td>
-                  <td>Misaligned roots refused; PCID &gt; 4095 refused.</td>
-                </tr>
-                <tr>
-                  <td class="num">page_sizes_are_exact_powers_of_two</td>
-                  <td>4&nbsp;KiB &#215; 512 = 2&nbsp;MiB &#215; 512 = 1&nbsp;GiB; 512 entries per table.</td>
+                  <td class="num"><strong>T4 / T5</strong></td>
+                  <td class="num">Nightly / Release</td>
+                  <td><code>verify.py --tier 4</code> (43 checks incl. Kani proofs), deep fuzzing, and bare-metal HIL bench + full Linux A/B efficiency gates at T5.</td>
                 </tr>
               </tbody>
             </table>
           </div>
+        </section>
 
-          <p>
-            What we cannot claim is just as concrete. No TLB-effect numbers exist &mdash; no
-            flush counts, no context-switch costs, no walk latencies &mdash; because measuring
-            them needs the frame allocator, real mappings, a named workload, and Linux on the
-            same machine as the baseline; the house rule admits no number without all four. The
-            kernel has not performed a single paging write: the boot path stops at the M1 arch
-            checks with Limine's tables still serving CR3. The claim this module makes is
-            exactly this: the bit formats match the SDM, proven byte-exact on the host by 11
-            tests anyone can re-run with one command.<a class="cite" href="#ref-9" aria-label="Reference 9">[9]</a>
+        <!-- 05 · How to check & completeness -->
+        <section id="check-and-complete">
+          <h2><span class="sec-num">05</span>How Do We Check It, and How Do We Know Our Workshop Is Complete?</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            A beginner can audit a fresh development host in three commands right from the repo
+            root:
+          </p>
+          <ol>
+            <li>
+              <code>python3 -I tools/scripts/setup.py --check</code> — inspects packages, Rust
+              toolchains, KVM access, and sysctls without modifying the machine (interactive install
+              via <code>setup.py</code>, profiles <code>build|dev|m0|m1|full</code>).
+            </li>
+            <li>
+              <code>cargo xtask doctor</code> — executes all <strong>43 host probes</strong> (19
+              blocking M0 readiness checks plus 24 M1–M5 verification/profiling probes) and prints
+              actionable install hints for anything missing.
+            </li>
+            <li>
+              <code>python3 -I tools/scripts/verify.py --tier 2</code> — runs the full T2 gate,
+              including negative fixtures for every policy lint and all 15 <code>no_skip.txt</code>
+              anti-silent-skip guards.
+            </li>
+          </ol>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 144" role="img" aria-labelledby="doc-t doc-d">
+                <title id="doc-t">cargo xtask doctor 43-probe host readiness breakdown</title>
+                <desc id="doc-d">Horizontal stacked progress bar showing 43 host probes split into 19 blocking M0 core probes (Rust pins, linkers, Python, QEMU/OVMF/Limine) and 24 optional M1 to M5 probes (Miri, herd7, gungraun, Kani, perf, GDB, HIL).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">HOST READINESS AUDIT · cargo xtask doctor (43 PROBES FROM tools/toolchain-pins.toml)</text>
+
+                <rect x="20" y="42" width="282" height="34" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="161" y="63" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#25563b">19 BLOCKING M0 PROBES</text>
+
+                <rect x="302" y="42" width="358" height="34" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="481" y="63" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#27536e">24 M1&ndash;M5 DEEP PROBES</text>
+
+                <text x="20" y="98" font-family="sans-serif" font-size="11" fill="#3b3b38">Blocking: stable 1.100.1, targets, rust-lld, python3, QEMU, OVMF, Limine, mtools, nextest, deny</text>
+                <text x="20" y="116" font-family="sans-serif" font-size="11" fill="#3b3b38">Deep: nightly-2026-11-30, Miri, mold/sccache, herd7, gungraun, Kani, GDB, perf/sysctl, qemu-img</text>
+                <text x="20" y="134" font-family="monospace" font-size="9.5" fill="#62625c">19 + 24 = 43 probes verified against tools/xtask/src/doctor.rs (HEAD 324afb4)</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 04</strong> Every required host instrument is verified mechanically by
+              <code>cargo xtask doctor</code> instead of hoping a contributor read a setup README.
+            </figcaption>
+          </figure>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            <strong>How do we know the workshop is complete — and what are its honest
+            limits?</strong> Three criteria prove completion: (1) every policy lint fails on its
+            own negative fixture (proving the alarm actually rings), (2) <code>no_skip.txt</code>
+            refuses a green report if any required test silently failed to execute, and (3)
+            <code>setup-cargo</code> writes <code>.cargo/config.toml</code> locally only after
+            probing whether <code>mold</code>/<code>sccache</code> exist on the host, so a fresh
+            clone never breaks on a bare machine. One real limit remains transparent on CI today:
+            GitHub's <code>ubuntu-24</code> runners ship QEMU 8.2 TCG without KVM, where the
+            minimal boot hits an emulator-specific divergence right after <code>M1 core ok</code>
+            (local QEMU 11 TCG and all KVM hosts pass 100%), so GitHub push CI gates at T2 while
+            full 40-check T3 gates every merge on the KVM host.
+          </p>
+
+          <p id="p-5-3">
+            <a class="p-num" href="#p-5-3" aria-label="Link to paragraph 5.3">&para;5.3</a>
+            <strong>Reversal condition (ADR-025):</strong> If <code>tools/xtask</code> crosses its
+            3,100-LOC cap again, the next new command moves to Python in <code>tools/scripts/</code>
+            rather than letting <code>xtask</code> swell into another 40k-line monolith. Now that
+            our workshop is built and verified, we are finally ready to open the hood of the
+            processor itself: <a href="../04/index.html">Entry 04</a> teaches the x86-64 CPU from
+            power-on reset to 64-bit Long Mode.
           </p>
         </section>
 
-        <!-- 09 · Tradeoffs -->
-        <section id="tradeoffs">
-          <h2><span class="sec-num">09</span>Tradeoffs and Reversal Conditions</h2>
-          <p>
-            <strong>Pure logic versus a ready page-map implementation.</strong> Deferring
-            map/unmap/flush machinery means nothing maps memory today, while a crate like
-            rust-osdev's <code>x86_64</code> would hand us a working <code>Mapper</code>
-            immediately.<a class="cite" href="#ref-8" aria-label="Reference 8">[8]</a> The win on
-            our side is format certainty, zero dependencies, and a layer the allocator composes
-            without inheriting its errors. Reversal condition: when the frame allocator lands
-            (roadmap 1.2), if composing the map and TLB plumbing on top of the pure layer forces
-            the same walk/flush glue to be re-implemented per caller, or the ownership model
-            fights the allocator, we fold the walk into a map abstraction in the memory layer
-            and keep <code>paging.rs</code> as the encoding layer &mdash; and record the
-            decision with its condition in <code>docs/plan/18-decisions.md</code> at that
-            moment, not after.
-          </p>
-          <p>
-            <strong>Option-returning const fns cost call-site verbosity.</strong> Every
-            construction site must match on <code>None</code> or unwrap, even when the input is
-            provably aligned. The payoff is symmetrical: no panic paths in kernel construction,
-            compile-time evaluation available, and each call site decides explicitly what an
-            invalid frame means instead of inheriting a default.
-          </p>
-          <p>
-            <strong>PCID is typed but unused at runtime.</strong> The tag, the bound check, and
-            the no-flush bit are format-pinning code that no boot path exercises. Kept because
-            CR3's layout is cheap to prove now and expensive to retrofit under a working
-            scheduler; it would shrink if the future TLB strategy abandons PCID because target
-            CPUs lack PCIDE &mdash; a reversal this choice also carries.
-          </p>
-          <p>
-            <strong>One <code>Pte</code> type across all four levels.</strong> Linux pays for
-            four typed wrappers plus per-level accessors to make level misuse unrepresentable;
-            we pay instead with the documented sharp edge of bit&nbsp;7's level-polymorphism.
-            One type is less code and one flag vocabulary; the cost is a discipline the doc
-            comment and tests carry rather than the type system.
-          </p>
+        <!-- 06 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">06</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-blast-radius">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Blast-Radius Classification</strong> — Running every formal verifier,
+                sanitizer, and VM suite on a documentation typo wastes minutes of developer time,
+                which tempts people to bypass testing altogether. <code>tools/scripts/verify.py</code>
+                inspects <code>git diff</code> to classify which layers a change touched: editing
+                only <code>docs/</code> runs lightweight checks; touching <code>kernel/abi/src/wire.rs</code>
+                automatically adds <code>loom</code>, <code>Miri</code>, and <code>herd7</code>
+                weak-memory litmus checks; touching <code>kernel/</code> triggers kernel ELF builds
+                and the 2 MiB size gate. That keeps every commit both fast and honest.
+                <a class="ref-back" href="#t-g-blast-radius" aria-label="Return to term blast-radius classification">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
         </section>
 
-        <!-- 10 · Verdict -->
-        <section id="verdict">
-          <h2><span class="sec-num">10</span>Sufficient, or More?</h2>
-          <p>
-            For what it claims to be &mdash; the bit-format layer &mdash; this is done.
-            Canonical math, four splits with exact joins, entry construction for all three leaf
-            sizes plus table pointers, CR3/PCID packing: all pinned by 11 host tests, including
-            a byte-exact check against Intel Table 4-6, all re-runnable with one command.
-          </p>
-          <p>
-            To be best-in-class rather than merely correct, six things remain, in dependency
-            order. A <strong>frame allocator and map abstraction</strong> composing this layer
-            &mdash; the first consumer. A <strong>TLB flush strategy</strong>: PCID tag
-            assignment, INVPCID policy, the no-flush context-switch path the packed bit 63
-            exists for. <strong>Guard-page enforcement</strong> as a mapping-layer policy with
-            its own tests &mdash; the format can express an absent PTE, nothing yet guarantees
-            one between kernel stacks. The <strong>5-level (LA57) decision</strong>: the SDM
-            defines the fifth level, our canonicality is deliberately 48-bit, and the choice
-            should be explicit before user address spaces exist.<a class="cite" href="#ref-1" aria-label="Reference 1">[1]</a>
-            <strong>Memory types</strong>: PAT/PWT/PCD bits exist in the type, but no PAT
-            programming or caching-policy story does. And <strong>measured TLB behavior versus
-            Linux</strong>, same machine, named workload &mdash; the only paging comparison
-            that counts here.
-          </p>
-          <p>
-            The formats are proven; the memory system that uses them is next. The series stays
-            in <code>kernel/arch</code>: Part 3 loads the IDT before the GDT swap and makes an
-            unconfigured IRQ unable to kill boot &mdash; <a href="../04/index.html">Interrupts
-            Before Trouble</a>.
-          </p>
-        </section>
-
-        <!-- 11 · References -->
+        <!-- 07 · References -->
         <section id="references">
-          <h2><span class="sec-num">11</span>References</h2>
+          <h2><span class="sec-num">07</span>References &amp; Further Study</h2>
           <ol class="ref-list">
             <li id="ref-1">
               <span class="ref-id">[1]</span>
-              <span>
-                Intel, <em>Intel 64 and IA-32 Architectures Software Developer's Manual</em>,
-                Vol.&nbsp;3A, Chapter 4 (Paging): canonical addressing (&sect;4.1), the 4-level
-                walk, PCID and CR3 layout (&sect;4.10), and Table 4-6 (format of a PTE that
-                maps a 4-KiB page &mdash; the numbering pinned by the test name).
-                <a href="https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html">intel.com/sdm</a>
-                <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a>
-              </span>
+              <span>Soliton comparative dossier, <code>docs/research/15-comparison.md</code> — engineering-apparatus comparison across Asterinas, DragonOS, Theseus, edos, Fomos, and F. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
             </li>
             <li id="ref-2">
               <span class="ref-id">[2]</span>
-              <span>
-                AMD, <em>AMD64 Architecture Programmer's Manual</em>, Volume 2: System
-                Programming (order 24593), &sect;5.3 "Long-Mode Page Translation" &mdash; the
-                vendor-equivalent statement of canonical form and the PML4&#8594;PT walk.
-                <a href="https://developer.amd.com/resources/developer-guides-manuals/">developer.amd.com</a>
-                <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a>
-              </span>
+              <span>Soliton scripting study &amp; reproducible benchmark, <code>docs/research/19-dev-scripting.md</code> and <code>docs/research/19-bench/</code> (i7-5500U Arch VM, <code>cargo run --release --bin driver -- 3</code>). <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
             </li>
             <li id="ref-3">
               <span class="ref-id">[3]</span>
-              <span>
-                Limine Boot Protocol (base revision 3, ADR-017; Soliton pins Limine 12.11.1):
-                higher-half kernel entries and the HHDM response. Soliton request/response
-                encodings: <code>kernel/arch/src/limine.rs</code>; link base:
-                <code>kernel/arch/linker-x86_64.ld</code>.
-                <a href="https://github.com/limine-bootloader/limine/blob/trunk/PROTOCOL.md">github.com/limine-bootloader/PROTOCOL.md</a>
-                <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a>
-              </span>
+              <span>Soliton toolchain &amp; testing study, <code>docs/research/18-dev-environment-and-testing.md</code> and ADR-006 (<code>docs/plan/18-decisions.md</code>). <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
             </li>
             <li id="ref-4">
               <span class="ref-id">[4]</span>
-              <span>
-                Linux, <code>arch/x86/include/asm/pgtable_types.h</code> &mdash; level types,
-                <code>_PAGE_*</code> flag macros, and the 4/5-level (LA57,
-                <code>CONFIG_X86_5LEVEL</code>) build-time split.
-                <a href="https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/pgtable_types.h">github.com/torvalds/linux</a>
-                <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a>
-              </span>
+              <span>Soliton ADR-025 (<code>docs/plan/18-decisions.md</code>) and <code>tools/scripts/lint_no_shell.py</code> — Python 3 + thin Rust split and AST zero-shell enforcement. <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
             </li>
             <li id="ref-5">
               <span class="ref-id">[5]</span>
-              <span>
-                FreeBSD, <code>sys/amd64/amd64/pmap.c</code> &mdash; the consolidated amd64
-                physical memory map: page-table page pool, walk helpers, huge pages, PCID.
-                <a href="https://github.com/freebsd/freebsd-src/blob/main/sys/amd64/amd64/pmap.c">github.com/freebsd/freebsd-src</a>
-                <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a>
-              </span>
+              <span>Soliton single source of truth, <code>tools/toolchain-pins.toml</code>, <code>tools/scripts/setup.py</code>, and <code>tools/xtask/src/doctor.rs</code> (43 probes, 3,063 / 3,100 LOC). <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a></span>
             </li>
             <li id="ref-6">
               <span class="ref-id">[6]</span>
-              <span>
-                xv6-riscv, <code>kernel/vm.c</code> &mdash; the hand-written Sv39
-                <code>walk()</code> (27-bit VPN, 9+9+9) used as the minimal-contrast model.
-                <a href="https://github.com/mit-pdos/xv6-riscv/blob/riscv/kernel/vm.c">github.com/mit-pdos/xv6-riscv</a>
-                <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-7">
-              <span class="ref-id">[7]</span>
-              <span>
-                Rust OS contrasts: Redox kernel paging,
-                <code>src/arch/x86_64/paging/</code> (object-per-level mapper),
-                <a href="https://github.com/redox-os/kernel">github.com/redox-os/kernel</a>;
-                Theseus, dedicated <code>page_table_intel</code> crate
-                (<code>kernel/page_table_intel/</code> in the theseus-os/Theseus workspace).
-                <a class="ref-back" href="#cite-7" aria-label="Return to citation 7">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-8">
-              <span class="ref-id">[8]</span>
-              <span>
-                rust-osdev, <code>x86_64</code> crate,
-                <code>structures::paging</code> (<code>PageTable</code>,
-                <code>PageTableEntry</code>, <code>PhysFrame</code>, <code>Page</code>,
-                <code>PageSize</code>, <code>PageTableFlags</code>) &mdash; closest prior art.
-                <a href="https://docs.rs/x86_64/latest/x86_64/structures/paging/index.html">docs.rs/x86_64</a>
-                <a class="ref-back" href="#cite-8" aria-label="Return to citation 8">&hookleftarrow;</a>
-              </span>
-            </li>
-            <li id="ref-9">
-              <span class="ref-id">[9]</span>
-              <span>
-                Soliton repository: <code>kernel/arch/src/paging.rs</code> (494 lines), commit
-                <code>52260a1</code> "feat(arch): pure 4-level paging logic &mdash;
-                Pte/CR3/PCID, 2MiB/1GiB leaves" (2026-12-03); roadmap work package 1.2
-                (<code>docs/plan/21-roadmap.md</code>, "paging and TLB strategy"); tests re-run
-                2026-12-05 via <code>cargo test -p sol-arch</code> (81 passed).
-                <a class="ref-back" href="#cite-9" aria-label="Return to citation 9">&hookleftarrow;</a>
-              </span>
+              <span>Soliton operational workflow manual, <code>docs/plan/22-dev-workflow.md</code>, ADR-024, <code>tools/scripts/verify.py</code>, and <code>tools/no_skip.txt</code> (15 guards). <a class="ref-back" href="#cite-6" aria-label="Return to citation 6">&hookleftarrow;</a></span>
             </li>
           </ol>
         </section>
 
         <nav class="post-pager" aria-label="Entry navigation">
           <a class="pager-link" href="../02/index.html">
-            <span class="pager-dir">&larr; Part 1 &#183; Segments After Segmentation</span>
-            <span class="pager-title">Segments After Segmentation: The Long-Mode GDT, TSS and the IST Double-Fault Stack</span>
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">02 — Why Rust for an Operating System? Rust vs C &amp; C++</span>
           </a>
           <a class="pager-link is-next" href="../04/index.html">
-            <span class="pager-dir">Part 3 &#183; Interrupts Before Trouble &rarr;</span>
-            <span class="pager-title">Interrupts Before Trouble: The IDT, Naked Entry Stubs and the Triple-Fault-Proof Boot</span>
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">04 — x86-64 Foundations, Part 1: Reset to Long Mode</span>
           </a>
         </nav>
       </article>
 
-      <aside class="toc-rail" aria-label="Article contents">
+      <aside class="toc-rail" aria-label="Table of contents">
         <p class="toc-title">Contents</p>
         <ol class="toc-list">
-          <li><a href="#mandate"><span class="toc-n">01</span><span>The Mandate: A Walk on Every Access</span></a></li>
-          <li><a href="#prior-art"><span class="toc-n">02</span><span>State of the Art</span></a></li>
-          <li><a href="#design"><span class="toc-n">03</span><span>The Design: Pure Logic</span></a></li>
-          <li><a href="#host-testing"><span class="toc-n">04</span><span>Why Host Bit Math</span></a></li>
-          <li><a href="#vaddr-parts"><span class="toc-n">05</span><span>I &#183; VaddrParts</span></a></li>
-          <li><a href="#pte-constructors"><span class="toc-n">06</span><span>II &#183; Pte Constructors</span></a></li>
-          <li><a href="#cr3-pcid"><span class="toc-n">07</span><span>III &#183; CR3 and PCID</span></a></li>
-          <li><a href="#verification"><span class="toc-n">08</span><span>Verification &amp; Limits</span></a></li>
-          <li><a href="#tradeoffs"><span class="toc-n">09</span><span>Tradeoffs</span></a></li>
-          <li><a href="#verdict"><span class="toc-n">10</span><span>Sufficient, or More?</span></a></li>
-          <li><a href="#references"><span class="toc-n">11</span><span>References</span></a></li>
+          <li><a href="#what-to-do"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#background"><span class="toc-n">02</span>Cross-Compile, Link &amp; VM</a></li>
+          <li><a href="#why-this-way"><span class="toc-n">03</span>History &amp; Measured Evidence</a></li>
+          <li><a href="#realization"><span class="toc-n">04</span>Pins, Scripts &amp; T0–T5</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">05</span>Checks, Limits &amp; Reversal</a></li>
+          <li><a href="#glossary"><span class="toc-n">06</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">07</span>References</a></li>
         </ol>
         <div class="toc-foot">
-          <a href="#main">&uarr; Top of page</a>
+          <a href="../index.html">&larr; All entries</a>
         </div>
       </aside>
     </div>
@@ -1010,8 +667,8 @@
 
   <footer class="site-footer">
     <div class="shell footer-inner">
-      <span>Soliton OS &#183; Entry 03</span>
-      <span><a href="../index.html">Index</a> &#183; <a href="../workflow/index.html">Workflow</a> &#183; <a href="../milestones/index.html">Milestones</a> &#183; <a href="../phases/index.html">Phases</a></span>
+      <span>Soliton OS · Entry 03 · M0.1–M0.5</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
     </div>
   </footer>
 </body>

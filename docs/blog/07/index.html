@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>07 — Virtual Memory and Four-Level Paging (paging.rs) · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 07 · kernel/arch — Paging</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 07 · kernel/arch — Part 2 of 4</p>
+      <h1>Virtual Memory and Four-Level Paging (<code>paging.rs</code>)</h1>
+      <p class="standfirst">
+        Virtual memory is the foundation of process isolation, copy-on-write, and sparse 256 TiB
+        address spaces. Starting from a mathematical proof of why flat page tables fail, this
+        tutorial walks step by step through canonical addresses, a hand-worked four-level walk,
+        and Soliton's pure host-testable <code>paging.rs</code> constructors that refuse
+        misaligned frames instead of silently forging permissions.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Milestone M1.2 · kernel/arch</span>
+        <span>26 min read</span>
+        <span class="meta-pill">Implemented &amp; Verified</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Giving Every Program a Private Address Space</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            Imagine running two programs on bare RAM without virtual memory: a text editor and a
+            web server. Both binaries were linked assuming their code begins at address
+            <code>0x0040_0000</code> and their stack sits near the top of memory. Worse, if the
+            editor suffers a buffer bug and writes to any address, it can silently scribble over the
+            server's sockets or over the kernel's own descriptor tables!
+          </p>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            <a class="term" href="#mn-1" id="t-mn-1">Virtual memory</a> solves both problems at
+            once by placing a hardware translator — the MMU — between every CPU instruction and
+            physical DRAM.<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+            Programs only ever see <em>virtual addresses</em>; the hardware splits RAM into fixed
+            4,096-byte (4 KiB) chunks called <a class="term" href="#mn-2" id="t-mn-2">pages</a>
+            (virtual) and <strong>frames</strong> (physical), looks up a per-process map rooted in
+            <code>CR3</code>, checks permissions (<code>PRESENT</code>, <code>WRITABLE</code>,
+            <code>USER</code>, <code>NO_EXECUTE</code>), and translates the address before a single
+            byte moves. Our job in <code>kernel/arch/src/paging.rs</code> is to encode every bit of
+            x86-64's four-level translation format — canonical checks, address splitting, page-table
+            entries, and <code>CR3</code>/<code>PCID</code> words — as pure, crash-proof Rust
+            logic verified on the host before live page-table walkers ever touch real RAM.
+          </p>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>Virtual memory</strong> — an indirection layer
+            enforced by the CPU's MMU where each process gets its own private virtual address map
+            backed by arbitrary physical RAM frames.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term virtual memory">&hookleftarrow;</a>
+          </aside>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>Page vs Frame</strong> — a <em>page</em> is a
+            4 KiB block of virtual address space; a <em>frame</em> is a 4 KiB block of physical
+            RAM. A page-table entry maps one page to one frame.
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term page">&hookleftarrow;</a>
+          </aside>
+        </section>
+
+        <!-- 02 · Simple model -> Proof why flat tables fail -> 4-level tree -->
+        <section id="why-four-levels">
+          <h2><span class="sec-num">02</span>What Do We Need? Proving Why a Simple Flat Table Fails</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Start with the simplest possible mental model. Suppose we built a tiny toy computer
+            with 16-bit virtual addresses (64 KiB total) and 4 KiB pages (12-bit offset). How many
+            pages exist? <code>65,536 / 4,096 = 16</code> pages. A single flat array of 16 entries
+            translates every address in one lookup! Now scale that exact flat array up to x86-64's
+            48-bit virtual address space (256 TiB) with 4 KiB pages and 8-byte entries:
+          </p>
+          <ul>
+            <li>Number of 4 KiB pages = <code>2<sup>48</sup> / 2<sup>12</sup> = 2<sup>36</sup> = 68,719,476,736</code> entries.</li>
+            <li>Size of one flat array = <code>2<sup>36</sup> &times; 8 bytes = 2<sup>39</sup> bytes = <strong>512 GiB per single process!</strong></code></li>
+          </ul>
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            That single calculation proves why no 64-bit CPU uses a flat page table: even a tiny
+            "Hello World" program needing 100 KiB of RAM would require 512 GiB of page-table RAM!
+            Because real programs use only sparse islands of their 256 TiB space (code at the
+            bottom, heap growing up, stack near the top, kernel in the higher half), hardware uses
+            a <strong>sparse four-level radix tree</strong>.<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+            Each table holds exactly <strong>512 eight-byte entries = 4,096 bytes = one physical
+            page</strong>. Because <code>512 = 2<sup>9</sup></code>, each level consumes 9 bits of
+            the virtual address: <code>9 + 9 + 9 + 9 + 12 = 48 bits</code>! If an entire 512 GiB
+            subtree is unused, its single top-level entry simply holds <code>0</code>
+            (not-present) — allocating zero memory for all the missing lower tables!
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 246" role="img" aria-labelledby="va-map-t va-map-d">
+                <title id="va-map-t">Canonical 64-bit virtual address split into four 9-bit table indices and a 12-bit offset</title>
+                <desc id="va-map-d">64-bit address bar: bits 63 to 48 sign-extend bit 47, bits 47 to 39 index PML4 (9 bits), bits 38 to 30 index PDPT (9 bits), bits 29 to 21 index PD (9 bits), bits 20 to 12 index PT (9 bits), and bits 11 to 0 are the 12-bit byte offset inside the 4 KiB page. Bottom verifies 9 + 9 + 9 + 9 + 12 = 48 usable address bits and shows the hand-worked split of 0x0000_1234_5678_9abc into 36, 209, 179, 393, and 0xabc.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">CANONICAL 64-BIT VIRTUAL ADDRESS · INTEL SDM VOL. 3A CH. 4 &amp; AMD APM VOL. 2</text>
+
+                <!-- 64-bit bar -->
+                <rect x="16" y="38" width="160" height="56" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="96" y="62" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#5e4b27">sign-ext (16 b)</text>
+                <text x="96" y="81" text-anchor="middle" font-family="monospace" font-size="10" fill="#5e4b27">bits 63..48 = b47</text>
+
+                <rect x="177" y="38" width="88" height="56" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <text x="221" y="62" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">PML4 (9 b)</text>
+                <text x="221" y="81" text-anchor="middle" font-family="monospace" font-size="10" fill="#3b3b38">47..39</text>
+
+                <rect x="266" y="38" width="88" height="56" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <text x="310" y="62" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">PDPT (9 b)</text>
+                <text x="310" y="81" text-anchor="middle" font-family="monospace" font-size="10" fill="#3b3b38">38..30</text>
+
+                <rect x="355" y="38" width="88" height="56" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <text x="399" y="62" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">PD (9 b)</text>
+                <text x="399" y="81" text-anchor="middle" font-family="monospace" font-size="10" fill="#3b3b38">29..21</text>
+
+                <rect x="444" y="38" width="88" height="56" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <text x="488" y="62" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#141413">PT (9 b)</text>
+                <text x="488" y="81" text-anchor="middle" font-family="monospace" font-size="10" fill="#3b3b38">20..12</text>
+
+                <rect x="536" y="38" width="124" height="56" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="598" y="62" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#27536e">offset (12 b)</text>
+                <text x="598" y="81" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">11..0 (0..4095)</text>
+
+                <!-- Hand-worked example boxes -->
+                <text x="16" y="122" font-family="monospace" font-size="10.5" font-weight="600" fill="#141413">WORKED EXAMPLE 1: 0x0000_1234_5678_9abc (bit 47 = 0 &rarr; lower user half)</text>
+                <rect x="16" y="132" width="160" height="26" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" />
+                <text x="96" y="149" text-anchor="middle" font-family="monospace" font-size="10" fill="#62625c">0x0000</text>
+                <rect x="177" y="132" width="88" height="26" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="221" y="149" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">36 (0x024)</text>
+                <rect x="266" y="132" width="88" height="26" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="310" y="149" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">209 (0x0d1)</text>
+                <rect x="355" y="132" width="88" height="26" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="399" y="149" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">179 (0x0b3)</text>
+                <rect x="444" y="132" width="88" height="26" fill="#edf4ee" stroke="#bdd4c1" stroke-width="1" />
+                <text x="488" y="149" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">393 (0x189)</text>
+                <rect x="536" y="132" width="124" height="26" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="598" y="149" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">0xabc (2,748)</text>
+
+                <!-- Worked example 2: Soliton kernel base -->
+                <text x="16" y="182" font-family="monospace" font-size="10.5" font-weight="600" fill="#141413">WORKED EXAMPLE 2: 0xffff_ffff_8000_0000 (Soliton kernel base, bit 47 = 1)</text>
+                <rect x="16" y="192" width="160" height="26" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" />
+                <text x="96" y="209" text-anchor="middle" font-family="monospace" font-size="10" fill="#62625c">0xffff</text>
+                <rect x="177" y="192" width="88" height="26" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="221" y="209" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">511</text>
+                <rect x="266" y="192" width="88" height="26" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="310" y="209" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">510</text>
+                <rect x="355" y="192" width="88" height="26" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="399" y="209" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">0</text>
+                <rect x="444" y="192" width="88" height="26" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="488" y="209" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">0</text>
+                <rect x="536" y="192" width="124" height="26" fill="#ebf2f6" stroke="#b9d0de" stroke-width="1" />
+                <text x="598" y="209" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">0x000</text>
+
+                <text x="16" y="238" font-family="monospace" font-size="10" fill="#3b3b38">Arithmetic check: 9 + 9 + 9 + 9 + 12 = 48 translated bits; bits 63..48 must copy bit 47 (canonical rule).</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> Splitting a 48-bit canonical virtual address into four 9-bit
+              indices and a 12-bit offset — verified on both a user address and Soliton's
+              higher-half kernel base.
+            </figcaption>
+          </figure>
+
+          <p id="p-2-3">
+            <a class="p-num" href="#p-2-3" aria-label="Link to paragraph 2.3">&para;2.3</a>
+            Why does hardware forbid using bits <code>63..48</code> freely? That is the
+            <a class="term" href="#mn-3" id="t-mn-3">canonical address</a> rule: bits
+            <code>63..48</code> must all equal bit <code>47</code> (creating a lower half
+            <code>0..0x0000_7fff_ffff_ffff</code> and a higher half
+            <code>0xffff_8000_0000_0000..u64::MAX</code> with an unreachable hole between them).
+            Why did AMD64 designers invent this seemingly strange gap? Historical foresight! On
+            early 32-bit CPUs, clever programs stashed tag bits in unused upper pointer bits —
+            and crashed everywhere when 32-bit CPUs widened to full 32-bit addresses. Forcing
+            hardware to raise <code>#GP</code> on any non-canonical pointer guarantees no program
+            can abuse bits <code>63..48</code>, reserving them cleanly for future 5-level paging
+            (Intel <strong>LA57</strong>, 57-bit addresses).<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+          </p>
+          <aside class="margin-note" id="mn-3">
+            <span class="mn-num">M3</span><strong>Canonical address</strong> — a 64-bit virtual
+            address whose top 16 bits are sign-extensions of bit 47 (<code>vaddr &gt;&gt; 47</code>
+            is either <code>0</code> or <code>0x1_ffff</code>). Any other bit pattern faults with
+            <code>#GP</code>.
+            <a class="ref-back" href="#t-mn-3" aria-label="Return to term canonical address">&hookleftarrow;</a>
+          </aside>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 198" role="img" aria-labelledby="walk-t walk-d">
+                <title id="walk-t">Four-level hardware page walk from CR3 through PML4, PDPT, PD, and PT to physical RAM</title>
+                <desc id="walk-d">Six horizontal steps chained by arrows: CR3 provides physical address of PML4; PML4[idx4] points to PDPT; PDPT[idx3] points to PD (or stops early at a 1 GiB huge page); PD[idx2] points to PT (or stops early at a 2 MiB huge page); PT[idx1] gives the 4 KiB physical frame; adding the 12-bit offset reaches the final physical byte. A TLB fast-path cache bypass runs above.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">HARDWARE PAGE-TABLE WALK · FOUR MEMORY READS ON A TLB MISS</text>
+
+                <!-- TLB shortcut -->
+                <rect x="190" y="32" width="300" height="24" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="340" y="48" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#25563b">TLB CACHE HIT? (~1 cycle bypasses all 4 reads!)</text>
+
+                <!-- Walk boxes -->
+                <rect x="16" y="76" width="84" height="62" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="58" y="98" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="600" fill="#5e4b27">CR3</text>
+                <text x="58" y="116" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Root phys</text>
+                <text x="58" y="130" text-anchor="middle" font-family="monospace" font-size="9" fill="#5e4b27">+ PCID</text>
+
+                <line x1="100" y1="107" x2="116" y2="107" stroke="#141413" stroke-width="1.1" />
+                <polygon points="120,107 114,103 114,111" fill="#141413" />
+
+                <rect x="122" y="76" width="96" height="62" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="170" y="96" text-anchor="middle" font-family="monospace" font-size="10" font-weight="600" fill="#141413">PML4</text>
+                <text x="170" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">[bits 47..39]</text>
+                <text x="170" y="129" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#62625c">512 entries</text>
+
+                <line x1="218" y1="107" x2="234" y2="107" stroke="#141413" stroke-width="1.1" />
+                <polygon points="238,107 232,103 232,111" fill="#141413" />
+
+                <rect x="240" y="76" width="96" height="62" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="288" y="96" text-anchor="middle" font-family="monospace" font-size="10" font-weight="600" fill="#141413">PDPT</text>
+                <text x="288" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">[bits 38..30]</text>
+                <text x="288" y="129" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#62625c">PS=1 &rarr; 1 GiB</text>
+
+                <line x1="336" y1="107" x2="352" y2="107" stroke="#141413" stroke-width="1.1" />
+                <polygon points="356,107 350,103 350,111" fill="#141413" />
+
+                <rect x="358" y="76" width="96" height="62" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="406" y="96" text-anchor="middle" font-family="monospace" font-size="10" font-weight="600" fill="#141413">PD</text>
+                <text x="406" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">[bits 29..21]</text>
+                <text x="406" y="129" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#62625c">PS=1 &rarr; 2 MiB</text>
+
+                <line x1="454" y1="107" x2="470" y2="107" stroke="#141413" stroke-width="1.1" />
+                <polygon points="474,107 468,103 468,111" fill="#141413" />
+
+                <rect x="476" y="76" width="88" height="62" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="520" y="96" text-anchor="middle" font-family="monospace" font-size="10" font-weight="600" fill="#141413">PT</text>
+                <text x="520" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">[bits 20..12]</text>
+                <text x="520" y="129" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#62625c">4 KiB leaf</text>
+
+                <line x1="564" y1="107" x2="578" y2="107" stroke="#27536e" stroke-width="1.2" />
+                <polygon points="582,107 576,103 576,111" fill="#27536e" />
+
+                <rect x="584" y="76" width="80" height="62" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="624" y="96" text-anchor="middle" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">RAM</text>
+                <text x="624" y="113" text-anchor="middle" font-family="monospace" font-size="9" fill="#141413">frame +</text>
+                <text x="624" y="129" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">offset</text>
+
+                <text x="16" y="166" font-family="sans-serif" font-size="10" fill="#3b3b38">Huge pages (PS=1 at PD or PDPT) stop early: 1 TLB slot covers 2 MiB (512&times;) or 1 GiB (262,144&times; reach).</text>
+                <text x="16" y="184" font-family="sans-serif" font-size="9.5" fill="#62625c">Any entry along the walk with PRESENT=0 or failing USER/WRITABLE/NX checks raises #PF with CR2 = faulting VA.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> The four-level hardware page walk performed automatically on
+              every <a class="term is-long" href="#g-tlb-pcid" id="t-g-tlb-pcid">TLB miss</a>, plus
+              how 2 MiB and 1 GiB huge pages short-circuit the walk.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · Why Soliton does it this way: history, pros/cons, refuse-don't-truncate -->
+        <section id="why-pure-logic">
+          <h2><span class="sec-num">03</span>Why Pure Host-Testable Types That Refuse Instead of Truncating?</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Across production OSes, page-table handling splits into two layers: <em>bit-format
+            encoding</em> (what Intel/AMD manuals require in each 64-bit word) and <em>live table
+            mutation</em> (allocating frames, writing entries, shooting down remote TLBs). Linux
+            supports both 4-level and 5-level (LA57) trees via C macros; FreeBSD encapsulates
+            architecture-specific walks inside <code>pmap.c</code>; xv6-riscv uses clean 3-level
+            Sv39 tables; and many Rust hobby kernels delegate bit packing to the third-party
+            <code>x86_64</code> crate.<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            Soliton deliberately separates pure bit logic (<code>kernel/arch/src/paging.rs</code>,
+            zero <code>unsafe</code>, runs on Linux host in milliseconds!) from live address-space
+            mutation (<code>kernel/arch/src/address_space.rs</code> + <code>frames.rs</code>). And
+            Soliton applies one strict safety rule that prevents a terrifying real-world bug:
+            <strong>refuse misaligned frames with <code>None</code> — never silently mask them
+            down!</strong>
+          </p>
+
+          <p id="p-3-3">
+            <a class="p-num" href="#p-3-3" aria-label="Link to paragraph 3.3">&para;3.3</a>
+            Prove to yourself why naive OR-ing is catastrophic. Look at Figure 03: bits
+            <code>0..11</code> of a 64-bit PTE hold the permission flags (bit 0 =
+            <code>PRESENT</code>, bit 1 = <code>WRITABLE</code>, bit 2 = <code>USER</code>, bit 8 =
+            <code>GLOBAL</code>). If a buggy caller passes a misaligned physical address like
+            <code>0x0010_2004</code> into an unchecked <code>frame | flags | PRESENT</code>
+            constructor, bit 2 of that address (<code>0x4</code>) lands squarely on
+            <code>Pte::USER</code> — <strong>silently exposing a kernel page to Ring 3 user
+            space!</strong> And even if a helper silently masks <code>frame &amp; !0xfff</code>, a
+            buggy 2 MiB huge-page caller passing a 4 KiB-aligned frame would silently remap to a
+            completely different physical address up to 2 MiB earlier! Returning <code>Option&lt;Pte&gt;</code>
+            forces every bug to fail loudly at construction time.
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 212" role="img" aria-labelledby="pte-t pte-d">
+                <title id="pte-t">64-bit x86-64 Page-Table Entry (PTE) bit layout and misaligned-frame hazard</title>
+                <desc id="pte-d">64-bit bar: bit 63 NX (No Execute), bits 62 to 52 OS/PKU ignored/reserved, bits 51 to 12 Physical Frame Address (40 bits, 4 KiB aligned), and bits 11 to 0 Flags (bits 11..9 OS-avail, 8 G Global, 7 PS/PAT, 6 D Dirty, 5 A Accessed, 4 PCD, 3 PWT, 2 U/S User, 1 R/W Writable, 0 P Present). Below, callout highlights how passing 0x102004 without alignment rejection flips bit 2 (USER).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">64-BIT PAGE-TABLE ENTRY (PTE) · INTEL SDM VOL. 3A TABLE 4-6</text>
+
+                <!-- 64-bit bar -->
+                <rect x="16" y="38" width="54" height="54" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="43" y="61" text-anchor="middle" font-family="monospace" font-size="10.5" font-weight="600" fill="#5e4b27">NX</text>
+                <text x="43" y="80" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#5e4b27">63</text>
+
+                <rect x="70" y="38" width="96" height="54" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="118" y="61" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#62625c">Avail / PKU</text>
+                <text x="118" y="80" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#62625c">62..52</text>
+
+                <rect x="166" y="38" width="234" height="54" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="283" y="61" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="600" fill="#25563b">Physical Frame Address (40 bits)</text>
+                <text x="283" y="80" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">bits 51..12 (low 12 bits MUST be 0)</text>
+
+                <rect x="400" y="38" width="264" height="54" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="532" y="58" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="600" fill="#27536e">Hardware Control &amp; Permission Bits</text>
+                <text x="532" y="78" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#141413">11..9 | G8 | H7 | D6 | A5 | CD4 | WT3 | U2 | W1 | P0</text>
+
+                <!-- Legend / hazard -->
+                <text x="16" y="122" font-family="sans-serif" font-size="9.5" fill="#141413"><tspan font-weight="600">Bit 0 (P):</tspan> Present · <tspan font-weight="600">Bit 1 (W):</tspan> Writable · <tspan font-weight="600">Bit 2 (U):</tspan> Ring 3 · <tspan font-weight="600">Bit 63 (NX):</tspan> No-Exec (needs EFER.NXE=1)</text>
+                <text x="16" y="142" font-family="sans-serif" font-size="9.5" fill="#3b3b38"><tspan font-weight="600">Bit 7 (HUGE/PAT):</tspan> 1 GiB/2 MiB huge leaf in PDPT/PD; selects Page Attribute Table in PT (level-polymorphic).</text>
+                <rect x="16" y="156" width="648" height="44" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="28" y="174" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">WHY SOLITON REFUSES MISALIGNED FRAMES:</text>
+                <text x="28" y="191" font-family="sans-serif" font-size="9.5" fill="#141413">Unchecked 0x102004 | PRESENT flips bit 2 = USER (Ring-3 escalation). Pte::leaf_4k(0x102004, 0) returns None!</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Every control bit of an x86-64 PTE and the privilege-forging
+              bug prevented by Soliton's alignment-checked constructors.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 04 · Real Soliton realization: paging.rs walkthrough -->
+        <section id="real-code">
+          <h2><span class="sec-num">04</span>What Result We Build: Walking Through Real <code>paging.rs</code></h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Now read Soliton's actual canonical check, address splitter, and PTE constructors in
+            <code>kernel/arch/src/paging.rs</code>. Every single function is <code>const fn</code>
+            with zero hardware side effects:<a class="cite" id="cite-5" href="#ref-5" aria-label="Reference 5">[5]</a>
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/paging.rs · lines 30–71 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code><span class="tok-kw">pub const fn</span> is_canonical(vaddr: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">bool</span> {<a class="code-mark" href="#cn-a1">01</a>
+    <span class="tok-kw">let</span> high = vaddr &gt;&gt; <span class="tok-nu">47</span>;
+    high == <span class="tok-nu">0</span> || high == <span class="tok-nu">0x1_ffff</span>
+}
+
+<span class="tok-kw">const fn</span> level_index(vaddr: <span class="tok-ty">u64</span>, shift: <span class="tok-ty">u32</span>) -&gt; <span class="tok-ty">u16</span> {
+    ((vaddr &gt;&gt; shift) &amp; <span class="tok-nu">0x1ff</span>) <span class="tok-kw">as</span> <span class="tok-ty">u16</span>
+}
+
+<span class="tok-kw">impl</span> <span class="tok-ty">VaddrParts</span> {
+    <span class="tok-kw">pub const fn</span> split_4k(vaddr: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">Self</span>&gt; {<a class="code-mark" href="#cn-a2">02</a>
+        <span class="tok-kw">if</span> !is_canonical(vaddr) {
+            <span class="tok-kw">return</span> <span class="tok-ty">None</span>;
+        }
+        <span class="tok-ty">Some</span>(<span class="tok-ty">Self</span> {
+            pml4: level_index(vaddr, <span class="tok-nu">39</span>),
+            pdpt: level_index(vaddr, <span class="tok-nu">30</span>),
+            pd: level_index(vaddr, <span class="tok-nu">21</span>),
+            pt: level_index(vaddr, <span class="tok-nu">12</span>),
+            offset: vaddr &amp; (<span class="tok-ty">PAGE_SIZE_4K</span> - <span class="tok-nu">1</span>),
+        })
+    }
+}</code></pre>
+            <ol class="code-notes">
+              <li id="cn-a1">
+                <span class="note-num">01</span>
+                <span>Shifting right by 47 extracts the top 17 bits (bit 47 plus bits 63..48): all-zeros (<code>0</code>) means valid lower half, all-ones (<code>0x1_ffff</code>, seventeen 1-bits) means valid higher half; every other value sits in the non-canonical hole.</span>
+              </li>
+              <li id="cn-a2">
+                <span class="note-num">02</span>
+                <span><code>split_4k</code> refuses non-canonical addresses upfront (matching hardware's <code>#GP</code>), then masks each 9-bit level with <code>0x1ff</code> (511). Siblings <code>split_2m</code> and <code>split_1g</code> fold lower indices into <code>offset</code> for huge pages.</span>
+              </li>
+            </ol>
+          </figure>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            Next, look at <code>Pte::table</code>, <code>Pte::leaf_4k</code>, and
+            <code>Cr3::new</code>: notice how every alignment precondition is checked once at the
+            constructor boundary, and how <code>Pte::table</code> strips the leaf-only
+            <code>DIRTY</code> bit so future page-table walkers can cleanly distinguish intermediate
+            pointers from leaf pages:
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/paging.rs · lines 157–184 &amp; 275–290</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code>    <span class="tok-kw">pub const fn</span> table(frame: <span class="tok-ty">u64</span>, flags: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">Self</span>&gt; {<a class="code-mark" href="#cn-b1">01</a>
+        <span class="tok-kw">if</span> frame &amp; (<span class="tok-ty">PAGE_SIZE_4K</span> - <span class="tok-nu">1</span>) != <span class="tok-nu">0</span> { <span class="tok-kw">return</span> <span class="tok-ty">None</span>; }
+        <span class="tok-ty">Some</span>(<span class="tok-ty">Self</span>((frame &amp; <span class="tok-ty">FRAME_MASK_4K</span>) | flags &amp; !<span class="tok-ty">Self</span>::<span class="tok-ty">DIRTY</span> | <span class="tok-ty">Self</span>::<span class="tok-ty">PRESENT</span>))
+    }
+
+    <span class="tok-kw">pub const fn</span> leaf_4k(frame: <span class="tok-ty">u64</span>, flags: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">Self</span>&gt; {
+        <span class="tok-kw">if</span> frame &amp; (<span class="tok-ty">PAGE_SIZE_4K</span> - <span class="tok-nu">1</span>) != <span class="tok-nu">0</span> { <span class="tok-kw">return</span> <span class="tok-ty">None</span>; }
+        <span class="tok-ty">Some</span>(<span class="tok-ty">Self</span>((frame &amp; <span class="tok-ty">FRAME_MASK_4K</span>) | flags | <span class="tok-ty">Self</span>::<span class="tok-ty">PRESENT</span>))
+    }
+
+    <span class="tok-kw">pub const fn</span> leaf_2m(frame: <span class="tok-ty">u64</span>, flags: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">Self</span>&gt; {<a class="code-mark" href="#cn-b2">02</a>
+        <span class="tok-kw">if</span> frame &amp; (<span class="tok-ty">PAGE_SIZE_2M</span> - <span class="tok-nu">1</span>) != <span class="tok-nu">0</span> { <span class="tok-kw">return</span> <span class="tok-ty">None</span>; }
+        <span class="tok-ty">Some</span>(<span class="tok-ty">Self</span>((frame &amp; <span class="tok-ty">FRAME_MASK_2M</span>) | flags | <span class="tok-ty">Self</span>::<span class="tok-ty">HUGE</span> | <span class="tok-ty">Self</span>::<span class="tok-ty">PRESENT</span>))
+    }
+
+    <span class="tok-cm">// Cr3 packs the 4 KiB PML4 physical frame + optional 12-bit PCID + bit 63 NOFLUSH</span>
+    <span class="tok-kw">pub const fn</span> new(frame: <span class="tok-ty">u64</span>, pcid: <span class="tok-ty">Option</span>&lt;<span class="tok-ty">Pcid</span>&gt;) -&gt; <span class="tok-ty">Option</span>&lt;<span class="tok-ty">Self</span>&gt; {<a class="code-mark" href="#cn-b3">03</a>
+        <span class="tok-kw">if</span> frame &amp; (<span class="tok-ty">PAGE_SIZE_4K</span> - <span class="tok-nu">1</span>) != <span class="tok-nu">0</span> { <span class="tok-kw">return</span> <span class="tok-ty">None</span>; }
+        <span class="tok-kw">let</span> tag = <span class="tok-kw">match</span> pcid { <span class="tok-ty">Some</span>(p) =&gt; p.<span class="tok-nu">0</span> <span class="tok-kw">as</span> <span class="tok-ty">u64</span>, <span class="tok-ty">None</span> =&gt; <span class="tok-nu">0</span> };
+        <span class="tok-ty">Some</span>(<span class="tok-ty">Self</span>(tag | (frame &amp; <span class="tok-ty">FRAME_MASK_4K</span>)))
+    }</code></pre>
+            <ol class="code-notes">
+              <li id="cn-b1">
+                <span class="note-num">01</span>
+                <span><code>Pte::table</code> strips <code>DIRTY</code> (bit 6, meaningless on non-leaf pointers) and always sets <code>PRESENT</code>, preventing broken half-built table pointers.</span>
+              </li>
+              <li id="cn-b2">
+                <span class="note-num">02</span>
+                <span><code>leaf_2m</code> enforces full 2 MiB alignment (bits <code>20..0 == 0</code>) and automatically sets <code>HUGE</code> (bit 7) — refusing misaligned addresses instead of silently shifting them onto an unrelated frame.</span>
+              </li>
+              <li id="cn-b3">
+                <span class="note-num">03</span>
+                <span><code>Cr3::new</code> validates 4 KiB alignment and packs an optional 12-bit <code>Pcid</code> (<code>1..=4095</code>) into bits <code>11..0</code>. Beware: setting bit 63 (<code>PCID_NOFLUSH</code>) when <code>CR4.PCIDE == 0</code> raises <code>#GP</code> in hardware!</span>
+              </li>
+            </ol>
+          </figure>
+
+          <p id="p-4-3">
+            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
+            <strong>How this connects to the rest of Soliton today:</strong> Since these pure types
+            landed, Soliton built two full live subsystems directly on top of them on
+            <code>main</code>: <code>kernel/arch/src/frames.rs</code> (physical frame allocation
+            from Limine's memory map + buddy window) and <code>kernel/arch/src/address_space.rs</code>
+            (which clones the higher-half kernel entries into fresh PML4s and maps isolated Ring-3
+            user processes for all eleven ADR-028 negative boots!). Because <code>paging.rs</code>
+            proved every bit position first, live address-space bring-up had zero bit-encoding
+            bugs.
+          </p>
+        </section>
+
+        <!-- 05 · How to check & completeness -->
+        <section id="check-and-complete">
+          <h2><span class="sec-num">05</span>How We Check It &amp; How We Know It Is Complete</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Run <code>cargo nextest run -p sol-arch paging::</code> on your Linux host. Eleven
+            deterministic unit tests execute in under a second and verify: (1) canonical bounds on
+            both sides of the hole (<code>0x0000_7fff_ffff_ffff</code>,
+            <code>0x0000_8000_0000_0000</code>, <code>0xffff_7fff_ffff_ffff</code>,
+            <code>0xffff_8000_0000_0000</code>), (2) the exact hand-worked split of
+            <code>0x1234_5678_9abc</code> and higher-half <code>0xffff_ffff_8000_0000</code>,
+            (3) 2 MiB and 1 GiB huge-page folding, (4) alignment rejection on every constructor,
+            (5) exact Intel SDM bit positions for all PTE flags including <code>NO_EXECUTE</code>
+            (bit 63), and (6) <code>Pcid</code> bounds (rejecting <code>4096</code>) and
+            <code>Cr3</code> round-trips.<a class="cite" href="#ref-5" aria-label="Reference 5">[5]</a>
+          </p>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            <strong>Honest limits &amp; reversal conditions:</strong> Notice two deliberate design
+            choices we document openly. First, <code>VaddrParts::join()</code> returns the 48-bit
+            offset bits without forcing sign-extension so callers stay explicit about user vs
+            kernel half; if Soliton ever adopts 5-level paging (LA57 for &gt; 256 TiB RAM), a
+            <code>pml5</code> field extends this struct cleanly. Second, physical addresses above
+            <code>MAXPHYS</code> (<code>1 &lt;&lt; 52</code>) are masked by <code>FRAME_MASK_4K</code>
+            — a future hardening step may also check the CPU's runtime
+            <code>CPUID 0x8000_0008</code> physical width (e.g., 39 or 46 bits) so reserved
+            high-physical bits can never trigger reserved-bit <code>#PF</code>s. Next, in
+            <a href="../08/index.html">Entry 08</a>, we build the Interrupt Descriptor Table that
+            catches every <code>#PF</code> and hardware interrupt before anything can fault.
+          </p>
+        </section>
+
+        <!-- 06 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">06</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-tlb-pcid">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>TLB (Translation Lookaside Buffer) and PCID (Process-Context Identifier)</strong>
+                — Walking four levels of page tables in RAM on every memory load would slow a CPU
+                down by 4&times; or more (and even worse inside a VM, where each guest page-table
+                read triggers a nested host EPT walk — the Ingens OSDI 2016 study measured
+                SPEC <code>429.mcf</code> spending 47.5% of execution time in nested page walks!).
+                Every CPU core therefore caches recent <code>virtual &rarr; physical</code>
+                translations in a fast on-chip cache called the <strong>TLB</strong> (~1 cycle hit).
+                Historically, writing a new <code>CR3</code> on every context switch flushed the
+                entire TLB, forcing cold misses for every returning process. Modern x86-64 CPUs
+                support <strong>PCID</strong> (12-bit tags <code>1..=4095</code> in
+                <code>CR3[11:0]</code>) so translations from multiple processes coexist safely in
+                the TLB simultaneously without flushing on switch when bit 63
+                (<code>PCID_NOFLUSH</code>) is set!
+                <a class="ref-back" href="#t-g-tlb-pcid" aria-label="Return to term TLB miss">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 07 · References -->
+        <section id="references">
+          <h2><span class="sec-num">07</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Remzi &amp; Andrea Arpaci-Dusseau, <em>Operating Systems: Three Easy Pieces</em> (OSTEP), Ch. 18–20 "Paging", "TLBs", and "Smaller Tables" (open textbook) — mathematical intuition behind multi-level page tables. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Intel SDM Vol. 3A Ch. 4 "Paging" (§4.5 4-Level Paging, Table 4-6 PTE format, §4.10.1 PCIDs) — authoritative hardware specification. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>AMD64 Architecture Programmer's Manual Vol. 2 §5.3 "Long-Mode Page Translation" — canonical address rule and sign extension. <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>Soliton memory efficiency study, <code>docs/research/13-efficiency-memory.md</code> (Ingens OSDI 2016, Linux/FreeBSD/xv6 paging and PCID/TLB policies) and ADR-008. <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-5">
+              <span class="ref-id">[5]</span>
+              <span>Soliton repository, <code>kernel/arch/src/paging.rs</code> (494 LOC, 11 host unit tests), composed by <code>frames.rs</code> and <code>address_space.rs</code>. <a class="ref-back" href="#cite-5" aria-label="Return to citation 5">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../06/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">06 — The GDT, TSS, and Double-Fault Safety Net (gdt.rs)</span>
+          </a>
+          <a class="pager-link is-next" href="../08/index.html">
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">08 — Interrupts, Exceptions, and Naked Entry Stubs (idt.rs)</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#why-four-levels"><span class="toc-n">02</span>Why Four Levels?</a></li>
+          <li><a href="#why-pure-logic"><span class="toc-n">03</span>Refuse, Don't Truncate</a></li>
+          <li><a href="#real-code"><span class="toc-n">04</span>Real paging.rs Walkthrough</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">05</span>Checks, Limits &amp; Reversal</a></li>
+          <li><a href="#glossary"><span class="toc-n">06</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">07</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 07 · kernel/arch Part 2</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>

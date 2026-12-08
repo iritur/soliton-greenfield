@@ -743,6 +743,73 @@ a:hover {
   color: var(--ink-secondary);
 }
 
+/* Clickable paragraph numbers sitting in the empty 64px gutter between
+   the left margin column and central prose; aligned with .sec-num. */
+.prose p[id] {
+  position: relative;
+  scroll-margin-top: 28px;
+}
+
+.prose p[id]:target {
+  background: var(--accent-bg);
+  box-shadow: -8px 0 0 var(--accent-bg), 8px 0 0 var(--accent-bg);
+}
+
+.p-num {
+  position: absolute;
+  right: calc(100% + 28px);
+  top: 0.36em;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--muted);
+  text-decoration: none;
+  opacity: 0.72;
+  white-space: nowrap;
+}
+
+.p-num:hover,
+.prose p[id]:target > .p-num {
+  color: var(--accent-ink);
+  opacity: 1;
+  text-decoration: underline;
+  text-decoration-color: var(--accent-line);
+}
+
+/* Dashed-underline technical terms linking to left-column short glosses
+   (.margin-note) or end-of-post extended concept notes (#glossary). */
+.term {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-style: dashed;
+  text-decoration-color: var(--accent-ink);
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1.25px;
+  cursor: pointer;
+}
+
+.term.is-long {
+  text-decoration-color: var(--todo-ink);
+}
+
+.term:hover,
+.term:focus-visible {
+  color: var(--accent-ink);
+  background: var(--accent-bg);
+  text-decoration-color: var(--accent-ink);
+}
+
+.margin-note {
+  scroll-margin-top: 28px;
+}
+
+.margin-note:target {
+  border-top-color: var(--accent-ink);
+  background: var(--accent-bg);
+  padding: 6px 8px 8px;
+}
+
 .prose strong {
   color: var(--ink);
   font-weight: 600;
@@ -1411,6 +1478,11 @@ a:hover {
 
   .prose h2 .sec-num {
     position: static;
+  }
+
+  .p-num {
+    position: static;
+    margin-right: 7px;
   }
 
   .toc-rail {
