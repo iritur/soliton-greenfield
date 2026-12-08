@@ -218,40 +218,40 @@
           </a>
         </li>
 
-        <li class="entry-item is-planned">
-          <div class="entry-planned-row">
+        <li class="entry-item">
+          <a class="entry-link" href="10/index.html">
             <span class="entry-num">10</span>
             <span>
-              <span class="entry-title">Bootstrapping Serial, GOP Framebuffer &amp; 8-Byte Diagnostics (<code>SolError</code> / <code>sol-diag</code>)</span>
+              <span class="entry-title">Bootstrapping Serial, GOP Framebuffer, and 8-Byte Diagnostics (<code>serial.rs</code>, <code>fb.rs</code>, <code>SolError</code> &amp; <code>sol-diag</code>)</span>
               <span class="entry-summary">
-                Planned — UART 16550 port I/O, linear framebuffer rendering, generated 8-byte
-                <code>SolError</code>, and lockless per-CPU binary diagnostic rings. See
-                <a href="01/index.html#realization-plan">Entry 01</a> for the full 22-unit syllabus
-                through M5 self-hosting.
+                Capability-scoped 16550 UART port I/O, linear GOP scanline pitch math &amp; volatile
+                VRAM writes, zero-padding 8-byte <code>SolError</code> wire encoding, and 32-byte
+                lockless per-CPU binary diagnostic rings (ADR-026).
               </span>
             </span>
             <span class="entry-meta">
-              Planned<br />
+              2026-12-08<br />
               <span class="entry-tag">M0.4 · M1.1</span>
             </span>
-          </div>
+          </a>
         </li>
 
-        <li class="entry-item is-planned">
-          <div class="entry-planned-row">
+        <li class="entry-item">
+          <a class="entry-link" href="11/index.html">
             <span class="entry-num">11</span>
             <span>
-              <span class="entry-title">Local APIC, Legacy PIC Masking &amp; 8-Core SMP Bring-Up</span>
+              <span class="entry-title">Local APIC, Legacy PIC Masking, and 8-Core SMP Bring-Up (<code>apic.rs</code>, <code>smp.rs</code> &amp; <code>percpu.rs</code>)</span>
               <span class="entry-summary">
-                Planned — mapping the LAPIC through HHDM, waking Application Processors via Limine
-                MP, per-CPU GS base, directed IPIs, and verifying 8-core timers in QEMU/KVM.
+                Silencing the 1981 8259 PICs to avoid IRQ0/#DF collisions, xAPIC MMIO &amp;
+                <code>send_ipi</code> register order, Limine MP's 8-stage AP ladder, the
+                <code>SMP_GO</code> race barrier, and the <code>swapgs</code> inversion trap.
               </span>
             </span>
             <span class="entry-meta">
-              Planned<br />
-              <span class="entry-tag">M1.2 · SMP</span>
+              2026-12-08<br />
+              <span class="entry-tag">M1.2 · 8-Core SMP</span>
             </span>
-          </div>
+          </a>
         </li>
 
         <li class="entry-item is-planned">

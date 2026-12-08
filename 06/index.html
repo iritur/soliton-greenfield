@@ -393,11 +393,57 @@
             The first draft of <code>SegmentDescriptor::tss64(base, len)</code> ended its bitwise
             OR chain at bit 48, forgetting <code>(((base &gt;&gt; 24) &amp; 0xff) &lt;&lt; 56)</code>
             (byte 7 = base bits <code>24..31</code>), and <code>SystemDescriptorUpper</code> masked
-            bits <code>32..63</code> to only 24 bits! Because Soliton lives in the higher half
-            (<code>0xffff_ffff_8000_0000</code>), <code>ltr</code> loaded a corrupted base pointing
-            nowhere — and boot died without a message until we added
-            <code>tss_descriptor_encodes_base_limit_and_type</code> to pin every single byte!
+            bits <code>32..63</code> to only 24 bits! Work a concrete higher-half TSS address
+            (<code>base = 0xffff_ffff_8002_4100</code>, <code>len = 111 = 0x006f</code>) by hand to
+            see how lethal dropping one byte is:
           </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 198" role="img" aria-labelledby="tssbug-t tssbug-d">
+                <title id="tssbug-t">Hand-worked 16-byte TSS descriptor encoding showing how dropping byte 7 corrupted the higher-half base</title>
+                <desc id="tssbug-d">Concrete encoding of base 0xffff_ffff_8002_4100 and limit 0x006f into 16 little-endian bytes: 6f 00 00 41 02 89 00 80 followed by ff ff ff ff 00 00 00 00. Bottom comparison shows Bug 1 leaving byte 7 as 00, turning the CPU's decoded address into 0xffff_ffff_0002_4100 (2 GiB lower, unmapped RAM).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WORKED BYTE ENCODING · base = 0xffff_ffff_8002_4100, limit = 111 (0x006f)</text>
+
+                <!-- Correct 16 bytes -->
+                <text x="16" y="44" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">CORRECT 16 BYTES IN RAM (LITTLE-ENDIAN):</text>
+                <rect x="16" y="52" width="76" height="34" fill="#ffffff" stroke="#141413" stroke-width="1" />
+                <text x="54" y="73" text-anchor="middle" font-family="monospace" font-size="10" fill="#141413">6f 00</text>
+                <rect x="92" y="52" width="110" height="34" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="147" y="73" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">00 41 02</text>
+                <rect x="202" y="52" width="44" height="34" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
+                <text x="224" y="73" text-anchor="middle" font-family="monospace" font-size="10" fill="#27536e">89</text>
+                <rect x="246" y="52" width="44" height="34" fill="#ffffff" stroke="#141413" stroke-width="1" />
+                <text x="268" y="73" text-anchor="middle" font-family="monospace" font-size="10" fill="#141413">00</text>
+                <rect x="290" y="52" width="52" height="34" fill="#edf4ee" stroke="#25563b" stroke-width="1.4" />
+                <text x="316" y="73" text-anchor="middle" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">80</text>
+                <rect x="352" y="52" width="156" height="34" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="430" y="73" text-anchor="middle" font-family="monospace" font-size="10" fill="#25563b">ff ff ff ff</text>
+                <rect x="508" y="52" width="156" height="34" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="586" y="73" text-anchor="middle" font-family="monospace" font-size="10" fill="#62625c">00 00 00 00</text>
+
+                <!-- Labels under bytes -->
+                <text x="54" y="102" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">lim 0..15</text>
+                <text x="147" y="102" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">base 0..23</text>
+                <text x="224" y="102" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#27536e">attr</text>
+                <text x="268" y="102" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">fl/l</text>
+                <text x="316" y="102" text-anchor="middle" font-family="monospace" font-size="8.5" font-weight="600" fill="#25563b">b 24..31</text>
+                <text x="430" y="102" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">base 32..63</text>
+                <text x="586" y="102" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">reserved 0</text>
+
+                <!-- Bug comparison box -->
+                <rect x="16" y="118" width="648" height="66" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="28" y="138" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">BUG 1 (ba1c9be): DROPPING BYTE 7 CHANGED 0x80 &rarr; 0x00</text>
+                <text x="28" y="156" font-family="monospace" font-size="9.5" fill="#141413">Expected TSS addr: 0xffff_ffff_8002_4100   |   CPU decoded: 0xffff_ffff_0002_4100 (UNMAPPED!)</text>
+                <text x="28" y="174" font-family="sans-serif" font-size="9.5" fill="#5e4b27">ltr accepted the descriptor silently; the first fault tried to read IST1 from unmapped RAM &rarr; triple fault.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Hand-worked byte encoding of a higher-half TSS descriptor
+              showing how missing byte 7 shifted the address by 2 GiB (<code>0x8000_0000</code>).
+            </figcaption>
+          </figure>
 
           <p id="p-5-3">
             <a class="p-num" href="#p-5-3" aria-label="Link to paragraph 5.3">&para;5.3</a>

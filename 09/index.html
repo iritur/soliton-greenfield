@@ -186,15 +186,56 @@
           </ul>
           <p id="p-3-3">
             <a class="p-num" href="#p-3-3" aria-label="Link to paragraph 3.3">&para;3.3</a>
-            <strong>Boom — instant <code>u64</code> overflow on a 5-second sleep!</strong> In C or
-            release-mode unchecked arithmetic, that wraps silently into a tiny garbage number and
-            fires the timer four seconds early! Even dividing first (<code>(delay_ns / 10^9) * freq_hz</code>)
-            fails because any sub-second delay like <code>500_000 ns</code> truncates straight to
-            <code>0</code>! The clean, exact solution in Soliton's <code>tsc.rs</code> is to widen
-            both operands to <strong><code>u128</code></strong> (which holds up to
-            <code>3.4 &times; 10<sup>38</sup></code>), divide by <code>1_000_000_000</code>, and
-            convert safely back via <code>u64::try_from(ticks).ok()</code>.<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+            <strong>Boom — instant <code>u64</code> overflow on a 5-second sleep!</strong> Check
+            what wrapping arithmetic actually produces:
+            <code>20,000,000,000,000,000,000 &minus; 2<sup>64</sup> = 1,553,255,926,290,448,384</code>,
+            which divides by <code>10<sup>9</sup></code> to <code>1.55 &times; 10<sup>9</sup></code>
+            ticks — firing a <strong>5.00-second</strong> timer after just <strong>0.39
+            seconds</strong>! Even dividing first (<code>(delay_ns / 10^9) * freq_hz</code>) fails
+            because any sub-second delay like <code>500_000 ns</code> truncates straight to
+            <code>0</code>! Widening to <strong><code>u128</code></strong> solves both problems
+            cleanly:<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
           </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 198" role="img" aria-labelledby="ovf-t ovf-d">
+                <title id="ovf-t">Visualizing u64 overflow on a 5-second 4 GHz timer versus safe u128 conversion and rdtsc EDX:EAX merge</title>
+                <desc id="ovf-d">Top panel compares a 64-bit ceiling of 1.84 times 10^19 against the 5-second 4 GHz product of 2.00 times 10^19, showing how u64 wraparound turns 5.00 seconds into 0.39 seconds while u128 computes the exact 20,000,000,000 ticks. Bottom panel shows how rdtsc returns 32-bit EDX and 32-bit EAX reassembled via (u64::from(EDX) &lt;&lt; 32) | u64::from(EAX).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WORKED ARITHMETIC · u64 WRAPAROUND (5.00 s &rarr; 0.39 s) &amp; rdtsc 64-BIT MERGE</text>
+
+                <!-- Overflow comparison -->
+                <rect x="16" y="34" width="320" height="72" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="26" y="52" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">NAIVE u64 (5 s @ 4 GHz)</text>
+                <text x="26" y="70" font-family="monospace" font-size="9" fill="#141413">5e9 &times; 4e9 = 2.00e19 &gt; 1.84e19</text>
+                <text x="26" y="86" font-family="monospace" font-size="9" fill="#5e4b27">wraps &rarr; 1.55e9 ticks = 0.39 s!</text>
+                <text x="26" y="100" font-family="sans-serif" font-size="9" fill="#62625c">Silent early wakeup by 4.61 s</text>
+
+                <rect x="348" y="34" width="316" height="72" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="358" y="52" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">SOLITON u128 INTERMEDIATE</text>
+                <text x="358" y="70" font-family="monospace" font-size="9" fill="#141413">u128 ceiling = 3.40e38 (exact!)</text>
+                <text x="358" y="86" font-family="monospace" font-size="9" fill="#25563b">2.00e19 / 1e9 = 20,000,000,000</text>
+                <text x="358" y="100" font-family="sans-serif" font-size="9" fill="#25563b">Exact 5.00 s; checked u64::try_from</text>
+
+                <!-- rdtsc merge -->
+                <text x="16" y="132" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">HOW rdtsc ASSEMBLES A 64-BIT COUNTER FROM TWO 32-BIT REGISTERS:</text>
+                <rect x="16" y="142" width="144" height="36" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="88" y="164" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">EDX (bits 63..32)</text>
+                <text x="176" y="164" text-anchor="middle" font-family="monospace" font-size="10" fill="#141413">&lt;&lt; 32  |</text>
+                <rect x="208" y="142" width="144" height="36" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="280" y="164" text-anchor="middle" font-family="monospace" font-size="9.5" fill="#27536e">EAX (bits 31..0)</text>
+                <line x1="352" y1="160" x2="380" y2="160" stroke="#141413" stroke-width="1.1" />
+                <polygon points="384,160 378,156 378,164" fill="#141413" />
+                <rect x="386" y="142" width="278" height="36" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <text x="525" y="164" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">u64 = (u64::from(hi) &lt;&lt; 32) | lo</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Why <code>u128</code> intermediate math prevents silent
+              5-second wraparound, and how <code>read_tsc()</code> merges <code>EDX:EAX</code>.
+            </figcaption>
+          </figure>
         </section>
 
         <!-- 04 · The Swapped CPUID Leaf 0x15 Bug Postmortem -->
@@ -249,7 +290,7 @@
               </svg>
             </div>
             <figcaption>
-              <strong>Figure 02</strong> How unpacking Intel's <code>(EAX=denom, EBX=numer,
+              <strong>Figure 03</strong> How unpacking Intel's <code>(EAX=denom, EBX=numer,
               ECX=crystal)</code> registers in prose order silently evaluated to <code>0 Hz</code>,
               and how one typed unpacking function eliminated the bug permanently.
             </figcaption>
@@ -378,7 +419,7 @@
               </svg>
             </div>
             <figcaption>
-              <strong>Figure 03</strong> How <code>tsc.rs</code> connects directly to
+              <strong>Figure 04</strong> How <code>tsc.rs</code> connects directly to
               <code>idt.rs</code> vector <code>0x20</code> and the Local APIC to drive Soliton's
               scheduler without a periodic timer tick.
             </figcaption>
@@ -475,9 +516,9 @@
             <span class="pager-dir">&larr; Previous Entry</span>
             <span class="pager-title">08 — Interrupts, Exceptions, and Naked Entry Stubs (idt.rs)</span>
           </a>
-          <a class="pager-link is-next" href="../milestones/index.html">
-            <span class="pager-dir">See Progress &rarr;</span>
-            <span class="pager-title">Milestones &amp; Timeline</span>
+          <a class="pager-link is-next" href="../10/index.html">
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">10 — Bootstrapping Serial, GOP Framebuffer &amp; 8-Byte Diagnostics</span>
           </a>
         </nav>
       </article>

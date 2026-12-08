@@ -290,6 +290,84 @@
             acknowledges the interrupt via the LAPIC's End-Of-Interrupt (EOI) MMIO register (mapped
             through Limine's HHDM), and hands control to the scheduler.
           </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 232" role="img" aria-labelledby="trace-t trace-d">
+                <title id="trace-t">Side-by-side hardware pointer chase for a Ring-3 Page Fault versus a Ring-0 Double Fault</title>
+                <desc id="trace-d">Two horizontal tracks: Top track shows Ring-3 null read hitting CR3 non-present page, setting CR2=0 and raising vector 14, reading IDT[14] selector 0x08 from GDT and kernel stack RSP0 from TSS to enter exc_pf_14 safely. Bottom track shows Ring-0 stack overflow failing to push #PF, escalating to #DF vector 8, reading IDT[8] with IST=1, loading TSS.IST1 pointing to the pristine 16 KiB DOUBLE_FAULT_STACK to prevent a silent triple fault.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WORKED HARDWARE TRACES · HOW IDT, GDT, TSS &amp; CR3 CHAIN ON REAL FAULTS</text>
+
+                <!-- Track A: Ring-3 #PF -->
+                <text x="16" y="44" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">SCENARIO A · RING-3 NULL READ (VA = 0x0)</text>
+                <rect x="16" y="52" width="110" height="48" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="71" y="71" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#141413">1. MMU (CR3)</text>
+                <text x="71" y="87" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#62625c">P=0 &rarr; CR2=0</text>
+                <line x1="126" y1="76" x2="140" y2="76" stroke="#141413" stroke-width="1.1" />
+                <polygon points="144,76 138,72 138,80" fill="#141413" />
+
+                <rect x="146" y="52" width="118" height="48" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="205" y="71" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">2. IDT[14] (#PF)</text>
+                <text x="205" y="87" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#3b3b38">CS=0x08, IST=0</text>
+                <line x1="264" y1="76" x2="278" y2="76" stroke="#141413" stroke-width="1.1" />
+                <polygon points="282,76 276,72 276,80" fill="#141413" />
+
+                <rect x="284" y="52" width="118" height="48" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="343" y="71" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">3. GDT[1] 0x08</text>
+                <text x="343" y="87" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#3b3b38">CPL 3 &rarr; 0 (L=1)</text>
+                <line x1="402" y1="76" x2="416" y2="76" stroke="#141413" stroke-width="1.1" />
+                <polygon points="420,76 414,72 414,80" fill="#141413" />
+
+                <rect x="422" y="52" width="112" height="48" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="478" y="71" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">4. TSS.RSP0</text>
+                <text x="478" y="87" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Kernel stack</text>
+                <line x1="534" y1="76" x2="548" y2="76" stroke="#141413" stroke-width="1.1" />
+                <polygon points="552,76 546,72 546,80" fill="#141413" />
+
+                <rect x="554" y="52" width="110" height="48" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="609" y="71" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">5. exc_pf_14</text>
+                <text x="609" y="87" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#25563b">6 hw qwords</text>
+
+                <!-- Track B: Ring-0 Stack Overflow -> #DF -->
+                <text x="16" y="132" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">SCENARIO B · RING-0 STACK OVERFLOW (ESCALATION TO #DF)</text>
+                <rect x="16" y="140" width="110" height="48" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="71" y="159" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">1. Bad RSP</text>
+                <text x="71" y="175" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#5e4b27">#PF push fails!</text>
+                <line x1="126" y1="164" x2="140" y2="164" stroke="#5e4b27" stroke-width="1.1" />
+                <polygon points="144,164 138,160 138,168" fill="#5e4b27" />
+
+                <rect x="146" y="140" width="118" height="48" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="205" y="159" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">2. IDT[8] (#DF)</text>
+                <text x="205" y="175" text-anchor="middle" font-family="monospace" font-size="9" fill="#141413">Sees IST = 1!</text>
+                <line x1="264" y1="164" x2="278" y2="164" stroke="#5e4b27" stroke-width="1.1" />
+                <polygon points="282,164 276,160 276,168" fill="#5e4b27" />
+
+                <rect x="284" y="140" width="118" height="48" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="343" y="159" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">3. TSS.IST1</text>
+                <text x="343" y="175" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#25563b">Fresh 16 KiB</text>
+                <line x1="402" y1="164" x2="416" y2="164" stroke="#25563b" stroke-width="1.1" />
+                <polygon points="420,164 414,160 414,168" fill="#25563b" />
+
+                <rect x="422" y="140" width="112" height="48" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="478" y="159" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">4. exc_df_8</text>
+                <text x="478" y="175" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Pushes safely</text>
+                <line x1="534" y1="164" x2="548" y2="164" stroke="#25563b" stroke-width="1.1" />
+                <polygon points="552,164 546,160 546,168" fill="#25563b" />
+
+                <rect x="554" y="140" width="110" height="48" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="609" y="159" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">5. COM1 + 35</text>
+                <text x="609" y="175" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="#27536e">No triple fault</text>
+
+                <text x="16" y="216" font-family="sans-serif" font-size="9.5" fill="#62625c">Both paths cross 4 structures in hardware before a single Rust line executes — that is why every table must agree.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Two real hardware pointer chases showing why a Ring-3 page
+              fault needs <code>TSS.RSP0</code> while a Ring-0 stack overflow needs
+              <code>TSS.IST1</code>.
+            </figcaption>
+          </figure>
         </section>
 
         <!-- 04 · Why exact initialization order matters (Soliton's main.rs) -->
@@ -393,7 +471,7 @@
               </svg>
             </div>
             <figcaption>
-              <strong>Figure 02</strong> The exact dependency-respecting boot order in
+              <strong>Figure 03</strong> The exact dependency-respecting boot order in
               <code>kernel/arch/src/main.rs</code>. Every milestone prints a deterministic COM1
               marker so any failure immediately pinpoints which step broke.
             </figcaption>

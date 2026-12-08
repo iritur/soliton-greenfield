@@ -1,0 +1,564 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>11 — Local APIC, Legacy PIC Masking, and 8-Core SMP Bring-Up (apic.rs, smp.rs &amp; percpu.rs) · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 11 · M1.2 APIC, Per-CPU &amp; 8-Core SMP</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 11 · Multicore Bring-Up — M1.2</p>
+      <h1>Local APIC, Legacy PIC Masking, and 8-Core SMP Bring-Up (<code>apic.rs</code>, <code>smp.rs</code> &amp; <code>percpu.rs</code>)</h1>
+      <p class="standfirst">
+        Up to Entry 10, only one CPU core executed Soliton while seven sibling cores slept. This
+        tutorial explains why we must silence the 1981 8259 PICs, how the on-chip Local APIC sends
+        timers and Inter-Processor Interrupts, how Limine MP wakes all eight cores cleanly in
+        64-bit Long Mode, and two notorious multicore traps Soliton caught and solved: the
+        <code>SMP_GO</code> race barrier and the <code>swapgs</code> inversion bug.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Milestone M1.2 · kernel/arch</span>
+        <span>28 min read</span>
+        <span class="meta-pill">Implemented &amp; Verified (8 vCPUs)</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Moving From One Core to Eight Coordinated CPUs</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            When a multi-core x86-64 computer powers on, hardware elects exactly <em>one</em> core
+            as the <a class="term" href="#mn-1" id="t-mn-1">Bootstrap Processor (BSP)</a> and parks
+            every other core — the <strong>Application Processors (APs)</strong> — in an idle wait
+            state. Nothing wakes those extra cores automatically. To satisfy Milestone M1.2's hard
+            exit criterion (<em>"eight cores each run their own timer and IPI loop; no lock on any
+            hot path"</em>), Soliton must:
+          </p>
+          <ol>
+            <li>Silence the legacy 1981 dual 8259 interrupt controllers so they never spoof CPU exceptions.</li>
+            <li>Map and enable each core's private on-chip <strong>Local APIC</strong> (xAPIC MMIO at physical <code>0xfee0_0000</code> via Limine's HHDM).</li>
+            <li>Wake all secondary cores cleanly, give each AP its own GDT, TSS, <code>RSP0</code>, <code>IST1</code> stack, idle stack, and per-CPU <code>GS</code> area.</li>
+            <li>Verify deterministically that every started core receives live local timer ticks (vector <code>0x20</code>) and serves a directed IPI (vector <code>0x50</code>) sent by the BSP.</li>
+          </ol>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>BSP vs AP</strong> — On power-on, hardware selects
+            one core as the Bootstrap Processor (BSP) to run firmware and early boot; the remaining
+            cores are Application Processors (APs) woken later by software.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term BSP">&hookleftarrow;</a>
+          </aside>
+        </section>
+
+        <!-- 02 · Why silence 1981 8259 PICs & how Local APIC works -->
+        <section id="pic-and-apic">
+          <h2><span class="sec-num">02</span>Why Mask the 1981 8259 PICs, and How the Local APIC Works</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Here is one of x86's sharpest historical traps. The 1981 IBM PC wired external hardware
+            interrupts (IRQ0 timer, IRQ1 keyboard, …) through a pair of <strong>8259 PIC</strong>
+            chips mapped to vectors <code>0x08..0x0f</code> — <em>before</em> Intel invented 286/386
+            protected-mode CPU exceptions occupying vectors <code>0x00..0x1f</code>! That means if
+            firmware left the legacy master PIC unmasked, an ordinary legacy timer tick on IRQ0
+            fires <strong>vector 8 — indistinguishable from a fatal Double Fault
+            (<code>#DF</code>)!</strong><a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+            Soliton's <code>mask_legacy_pics()</code> writes <code>0xff</code> to master port
+            <code>0x21</code> and slave port <code>0xa1</code>, silencing every 8259 line forever.
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 212" role="img" aria-labelledby="pic-t pic-d">
+                <title id="pic-t">Legacy 8259 PIC vector-8 collision trap versus per-core on-chip Local APIC architecture</title>
+                <desc id="pic-d">Left panel shows the legacy 8259 PIC pair (ports 0x20/0x21 and 0xa0/0xa1) colliding IRQ0 onto vector 8 (#DF) unless masked with 0xff. Right panel shows modern multicore x86-64 where every CPU core has its own private Local APIC at physical 0xfee0_0000 handling timer vector 0x20, directed IPI vector 0x50, and spurious vector 0xff with zero cross-core lock contention.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">INTERRUPT EVOLUTION · SILENCING THE 1981 PIC &amp; ENABLING PER-CORE LAPIC</text>
+
+                <!-- Left: 8259 PIC -->
+                <rect x="16" y="38" width="278" height="156" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="28" y="57" font-family="monospace" font-size="10" font-weight="600" fill="#5e4b27">1981 DUAL 8259 PIC (MASKED OFF)</text>
+                <text x="28" y="77" font-family="sans-serif" font-size="10.5" fill="#141413">Single-core chip: 15 shared IRQs</text>
+                <text x="28" y="96" font-family="monospace" font-size="9.5" fill="#5e4b27">Default IRQ0 &rarr; vector 8 = #DF!</text>
+                <line x1="28" y1="108" x2="282" y2="108" stroke="#ddd6c5" stroke-width="1" />
+                <text x="28" y="128" font-family="monospace" font-size="9.5" fill="#141413">outb(0x21, 0xff)  // mask master</text>
+                <text x="28" y="146" font-family="monospace" font-size="9.5" fill="#141413">outb(0xa1, 0xff)  // mask slave</text>
+                <text x="28" y="174" font-family="sans-serif" font-size="9.5" fill="#5e4b27">Result: legacy PICs stay silent forever.</text>
+
+                <!-- Arrow -->
+                <line x1="294" y1="116" x2="322" y2="116" stroke="#141413" stroke-width="1.2" />
+                <polygon points="326,116 320,112 320,120" fill="#141413" />
+
+                <!-- Right: Per-Core LAPIC -->
+                <rect x="328" y="38" width="336" height="156" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="340" y="57" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">PER-CORE LOCAL APIC (MMIO 0xfee0_0000)</text>
+                <rect x="340" y="68" width="148" height="58" fill="#ffffff" stroke="#b9d0de" stroke-width="1" />
+                <text x="350" y="85" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">Core 0 (BSP)</text>
+                <text x="350" y="101" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Own LAPIC + Timer</text>
+                <text x="350" y="116" font-family="monospace" font-size="8.5" fill="#27536e">LAPIC ID = 0</text>
+
+                <rect x="504" y="68" width="148" height="58" fill="#ffffff" stroke="#b9d0de" stroke-width="1" />
+                <text x="514" y="85" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">Cores 1..7 (APs)</text>
+                <text x="514" y="101" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Each has OWN LAPIC!</text>
+                <text x="514" y="116" font-family="monospace" font-size="8.5" fill="#25563b">IDs 1..7 &bull; IPI 0x50</text>
+
+                <line x1="488" y1="97" x2="504" y2="97" stroke="#25563b" stroke-width="1.3" />
+                <text x="340" y="150" font-family="sans-serif" font-size="10" fill="#141413">Same phys addr 0xfee0_0000 accesses THIS core's LAPIC!</text>
+                <text x="340" y="174" font-family="monospace" font-size="9" fill="#27536e">Vectors: 0x20 timer · 0x50 directed IPI · 0xff spurious</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> Why masking the 8259 PIC prevents IRQ0/#DF collisions, and
+              how every CPU core addresses its own private Local APIC through the same MMIO window.
+            </figcaption>
+          </figure>
+
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            Notice one mind-bending hardware trick in Figure 01: <strong>all eight cores access
+            their own private Local APIC at the exact same physical address
+            <code>0xfee0_0000</code>!</strong> The CPU core intercepts loads/stores to its own
+            <code>APIC_BASE</code> window locally inside silicon before they ever reach RAM. Every
+            register is 32 bits wide on a 16-byte stride (<code>0x10</code> apart): reading
+            <code>REG_ID (0x020) &gt;&gt; 24</code> returns <em>this</em> core's hardware ID;
+            writing <code>0</code> to <code>REG_EOI (0x0B0)</code> acknowledges an interrupt; and
+            writing <code>REG_ICR_HIGH (0x310)</code> followed by <code>REG_ICR_LOW (0x300)</code>
+            fires an Inter-Processor Interrupt straight to a sibling core!<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 218" role="img" aria-labelledby="ipi-t ipi-d">
+                <title id="ipi-t">Local APIC MMIO register map and worked send_ipi(lapic_id = 3, vector = 0x50) sequence</title>
+                <desc id="ipi-d">Top: key xAPIC MMIO offsets from hhdm + 0xfee0_0000 (0x020 ID, 0x0B0 EOI, 0x0F0 Spurious 0x1ff, 0x300 ICR_LOW, 0x310 ICR_HIGH, 0x320 LVT_TIMER, 0x380 INITIAL_COUNT, 0x3E0 DIVIDE). Bottom: exact 3-step send_ipi example targeting AP lapic_id 3 on vector 0x50 — write ICR_HIGH = 0x0300_0000 FIRST, then write ICR_LOW = 0x0000_4050 SECOND (which triggers delivery), then spin bounded on delivery bit 12 (0x1000).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">xAPIC MMIO REGISTERS (16-BYTE STRIDE) &amp; WORKED send_ipi(id=3, vec=0x50)</text>
+
+                <!-- Register pills -->
+                <rect x="16" y="36" width="80" height="44" fill="#ffffff" stroke="#141413" stroke-width="1" />
+                <text x="56" y="54" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#141413">+0x020</text>
+                <text x="56" y="70" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#62625c">ID &gt;&gt; 24</text>
+
+                <rect x="98" y="36" width="76" height="44" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="136" y="54" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">+0x0B0</text>
+                <text x="136" y="70" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#25563b">EOI = 0</text>
+
+                <rect x="176" y="36" width="86" height="44" fill="#ffffff" stroke="#141413" stroke-width="1" />
+                <text x="219" y="54" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#141413">+0x0F0</text>
+                <text x="219" y="70" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#62625c">SVR 0x1ff</text>
+
+                <rect x="264" y="36" width="94" height="44" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="311" y="54" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">+0x300</text>
+                <text x="311" y="70" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#27536e">ICR_LOW</text>
+
+                <rect x="360" y="36" width="94" height="44" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="407" y="54" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">+0x310</text>
+                <text x="407" y="70" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#27536e">ICR_HIGH</text>
+
+                <rect x="456" y="36" width="102" height="44" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="507" y="54" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">+0x320</text>
+                <text x="507" y="70" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#5e4b27">LVT Timer</text>
+
+                <rect x="560" y="36" width="104" height="44" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="612" y="54" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">+0x380 / 3E0</text>
+                <text x="612" y="70" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#5e4b27">Count / Div</text>
+
+                <!-- Worked 3-step send_ipi -->
+                <rect x="16" y="98" width="204" height="80" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="26" y="117" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">STEP 1 · WRITE HIGH FIRST</text>
+                <text x="26" y="136" font-family="monospace" font-size="9" fill="#141413">ICR_HIGH = 3 &lt;&lt; 24</text>
+                <text x="26" y="152" font-family="monospace" font-size="9" fill="#27536e">= 0x0300_0000</text>
+                <text x="26" y="169" font-family="sans-serif" font-size="9" fill="#62625c">Latches target LAPIC ID 3</text>
+
+                <line x1="220" y1="138" x2="236" y2="138" stroke="#141413" stroke-width="1.1" />
+                <polygon points="240,138 234,134 234,142" fill="#141413" />
+
+                <rect x="242" y="98" width="204" height="80" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="252" y="117" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">STEP 2 · WRITE LOW (FIRES!)</text>
+                <text x="252" y="136" font-family="monospace" font-size="9" fill="#141413">ICR_LOW = 0x50 | 0x4000</text>
+                <text x="252" y="152" font-family="monospace" font-size="9" fill="#25563b">= 0x0000_4050</text>
+                <text x="252" y="169" font-family="sans-serif" font-size="9" fill="#25563b">Writing LOW sends IPI now!</text>
+
+                <line x1="446" y1="138" x2="462" y2="138" stroke="#141413" stroke-width="1.1" />
+                <polygon points="466,138 460,134 460,142" fill="#141413" />
+
+                <rect x="468" y="98" width="196" height="80" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="478" y="117" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">STEP 3 · BOUNDED POLL</text>
+                <text x="478" y="136" font-family="monospace" font-size="9" fill="#141413">while ICR_LOW &amp; 0x1000</text>
+                <text x="478" y="152" font-family="sans-serif" font-size="9" fill="#3b3b38">Cap at 1,000,000 spins</text>
+                <text x="478" y="169" font-family="sans-serif" font-size="9" fill="#62625c">Fails loudly if AP wedged</text>
+
+                <text x="16" y="202" font-family="sans-serif" font-size="9.5" fill="#5e4b27">Trap: reversing Step 1 and Step 2 sends vector 0x50 to whatever stale CPU ID sat in ICR_HIGH before!</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Local APIC register offsets and the exact 3-step
+              <code>send_ipi</code> sequence in <code>kernel/arch/src/apic.rs</code>.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · Waking 7 APs via Limine MP + the 8-stage ladder + SMP_GO race -->
+        <section id="smp-bringup">
+          <h2><span class="sec-num">03</span>Waking Seven APs Deterministically: Limine MP, Stage Bytes, and the <code>SMP_GO</code> Barrier</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            In classic bare-metal kernels (like Linux and xv6), waking secondary CPUs requires a
+            hair-raising ritual: copy a hand-assembled 16-bit Real Mode trampoline below 1 MiB,
+            broadcast an <code>INIT</code> IPI, wait 10 ms, send two <code>SIPI</code> IPIs, and
+            walk every AP from 16-bit Real Mode &rarr; 32-bit Protected Mode &rarr; 64-bit Long
+            Mode! Soliton skips that fragile legacy dance by opting into <strong>Limine's MP
+            request</strong> (<code>kernel/arch/src/smp.rs</code>): Limine already bootstraps every
+            AP into 64-bit Long Mode sharing our kernel page tables, then parks each AP spinning on
+            an atomic <code>goto_address</code> field.<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+          </p>
+
+          <p id="p-3-2">
+            <a class="p-num" href="#p-3-2" aria-label="Link to paragraph 3.2">&para;3.2</a>
+            Three design rules make Soliton's 8-core bring-up rock-solid and deterministic:
+          </p>
+          <ul>
+            <li>
+              <strong>Slot identity, never arrival order:</strong> Before publishing an AP's
+              <code>goto_address</code>, the BSP writes its fixed bank index (<code>1..=7</code>)
+              into Limine's <code>extra_argument</code> field. Every per-AP resource
+              (<code>AP_GLOBAL_DESCRIPTOR_TABLE[slot]</code>, <code>AP_TASK_STATE_SEGMENT[slot]</code>,
+              <code>AP_IDLE_STACKS[slot]</code>, <code>AP_PER_CPU[slot]</code>) indexes that
+              deterministic slot, and APs never print to COM1 on the success path so serial output
+              stays reproducible!
+            </li>
+            <li>
+              <strong>Per-AP monotonic stage byte (<code>STAGE[slot] = 1..=8</code>):</strong> If
+              Core 5 dies mid-bring-up, how do you know <em>where</em> it died without race-prone
+              serial prints? Each AP writes a single monotonic byte (<code>1 ARRIVED</code> &rarr;
+              <code>8 SERVED</code>) as it clears each step; if the BSP's bounded wait times out,
+              the BSP reads <code>STAGE[5]</code> and prints the exact failed stage!
+            </li>
+            <li>
+              <strong>The <code>SMP_GO</code> barrier (a real caught race bug!):</strong> Notice
+              stage <code>6 HOLDING</code> below. Early in M1.4 wiring, APs enabled interrupts
+              immediately after arming their LAPIC timer — and took timer ticks while the BSP was
+              still mutating boot structures during pool initialization, crashing with a
+              not-present fault! Adding <code>SMP_GO</code> keeps every AP parked with
+              <code>IF = 0</code> until BSP initialization is 100% done, then releases all seven
+              cores simultaneously!
+            </li>
+          </ul>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 226" role="img" aria-labelledby="smp-t smp-d">
+                <title id="smp-t">Eight-stage AP bring-up ladder and SMP_GO synchronization barrier between BSP and APs</title>
+                <desc id="smp-d">Eight sequential AP stages across two rows: 1 ARRIVED (slot taken from extra_argument), 2 TABLES (own GDT, TSS, RSP0, IST1), 3 GS_BANK (own per-CPU GS + swapgs), 4 LAPIC (adopt APIC + arm timer 0x20), 5 IDT (load shared IDTR, IF still 0), 6 HOLDING (publish READY, wait on SMP_GO == 1 with IF=0 to prevent BSP init races), 7 LIVE (sti + hlt ticking), and 8 SERVED (BSP sends directed IPI 0x50, AP increments IPI_COUNT).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">PER-AP 8-STAGE BRING-UP LADDER · kernel/arch/src/smp.rs (HEAD 324afb4)</text>
+
+                <!-- Top row: Stages 1..4 -->
+                <rect x="16" y="38" width="150" height="62" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="26" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">1 · ARRIVED</text>
+                <text x="26" y="72" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Limine wakes AP</text>
+                <text x="26" y="88" font-family="monospace" font-size="8.5" fill="#62625c">slot = extra_arg</text>
+                <line x1="166" y1="69" x2="180" y2="69" stroke="#141413" stroke-width="1.1" />
+                <polygon points="184,69 178,65 178,73" fill="#141413" />
+
+                <rect x="186" y="38" width="150" height="62" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="196" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">2 · TABLES</text>
+                <text x="196" y="72" font-family="sans-serif" font-size="9.5" fill="#141413">Own GDT/TSS/IST1</text>
+                <text x="196" y="88" font-family="monospace" font-size="8.5" fill="#27536e">+ RSP0 idle stack</text>
+                <line x1="336" y1="69" x2="350" y2="69" stroke="#141413" stroke-width="1.1" />
+                <polygon points="354,69 348,65 348,73" fill="#141413" />
+
+                <rect x="356" y="38" width="150" height="62" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="366" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">3 · GS_BANK</text>
+                <text x="366" y="72" font-family="sans-serif" font-size="9.5" fill="#141413">IA32_GS_BASE &amp;</text>
+                <text x="366" y="88" font-family="monospace" font-size="8.5" fill="#27536e">KERNEL_GS_BASE=0</text>
+                <line x1="506" y1="69" x2="520" y2="69" stroke="#141413" stroke-width="1.1" />
+                <polygon points="524,69 518,65 518,73" fill="#141413" />
+
+                <rect x="526" y="38" width="138" height="62" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="536" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">4 · LAPIC</text>
+                <text x="536" y="72" font-family="sans-serif" font-size="9.5" fill="#141413">Enable xAPIC +</text>
+                <text x="536" y="88" font-family="monospace" font-size="8.5" fill="#62625c">arm timer 0x20</text>
+
+                <!-- Arrow down right -->
+                <line x1="595" y1="100" x2="595" y2="124" stroke="#141413" stroke-width="1.1" />
+                <polygon points="595,128 591,121 599,121" fill="#141413" />
+
+                <!-- Bottom row right to left: Stages 5, 6 (barrier), 7, 8 -->
+                <rect x="526" y="130" width="138" height="62" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="536" y="147" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">5 · IDT</text>
+                <text x="536" y="164" font-family="sans-serif" font-size="9.5" fill="#141413">Load shared IDTR</text>
+                <text x="536" y="180" font-family="monospace" font-size="8.5" fill="#62625c">(IF still 0)</text>
+                <line x1="526" y1="161" x2="512" y2="161" stroke="#141413" stroke-width="1.1" />
+                <polygon points="508,161 514,157 514,165" fill="#141413" />
+
+                <rect x="356" y="130" width="150" height="62" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.4" />
+                <text x="366" y="147" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">6 · HOLDING</text>
+                <text x="366" y="164" font-family="sans-serif" font-size="9.5" fill="#141413">READY = id + 1</text>
+                <text x="366" y="180" font-family="monospace" font-size="8.5" fill="#5e4b27">wait SMP_GO == 1</text>
+                <line x1="356" y1="161" x2="342" y2="161" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="338,161 344,157 344,165" fill="#25563b" />
+
+                <rect x="186" y="130" width="150" height="62" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="196" y="147" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">7 · LIVE</text>
+                <text x="196" y="164" font-family="sans-serif" font-size="9.5" fill="#141413">sti; hlt loop</text>
+                <text x="196" y="180" font-family="monospace" font-size="8.5" fill="#25563b">TICKS[slot]++</text>
+                <line x1="186" y1="161" x2="172" y2="161" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="168,161 174,157 174,165" fill="#25563b" />
+
+                <rect x="16" y="130" width="150" height="62" fill="#edf4ee" stroke="#25563b" stroke-width="1.4" />
+                <text x="26" y="147" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">8 · SERVED</text>
+                <text x="26" y="164" font-family="sans-serif" font-size="9.5" fill="#141413">BSP sends IPI 0x50</text>
+                <text x="26" y="180" font-family="monospace" font-size="8.5" fill="#25563b">IPI_COUNT[slot]++</text>
+
+                <text x="16" y="214" font-family="sans-serif" font-size="9.5" fill="#62625c">Stage 6 prevents AP timer ticks from racing BSP pool-init; Stage 8 proves cross-core IPI delivery.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Soliton's 8-stage monotonic AP bring-up sequence and
+              <code>SMP_GO</code> barrier in <code>kernel/arch/src/smp.rs</code>.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 04 · Per-CPU GS Base, swapgs Inversion Trap & GS-Free Attribution -->
+        <section id="percpu-swapgs">
+          <h2><span class="sec-num">04</span>Per-CPU Data Without Locks: The <code>swapgs</code> Inversion Trap and GS-Free Attribution</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            When eight cores run simultaneously, how does kernel code find <em>its own</em> core's
+            run queue and kernel stack in one instruction without grabbing a global lock? On
+            x86-64, every core owns a hidden 64-bit base pointer behind the <code>GS</code> segment
+            register (<code>IA32_GS_BASE</code>, MSR <code>0xC000_0101</code>) plus a companion swap
+            register (<code>IA32_KERNEL_GS_BASE</code>, MSR <code>0xC000_0102</code>). Executing the
+            single instruction <a class="term is-long" href="#g-swapgs" id="t-g-swapgs"><code>swapgs</code></a>
+            atomically swaps those two 64-bit MSRs!
+          </p>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            <strong>Beware the most notorious x86-64 naming trap!</strong> Because MSR
+            <code>0xC000_0102</code> is named <code>IA32_KERNEL_GS_BASE</code>, beginners naturally
+            write the <em>kernel</em> per-CPU pointer into <em>both</em> MSRs at boot! Trace what
+            happens if you do that: swapping <code>A</code> with <code>A</code> is a no-op — so the
+            moment you drop into Ring 3, user space receives the kernel's per-CPU pointer! Look at
+            Figure 04 to lock the true polarity into memory forever:<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 206" role="img" aria-labelledby="gs-t gs-d">
+                <title id="gs-t">Exact swapgs polarity between Ring 0 and Ring 3 plus GS-free LAPIC tick attribution</title>
+                <desc id="gs-d">Left box (Ring 0 Kernel running): IA32_GS_BASE holds &amp;PER_CPU[slot] (active) while IA32_KERNEL_GS_BASE parks User Base 0 (inactive). Double arrow labeled swapgs leads to Right box (Ring 3 User running): IA32_GS_BASE holds User Base 0 (active) while IA32_KERNEL_GS_BASE safely hides &amp;PER_CPU[slot]. Bottom bar explains why count_tick and count_ipi read the LAPIC ID register instead of gs: so interrupts arriving from Ring 3 never misattribute to slot 0.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">THE swapgs POLARITY CONTRACT · kernel/arch/src/percpu.rs</text>
+
+                <!-- Left: Ring 0 -->
+                <rect x="16" y="38" width="270" height="106" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="28" y="57" font-family="monospace" font-size="10" font-weight="600" fill="#27536e">WHILE RING 0 RUNS</text>
+                <rect x="28" y="68" width="246" height="28" fill="#ffffff" stroke="#25563b" stroke-width="1.1" />
+                <text x="36" y="86" font-family="monospace" font-size="9" fill="#25563b">GS_BASE (active) = &amp;PER_CPU[slot]</text>
+                <rect x="28" y="104" width="246" height="28" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="36" y="122" font-family="monospace" font-size="9" fill="#62625c">KERNEL_GS_BASE (parked) = 0 (user)</text>
+
+                <!-- Bidirectional swapgs arrow -->
+                <line x1="288" y1="84" x2="388" y2="84" stroke="#141413" stroke-width="1.3" />
+                <polygon points="392,84 385,80 385,88" fill="#141413" />
+                <line x1="392" y1="100" x2="292" y2="100" stroke="#141413" stroke-width="1.3" />
+                <polygon points="288,100 295,96 295,104" fill="#141413" />
+                <text x="340" y="75" text-anchor="middle" font-family="monospace" font-size="10" font-weight="600" fill="#141413">swapgs</text>
+                <text x="340" y="118" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#62625c">on Ring 0 &harr; 3</text>
+
+                <!-- Right: Ring 3 -->
+                <rect x="394" y="38" width="270" height="106" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="406" y="57" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">WHILE RING 3 RUNS</text>
+                <rect x="406" y="68" width="246" height="28" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="414" y="86" font-family="monospace" font-size="9" fill="#62625c">GS_BASE (active) = 0 (user TLS)</text>
+                <rect x="406" y="104" width="246" height="28" fill="#ffffff" stroke="#27536e" stroke-width="1.1" />
+                <text x="414" y="122" font-family="monospace" font-size="9" fill="#27536e">KERNEL_GS_BASE = &amp;PER_CPU[slot]</text>
+
+                <!-- GS-free note -->
+                <rect x="16" y="156" width="648" height="38" fill="#f7f4ec" stroke="#ddd6c5" stroke-width="1" />
+                <text x="28" y="179" font-family="sans-serif" font-size="9.5" fill="#5e4b27">GS-free IRQ attribution (a216031): count_tick/count_ipi read LAPIC ID instead of gs:, safe even if an IRQ hits Ring 3!</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 04</strong> Why <code>IA32_KERNEL_GS_BASE</code> holds <code>0</code>
+              (the parked user base) while Ring 0 executes, and how GS-free LAPIC attribution guards
+              interrupt handlers.
+            </figcaption>
+          </figure>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/smp.rs · lines 257–271 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code><span class="tok-kw">pub fn</span> count_tick() {<a class="code-mark" href="#cn-c1">01</a>
+    <span class="tok-kw">let</span> slot = slot_from_lapic(<span class="tok-ty">SMP_HHDM</span>.load(<span class="tok-ty">Ordering</span>::<span class="tok-ty">Acquire</span>));
+    <span class="tok-kw">if</span> slot &lt; gdt::<span class="tok-ty">MAX_AP_BANKS</span> {
+        <span class="tok-ty">TICKS</span>[slot].fetch_add(<span class="tok-nu">1</span>, <span class="tok-ty">Ordering</span>::<span class="tok-ty">Relaxed</span>);
+    }
+}
+
+<span class="tok-kw">pub fn</span> count_ipi() {<a class="code-mark" href="#cn-c2">02</a>
+    <span class="tok-kw">let</span> slot = slot_from_lapic(<span class="tok-ty">SMP_HHDM</span>.load(<span class="tok-ty">Ordering</span>::<span class="tok-ty">Acquire</span>));
+    <span class="tok-kw">if</span> slot &lt; gdt::<span class="tok-ty">MAX_AP_BANKS</span> {
+        <span class="tok-ty">IPI_COUNT</span>[slot].fetch_add(<span class="tok-nu">1</span>, <span class="tok-ty">Ordering</span>::<span class="tok-ty">Relaxed</span>);
+    }
+}</code></pre>
+            <ol class="code-notes">
+              <li id="cn-c1">
+                <span class="note-num">01</span>
+                <span>Reading this core's hardware LAPIC ID via <code>SMP_HHDM</code> maps directly to its bank slot without touching <code>gs:</code> — preventing a catastrophic null-deref if a timer interrupt fires while Ring 3 holds user <code>GS_BASE = 0</code>!</span>
+              </li>
+              <li id="cn-c2">
+                <span class="note-num">02</span>
+                <span>Each core increments only its own slot's atomic counter with zero locks; the BSP reads all slots after release to print <code>min ticks</code> and <code>min ipis</code>.</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 05 · Verification & completeness -->
+        <section id="check-and-complete">
+          <h2><span class="sec-num">05</span>How We Check It &amp; Honest Remaining Work</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Verification runs at both host and 8-vCPU KVM tiers:
+          </p>
+          <ul>
+            <li><strong>Host unit tests (<code>cargo nextest run -p sol-arch apic:: smp:: percpu::</code>):</strong> <strong>6 <code>apic.rs</code> tests</strong> (ID shift, spurious enable, IRR bitmap math, ICR high-before-low order, delivery timeout), <strong>4 <code>smp.rs</code> tests</strong> (stage grammar, bank bounds), and <strong>4 <code>percpu.rs</code> tests</strong> (alignment floor, duplicate CPU rejection, GS round-trip).</li>
+            <li><strong>8-vCPU QEMU/KVM gate (T3 <code>debug</code> profile):</strong> boots 8 vCPUs and asserts the exact serial marker <code>arch: smp ok (8 cpus, 7 aps up, bsp lapic 0, min ticks 1, min ipis 1)</code> — proving all seven APs cleared Stages 1–8 without hanging or racing!</li>
+          </ul>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            <strong>Honest notes &amp; known source-doc cleanup:</strong> Three candid observations
+            keep students anchored in real repository truth: (1) <code>apic.rs:33</code> currently
+            declares <code>REG_ISR_BASE = 0x200</code> (identical to <code>REG_IRR_BASE</code>;
+            hardware's real In-Service Register lives at <code>0x100</code>, currently unused on
+            <code>main</code>); (2) APs today use xAPIC MMIO mode (up to 255 IDs) — supporting
+            &gt; 255 cores or x2APIC MSR-mode will add an x2APIC backend behind the exact same
+            <code>LapicMmio</code>/driver seam; and (3) with AP guest preconditions
+            (<code>RSP0</code>, per-CPU syscall MSRs, GS-free attribution) already merged at
+            <code>324afb4</code>, running full Ring-3 user tasks across APs is the active frontier!
+          </p>
+        </section>
+
+        <!-- 06 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">06</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-swapgs">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong><code>swapgs</code> (Fast Ring-0 Per-CPU Context Acquisition)</strong> —
+                When Ring 3 executes the <code>syscall</code> instruction, hardware changes
+                <code>CS</code> and <code>RIP</code> into the kernel entry stub, but it does
+                <em>not</em> automatically switch <code>RSP</code> (unlike hardware interrupts,
+                which load <code>TSS.RSP0</code>)! That means the very first instruction of a
+                <code>syscall</code> handler still has Ring 3's untrusted stack pointer in
+                <code>RSP</code> and zero scratch registers free! AMD64 invented <code>swapgs</code>
+                precisely to break that deadlock: in one clock cycle with zero registers clobbered,
+                <code>swapgs</code> exchanges <code>IA32_GS_BASE</code> with
+                <code>IA32_KERNEL_GS_BASE</code>, immediately letting the stub execute
+                <code>mov gs:[0], rsp</code> (stash user RSP) and <code>mov rsp, gs:[8]</code>
+                (load this core's kernel stack)!
+                <a class="ref-back" href="#t-g-swapgs" aria-label="Return to term swapgs">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 07 · References -->
+        <section id="references">
+          <h2><span class="sec-num">07</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Intel 8259A Programmable Interrupt Controller datasheet &amp; Intel SDM Vol. 3A §11.4–11.6 (Local APIC MMIO registers, Spurious Vector, EOI, and ICR IPI delivery). <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Soliton repository, <code>kernel/arch/src/apic.rs</code> (763 LOC, 6 tests) — <code>mask_legacy_pics</code>, <code>Lapic&lt;M: LapicMmio&gt;</code>, and <code>send_ipi</code>. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>Limine Boot Protocol Specification (MP feature) &amp; Soliton <code>kernel/arch/src/smp.rs</code> (913 LOC, 4 tests; 8-vCPU bring-up merged in <code>057b33d</code>; AP guest preconditions in <code>a216031</code>). <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>AMD64 APM Vol. 2 §4.5.3 (<code>SWAPGS</code>) &amp; Soliton <code>kernel/arch/src/percpu.rs</code> (323 LOC, 4 tests). <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../10/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">10 — Bootstrapping Serial, GOP Framebuffer &amp; 8-Byte Diagnostics</span>
+          </a>
+          <a class="pager-link is-next" href="../milestones/index.html">
+            <span class="pager-dir">See Progress &rarr;</span>
+            <span class="pager-title">Milestones &amp; Timeline</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#pic-and-apic"><span class="toc-n">02</span>8259 PIC &amp; Local APIC</a></li>
+          <li><a href="#smp-bringup"><span class="toc-n">03</span>8-Stage AP Bring-Up</a></li>
+          <li><a href="#percpu-swapgs"><span class="toc-n">04</span>Per-CPU GS &amp; swapgs Trap</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">05</span>Checks &amp; Remaining Work</a></li>
+          <li><a href="#glossary"><span class="toc-n">06</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">07</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 11 · M1.2 SMP &amp; APIC</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>

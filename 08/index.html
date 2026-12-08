@@ -330,6 +330,58 @@
 
           <p id="p-4-2">
             <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            <strong>Worked example — encoding Gate 8 (<code>#DF</code>) by hand:</strong> Suppose
+            the linker places <code>exc_df_8</code> at <code>0xffff_ffff_8001_2340</code>, with
+            <code>selector = 0x08</code>, <code>ist = 1</code>, and <code>type_attr = 0x8E</code>.
+            Watch <code>IdtEntry::interrupt_gate</code> scatter those fields into two 64-bit words
+            (<code>low = 0x8001_8E01_0008_2340</code>, <code>high = 0x0000_0000_ffff_ffff</code>)
+            and see why installing the IDT <em>before</em> the GDT breaks the triple-fault chain:
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 184" role="img" aria-labelledby="g8-t g8-d">
+                <title id="g8-t">Worked encoding of IDT Gate 8 (#DF) and fault escalation ladder comparing armed IST1 vs unarmed triple fault</title>
+                <desc id="g8-d">Top: exact 64-bit words low = 0x8001_8E01_0008_2340 and high = 0x0000_0000_ffff_ffff for exc_df_8 at 0xffff_ffff_8001_2340 with CS=0x08, IST=1, attr=0x8E. Bottom: escalation ladder contrasting armed IDT + IST1 (prints named vector + exits QEMU 35) against missing gate (silent triple-fault reset).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WORKED EXAMPLE · IDT GATE 8 (#DF) FOR handler = 0xffff_ffff_8001_2340</text>
+
+                <!-- Words -->
+                <rect x="16" y="34" width="380" height="40" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="26" y="51" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">low  = 0x8001_8E01_0008_2340</text>
+                <text x="26" y="66" font-family="monospace" font-size="8.5" fill="#3b3b38">addr[16..31]=8001 | attr=8E | IST=01 | CS=0008 | addr[0..15]=2340</text>
+
+                <rect x="408" y="34" width="256" height="40" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="418" y="51" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">high = 0x0000_0000_ffff_ffff</text>
+                <text x="418" y="66" font-family="monospace" font-size="8.5" fill="#3b3b38">reserved=00000000 | addr[32..63]=ffffffff</text>
+
+                <!-- Escalation paths -->
+                <rect x="16" y="92" width="130" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="81" y="114" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">Fault in Boot</text>
+                <text x="81" y="132" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#3b3b38">e.g. bad GDT</text>
+                <text x="81" y="148" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#62625c">or bad stack</text>
+
+                <!-- Top branch: Soliton IDT armed -->
+                <line x1="146" y1="112" x2="196" y2="112" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="200,112 194,108 194,116" fill="#25563b" />
+                <rect x="202" y="92" width="462" height="32" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="214" y="112" font-family="sans-serif" font-size="10" fill="#25563b"><tspan font-weight="600">IDT armed first + IST1:</tspan> enters exc_gp_13 / exc_df_8 &rarr; COM1 log + QEMU exit 35</text>
+
+                <!-- Bottom branch: Unarmed -->
+                <line x1="146" y1="146" x2="196" y2="146" stroke="#5e4b27" stroke-width="1.2" stroke-dasharray="4 2" />
+                <polygon points="200,146 194,142 194,150" fill="#5e4b27" />
+                <rect x="202" y="132" width="462" height="32" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="214" y="152" font-family="sans-serif" font-size="10" fill="#5e4b27"><tspan font-weight="600">No IDT / no IST1:</tspan> fault escalates &rarr; #DF fails &rarr; Triple Fault (silent VM reboot!)</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Exact 16-byte encoding of Gate 8 and why arming the IDT
+              before the GDT swap eliminates silent boot reboots.
+            </figcaption>
+          </figure>
+
+          <p id="p-4-3">
+            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
             Read the real stub macros and shared trampoline from <code>kernel/arch/src/idt.rs</code>
             — notice how tiny and crystal-clear the naked assembly stays:<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
           </p>
@@ -393,8 +445,8 @@
             </ol>
           </figure>
 
-          <p id="p-4-3">
-            <a class="p-num" href="#p-4-3" aria-label="Link to paragraph 4.3">&para;4.3</a>
+          <p id="p-4-4">
+            <a class="p-num" href="#p-4-4" aria-label="Link to paragraph 4.4">&para;4.4</a>
             What happens inside <code>isr_dispatcher</code>? If <code>vector &gt;= 0x20</code>, it
             counts ticks (<code>0x20</code>) or IPIs (<code>0x50</code>), safely calls
             <code>ack_timer_stub()</code> (which is a safe no-op if the LAPIC has not been mapped

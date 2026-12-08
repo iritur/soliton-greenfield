@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>10 — Bootstrapping Serial, GOP Framebuffer, and 8-Byte Diagnostics (serial.rs, fb.rs, SolError &amp; sol-diag) · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 10 · M0.4 / M1.1 Output &amp; Diagnostics</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 10 · Early Output &amp; Diagnostic ABI</p>
+      <h1>Bootstrapping Serial, GOP Framebuffer, and 8-Byte Diagnostics (<code>serial.rs</code>, <code>fb.rs</code>, <code>SolError</code> &amp; <code>sol-diag</code>)</h1>
+      <p class="standfirst">
+        A kernel that cannot speak is impossible to debug. This tutorial builds Soliton's eyes and
+        voice from scratch — capability-scoped 16550 UART port I/O, volatile linear GOP pixel
+        rendering, the 8-byte zero-padding <code>SolError</code> wire format, and 32-byte
+        lockless binary diagnostic rings that cost the hot path zero allocations.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Milestones M0.4 &amp; M1.1 · ADR-026</span>
+        <span>27 min read</span>
+        <span class="meta-pill">Implemented &amp; Verified</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Giving a Bare-Metal Kernel Eyes, Voice, and Structured Errors</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            In <a href="../05/index.html#p-4-2">Entry 05 (&para;4.2)</a> we emphasized that Soliton
+            brings up output <em>before</em> touching the IDT, GDT, or APIC — never boot blind! On
+            bare metal, however, you have two completely different communication problems to solve:
+          </p>
+          <ol>
+            <li>
+              <strong>Early boot diagnostics (zero allocator, zero interrupts):</strong> right at
+              <code>_start</code>, print crisp boot markers and crash dumps both to the
+              <a class="term" href="#mn-1" id="t-mn-1">COM1 serial port</a> (for automated QEMU/KVM
+              test harnesses and serial cables) and to the UEFI <strong>GOP framebuffer</strong>
+              (for a human watching a laptop screen or VMware window).
+            </li>
+            <li>
+              <strong>Steady-state kernel errors &amp; logging (zero alloc, zero locks, tiny wire
+              cost):</strong> once thousands of syscalls and ring operations fire per second,
+              formatting ASCII strings onto a slow 115,200-baud UART destroys performance and can
+              even deadlock inside interrupt handlers! Soliton needs an ultra-compact structured
+              error type (<code>SolError</code>) and a lockless binary diagnostic ring
+              (<code>DiagRecord</code>) designed from day one.
+            </li>
+          </ol>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>COM1 (16550 UART)</strong> — a classic PC serial
+            interface living at x86 I/O ports <code>0x3f8..=0x3fd</code>; QEMU wires it directly to
+            your terminal or CI log file with zero graphics stack required.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term COM1">&hookleftarrow;</a>
+          </aside>
+        </section>
+
+        <!-- 02 · Serial UART 16550: Port I/O & Capability-Scoped Window -->
+        <section id="serial-uart">
+          <h2><span class="sec-num">02</span>Talking Over I/O Ports: The 16550 UART and Capability-Scoped <code>X86PortRange</code></h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            On x86-64, hardware devices live in <em>two</em> separate address spaces: modern
+            devices (GOP VRAM, Local APIC, NVMe) sit in normal physical memory
+            (<strong>MMIO</strong>), whereas legacy PC chips (COM1 serial, 8259 PICs, QEMU's
+            <code>isa-debug-exit</code>) sit in a separate 16-bit
+            <a class="term" href="#mn-2" id="t-mn-2">I/O port space</a>
+            (<code>0x0000..=0xffff</code>) accessed only via the Ring-0 <code>in</code> and
+            <code>out</code> instructions.<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+          </p>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>I/O port space</strong> — a separate 64 KiB
+            hardware bus inherited from the 1978 8086; port <code>0x3f8</code> is NOT RAM address
+            <code>0x3f8</code> — only <code>in</code>/<code>out</code> instructions reach it.
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term I/O port space">&hookleftarrow;</a>
+          </aside>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 232" role="img" aria-labelledby="uart-t uart-d">
+                <title id="uart-t">16550 UART COM1 I/O port register map (0x3f8 to 0x3fd) and capability-scoped X86PortRange guard</title>
+                <desc id="uart-d">Top row shows the 6 contiguous I/O ports 0x3f8 through 0x3fd owned by COM1: +0 Data/Divisor-Lo, +1 Int Enable/Divisor-Hi, +2 FIFO Ctrl, +3 Line Ctrl (LCR_DLAB=0x80 / 8N1=0x03), +4 Modem Ctrl (0x0b), and +5 Line Status (LSR_TX_EMPTY bit 5 = 0x20). Bottom shows the 7-step init sequence for 115200 baud 8N1 and how X86PortRange panics on any out-of-window port access.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">16550 UART REGISTER MAP (COM1 = 0x3f8..=0x3fd) · CAPABILITY WINDOW</text>
+
+                <!-- 6 Port boxes -->
+                <rect x="16" y="38" width="104" height="64" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="68" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">0x3f8 (+0)</text>
+                <text x="68" y="72" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#141413">TX / RX Data</text>
+                <text x="68" y="88" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">DLAB: Div Lo</text>
+
+                <rect x="124" y="38" width="104" height="64" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="176" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">0x3f9 (+1)</text>
+                <text x="176" y="72" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#141413">Int Enable</text>
+                <text x="176" y="88" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">DLAB: Div Hi</text>
+
+                <rect x="232" y="38" width="104" height="64" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="284" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">0x3fa (+2)</text>
+                <text x="284" y="72" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#141413">FIFO Ctrl</text>
+                <text x="284" y="88" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">0xc7 = 14-B</text>
+
+                <rect x="340" y="38" width="104" height="64" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="392" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">0x3fb (+3)</text>
+                <text x="392" y="72" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#141413">Line Ctrl</text>
+                <text x="392" y="88" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">0x80 / 0x03</text>
+
+                <rect x="448" y="38" width="104" height="64" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="500" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">0x3fc (+4)</text>
+                <text x="500" y="72" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#141413">Modem Ctrl</text>
+                <text x="500" y="88" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">0x0b DTR/RTS</text>
+
+                <rect x="556" y="38" width="108" height="64" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="610" y="55" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">0x3fd (+5)</text>
+                <text x="610" y="72" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#141413">Line Status</text>
+                <text x="610" y="88" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">bit 5 = TX empty</text>
+
+                <!-- Worked init sequence -->
+                <rect x="16" y="118" width="648" height="98" fill="#fafaf8" stroke="#e6e6e0" stroke-width="1" />
+                <text x="28" y="138" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">WORKED INIT FOR 115,200 BAUD 8N1 (kernel/arch/src/serial.rs:196&ndash;204):</text>
+                <text x="28" y="156" font-family="monospace" font-size="9" fill="#3b3b38">1. out(0x3f9, 0x00) IRQs off  |  2. out(0x3fb, 0x80) DLAB=1  |  3. out(0x3f8, 1), out(0x3f9, 0) div=1</text>
+                <text x="28" y="173" font-family="monospace" font-size="9" fill="#3b3b38">4. out(0x3fb, 0x03) 8N1 + DLAB=0  |  5. out(0x3fa, 0xc7) FIFO  |  6. out(0x3fc, 0x0b) DTR+RTS+OUT2</text>
+                <text x="28" y="196" font-family="sans-serif" font-size="9.5" fill="#25563b">TX poll: spin &lt;= 100,000 times on inb(0x3fd) &amp; 0x20 != 0 so an absent UART never hangs bare-metal boot!</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> The 6-byte COM1 register window,
+              <a class="term is-long" href="#g-uart-dlab" id="t-g-uart-dlab">DLAB baud-rate multiplexing</a>
+              (<code>115,200 / divisor 1 = 115,200 baud</code>), and bounded TX wait.
+            </figcaption>
+          </figure>
+
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            Notice Soliton's capability discipline even inside <code>kernel/arch/src/serial.rs</code>:
+            instead of letting arbitrary code invoke raw <code>out dx, al</code> on any port on the
+            motherboard (a typo like <code>0x3f8 &rarr; 0x0f8</code> could poke a DMA controller!),
+            <code>X86PortRange::new(COM1_PORT, UART_PORT_LEN)</code> grants access strictly to
+            <code>[0x3f8, 0x3fe)</code> and asserts <code>self.contains(port)</code> before every
+            single instruction! Meanwhile, parameterizing <code>Uart16550&lt;P: PortIo&gt;</code>
+            over a 2-method trait lets host unit tests pass a <code>MockPortIo</code> and verify
+            every init byte, bounded timeout, and <code>\n &rarr; \r\n</code> translation in
+            milliseconds.<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/arch/src/serial.rs · lines 196–217 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code>    <span class="tok-kw">pub fn</span> init(&amp;<span class="tok-kw">mut</span> <span class="tok-kw">self</span>) {<a class="code-mark" href="#cn-s1">01</a>
+        <span class="tok-kw">self</span>.io.outb(<span class="tok-kw">self</span>.reg(<span class="tok-ty">REG_INT_ENABLE</span>), <span class="tok-nu">0x00</span>);
+        <span class="tok-kw">self</span>.io.outb(<span class="tok-kw">self</span>.reg(<span class="tok-ty">REG_LINE_CTRL</span>), <span class="tok-ty">LCR_DLAB</span>);
+        <span class="tok-kw">self</span>.io.outb(<span class="tok-kw">self</span>.reg(<span class="tok-ty">REG_DATA</span>), <span class="tok-nu">0x01</span>); <span class="tok-cm">// 115200 baud divisor low</span>
+        <span class="tok-kw">self</span>.io.outb(<span class="tok-kw">self</span>.reg(<span class="tok-ty">REG_INT_ENABLE</span>), <span class="tok-nu">0x00</span>); <span class="tok-cm">// divisor high</span>
+        <span class="tok-kw">self</span>.io.outb(<span class="tok-kw">self</span>.reg(<span class="tok-ty">REG_LINE_CTRL</span>), <span class="tok-ty">LCR_8N1</span>);
+        <span class="tok-kw">self</span>.io.outb(<span class="tok-kw">self</span>.reg(<span class="tok-ty">REG_FIFO_CTRL</span>), <span class="tok-ty">FCR_ENABLE_CLEAR_14</span>);
+        <span class="tok-kw">self</span>.io.outb(<span class="tok-kw">self</span>.reg(<span class="tok-ty">REG_MODEM_CTRL</span>), <span class="tok-ty">MCR_DTR_RTS_OUT2</span>);
+    }
+
+    <span class="tok-kw">pub fn</span> write_raw_byte(&amp;<span class="tok-kw">mut</span> <span class="tok-kw">self</span>, byte: <span class="tok-ty">u8</span>) -&gt; <span class="tok-ty">bool</span> {<a class="code-mark" href="#cn-s2">02</a>
+        <span class="tok-kw">for</span> _ <span class="tok-kw">in</span> <span class="tok-nu">0</span>..<span class="tok-ty">TX_WAIT_LIMIT</span> {
+            <span class="tok-kw">if</span> (<span class="tok-kw">self</span>.io.inb(<span class="tok-kw">self</span>.reg(<span class="tok-ty">REG_LINE_STATUS</span>)) &amp; <span class="tok-ty">LSR_TX_EMPTY</span>) != <span class="tok-nu">0</span> {
+                <span class="tok-kw">self</span>.io.outb(<span class="tok-kw">self</span>.reg(<span class="tok-ty">REG_DATA</span>), byte);
+                <span class="tok-kw">return</span> <span class="tok-kw">true</span>;
+            }
+            core::hint::spin_loop();
+        }
+        <span class="tok-kw">false</span>
+    }</code></pre>
+            <ol class="code-notes">
+              <li id="cn-s1">
+                <span class="note-num">01</span>
+                <span>Writing <code>LCR_DLAB = 0x80</code> temporarily remaps ports +0 and +1 to the 16-bit baud divisor latch; writing <code>LCR_8N1 = 0x03</code> clears bit 7 and restores normal TX/RX data mode.</span>
+              </li>
+              <li id="cn-s2">
+                <span class="note-num">02</span>
+                <span>A naive <code>while inb(LSR) &amp; 0x20 == 0 {}</code> spins forever on laptops without physical COM1 hardware (where reading an empty port returns <code>0xff</code> or stuck <code>0x00</code>). Capping at <code>TX_WAIT_LIMIT = 100_000</code> makes missing hardware degrade harmlessly.</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 03 · UEFI GOP Framebuffer: Pitch Math & Volatile MMIO -->
+        <section id="gop-framebuffer">
+          <h2><span class="sec-num">03</span>Drawing Pixels on Bare Metal: Linear GOP Framebuffer Geometry &amp; Volatile Writes</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Limine hands our kernel a UEFI <strong>Graphics Output Protocol (GOP)</strong> linear
+            framebuffer — a flat slab of video RAM where writing a 32-bit RGB word lights up a
+            pixel on the monitor.<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+            Two beginner mistakes ruin almost every first framebuffer console:
+          </p>
+          <ol>
+            <li>
+              <strong>Confusing <code>pitch</code> with <code>width &times; bytes_per_pixel</code>:</strong>
+              GPUs frequently pad every scanline to a 64-byte or 256-byte cache/DMA boundary! On a
+              <code>1280 &times; 800</code> 32-bpp display, visible pixels occupy
+              <code>1280 &times; 4 = 5,120 bytes</code> per row, yet firmware might report
+              <code>pitch = 5,184 bytes</code> (64 bytes of hidden stride padding). Using
+              <code>y * width * 4</code> shears every text glyph diagonally across the screen!
+            </li>
+            <li>
+              <strong>Casting VRAM to <code>&amp;mut [u8]</code>:</strong> As we proved in
+              <a href="../02/index.html#p-4-2">Entry 02 (&para;4.2)</a>, forming a Rust slice
+              reference over device MMIO memory invites compiler write-elision and UB. Soliton's
+              <code>kernel/arch/src/fb.rs</code> abstracts pixel storage behind
+              <code>FramebufferStorage</code>: host tests pass safe <code>&amp;mut [u8]</code>,
+              while real UEFI boots use <code>MmioBuffer</code> calling bounds-checked
+              <code>core::ptr::write_volatile</code>!
+            </li>
+          </ol>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 226" role="img" aria-labelledby="fb-t fb-d">
+                <title id="fb-t">Linear GOP framebuffer scanline pitch geometry and worked pixel offset + RGB bit packing example</title>
+                <desc id="fb-d">Left: 2D screen grid showing scanlines with visible width (1280 pixels = 5,120 bytes) plus 64 bytes of invisible alignment padding making pitch = 5,184 bytes per row, and pinpointing pixel (x=12, y=5) at byte offset 5 times 5,184 plus 12 times 4 = 25,968 (0x6570). Right: packing Soliton DEFAULT_FG RGB (0xf0, 0xf4, 0xf8) into 32-bit BGRX pixel 0x00f0_f4f8 (bytes f8 f4 f0 00) via write_volatile.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">GOP LINEAR FRAMEBUFFER · WHY PITCH != WIDTH &times; BPP &amp; WORKED PIXEL MATH</text>
+
+                <!-- Left: 2D Scanline grid -->
+                <rect x="16" y="38" width="262" height="122" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <rect x="278" y="38" width="52" height="122" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" stroke-dasharray="3 2" />
+                <text x="147" y="56" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">Visible: 1280 px = 5,120 B</text>
+                <text x="304" y="96" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">pad</text>
+                <text x="304" y="110" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">64 B</text>
+                <line x1="16" y1="70" x2="330" y2="70" stroke="#e6e6e0" stroke-width="1" />
+                <line x1="16" y1="90" x2="330" y2="90" stroke="#e6e6e0" stroke-width="1" />
+                <line x1="16" y1="110" x2="330" y2="110" stroke="#e6e6e0" stroke-width="1" />
+                <rect x="44" y="112" width="14" height="14" fill="#ebf2f6" stroke="#27536e" stroke-width="1.4" />
+                <text x="66" y="123" font-family="monospace" font-size="9" fill="#27536e">pixel (x=12, y=5)</text>
+                <text x="16" y="176" font-family="monospace" font-size="9" fill="#5e4b27">pitch = 5,184 B/row (stride)</text>
+
+                <!-- Right: Worked math & RGB pack -->
+                <rect x="348" y="38" width="316" height="66" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="358" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">1 · BYTE OFFSET OF (x=12, y=5)</text>
+                <text x="358" y="74" font-family="monospace" font-size="9" fill="#141413">offset = y &times; pitch + x &times; bpp_bytes</text>
+                <text x="358" y="91" font-family="monospace" font-size="9" fill="#27536e">= 5 &times; 5,184 + 12 &times; 4 = 25,968 (0x6570)</text>
+
+                <rect x="348" y="114" width="316" height="66" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="358" y="132" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">2 · PACK DEFAULT_FG (0xf0, 0xf4, 0xf8)</text>
+                <text x="358" y="150" font-family="monospace" font-size="9" fill="#141413">BGRX shifts (16, 8, 0) &rarr; 0x00f0_f4f8</text>
+                <text x="358" y="167" font-family="monospace" font-size="9" fill="#25563b">RAM bytes [f8 f4 f0 00] via write_volatile</text>
+
+                <text x="16" y="208" font-family="sans-serif" font-size="9.5" fill="#62625c">Soliton renders each 8&times;16 bitmap glyph (font.rs) using exact firmware RGB shifts &amp; masks (16/24/32 bpp).</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Worked linear-framebuffer offset calculation and BGRX pixel
+              packing in <code>kernel/arch/src/fb.rs</code>.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 04 · Why 8-byte SolError & 32-byte DiagRecord (ADR-026) -->
+        <section id="solerror-and-diag">
+          <h2><span class="sec-num">04</span>Beyond Text Logging: 8-Byte <code>SolError</code> and 32-Byte <code>sol-diag</code> Rings</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Look at what our research audit (Study 20) found across eleven real kernels:<a class="cite" id="cite-4" href="#ref-4" aria-label="Reference 4">[4]</a>
+            text-based kernel loggers either allocate a heap <code>String</code> per log line
+            (<em>edos</em>) or hold global mutexes on the log path (<em>Redox</em>, <em>Theseus</em>).
+            Meanwhile, flat POSIX integer errnos conflate completely unrelated failures into one
+            vague <code>EINVAL</code>, and string errors (<em>Theseus</em> accumulated <strong>383
+            <code>Result&lt;_, &amp;'static str&gt;</code></strong> across 115 kernel files!) break
+            programmatic matching.
+          </p>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            <strong>ADR-026</strong> refuses that trade by splitting diagnostics cleanly along
+            Soliton's privilege boundary:
+          </p>
+          <ul>
+            <li>
+              <strong>Tier 1 — 8-byte <code>SolError</code> (<code>kernel/abi/src/error.rs</code>):</strong>
+              Generated from one TOML catalog (<code>kernel/abi/errors.toml</code>). Exactly 8
+              bytes with <strong>zero padding bytes</strong> (so copying across Ring 0/3 can never
+              leak uninitialized kernel stack bytes!). Six closed wire domains
+              (<code>1 = AUTHORITY</code>, <code>2 = ADMISSION</code>, <code>3 = RESOURCE</code>,
+              <code>4 = PEER</code>, <code>5 = ARGUMENT</code>, <code>6 = DEVICE</code>) plus
+              kernel-only <code>0 = INTERNAL</code> which is <em>forbidden</em> from crossing the
+              wire. Cancellation (<code>FLAG_CANCELLED = 1</code>) and partial progress
+              (<code>FLAG_PARTIAL = 2</code>) are explicit flags — never error codes — and
+              <code>detail: u32</code> answers the caller's very next question (e.g., quota ceiling
+              or highest supported protocol version)!
+            </li>
+            <li>
+              <strong>Tier 2 — 32-byte <code>DiagRecord</code> (<code>kernel/abi/src/diag.rs</code>):</strong>
+              Fixed 32-byte zero-padding binary records written into lockless per-CPU SPSC rings.
+              No strings are ever formatted on the hot path: format templates and
+              <code>file:line</code> live once in a non-loaded <code>.sol_diag</code> ELF section
+              (inspired by Ferrous <code>defmt</code> and Fuchsia FXT), decoded offline by
+              <code>soliton-logs</code> and <code>sol diag render</code>!
+            </li>
+          </ul>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 264" role="img" aria-labelledby="err-t err-d">
+                <title id="err-t">Zero-padding byte layouts of 8-byte SolError and 32-byte DiagRecord plus worked wire encoding</title>
+                <desc id="err-d">Top: 8-byte SolError layout — byte 0 domain (1..6 wire, 0 INTERNAL), byte 1 flags (CANCELLED=1, PARTIAL=2), bytes 2..3 code (u16), bytes 4..7 detail (u32), with worked wire packing of RESOURCE_QUOTA_EXHAUSTED (domain=3, code=2) to -0x0003_0002 (-196610). Bottom: 32-byte DiagRecord layout with exact offset_of assertions at 0, 1, 2, 4, 8, 16, 24, 28 (zero interior or tail padding).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">TIER 1 · 8-BYTE SolError (ZERO PADDING · size_of == 8, align == 4)</text>
+
+                <!-- SolError 8 bytes -->
+                <rect x="16" y="34" width="110" height="44" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="71" y="53" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">domain: u8</text>
+                <text x="71" y="69" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#3b3b38">byte 0 (1..6)</text>
+
+                <rect x="126" y="34" width="110" height="44" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="181" y="53" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">flags: u8</text>
+                <text x="181" y="69" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#3b3b38">byte 1 (C/P)</text>
+
+                <rect x="236" y="34" width="150" height="44" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="311" y="53" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">code: u16</text>
+                <text x="311" y="69" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">bytes 2..3 (nonzero)</text>
+
+                <rect x="386" y="34" width="278" height="44" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="525" y="53" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">detail: u32 (bytes 4..7)</text>
+                <text x="525" y="69" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#25563b">cap slot, quota limit, max version, field id</text>
+
+                <text x="16" y="98" font-family="monospace" font-size="9" fill="#3b3b38">Worked wire pack: RESOURCE (3), code 2 &rarr; -((3 &lt;&lt; 16) | 2) = -0x0003_0002 (-196,610); INTERNAL (0) &rarr; None!</text>
+
+                <!-- DiagRecord 32 bytes -->
+                <text x="16" y="132" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">TIER 2 · 32-BYTE DiagRecord (ZERO PADDING · LOCKLESS PER-CPU RING)</text>
+
+                <rect x="16" y="146" width="60" height="48" fill="#ffffff" stroke="#141413" stroke-width="1" />
+                <text x="46" y="166" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#141413">lvl</text>
+                <text x="46" y="182" text-anchor="middle" font-family="monospace" font-size="8" fill="#62625c">@0 (1B)</text>
+
+                <rect x="76" y="146" width="60" height="48" fill="#ffffff" stroke="#141413" stroke-width="1" />
+                <text x="106" y="166" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#141413">cat</text>
+                <text x="106" y="182" text-anchor="middle" font-family="monospace" font-size="8" fill="#62625c">@1 (1B)</text>
+
+                <rect x="136" y="146" width="68" height="48" fill="#ebf2f6" stroke="#27536e" stroke-width="1" />
+                <text x="170" y="166" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#27536e">cpu</text>
+                <text x="170" y="182" text-anchor="middle" font-family="monospace" font-size="8" fill="#27536e">@2 (2B)</text>
+
+                <rect x="204" y="146" width="84" height="48" fill="#ffffff" stroke="#141413" stroke-width="1" />
+                <text x="246" y="166" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#141413">span_id</text>
+                <text x="246" y="182" text-anchor="middle" font-family="monospace" font-size="8" fill="#62625c">@4 (4B)</text>
+
+                <rect x="288" y="146" width="112" height="48" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="344" y="166" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">SolError</text>
+                <text x="344" y="182" text-anchor="middle" font-family="monospace" font-size="8" fill="#25563b">@8 (8B)</text>
+
+                <rect x="400" y="146" width="116" height="48" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="458" y="166" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">timestamp</text>
+                <text x="458" y="182" text-anchor="middle" font-family="monospace" font-size="8" fill="#27536e">@16 (8B)</text>
+
+                <rect x="516" y="146" width="74" height="48" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="553" y="166" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">flags</text>
+                <text x="553" y="182" text-anchor="middle" font-family="monospace" font-size="8" fill="#5e4b27">@24 (4B)</text>
+
+                <rect x="590" y="146" width="74" height="48" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="627" y="166" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">seq</text>
+                <text x="627" y="182" text-anchor="middle" font-family="monospace" font-size="8" fill="#5e4b27">@28 (4B)</text>
+
+                <text x="16" y="218" font-family="monospace" font-size="9" fill="#3b3b38">Byte sum: 1 + 1 + 2 + 4 + 8 + 8 + 4 + 4 = 32 bytes (0 padding bytes; fits 2 records per 64-B cache line!).</text>
+                <text x="16" y="238" font-family="sans-serif" font-size="9.5" fill="#5e4b27">If a ring overflows, REC_FLAG_DROP_MARK + a seq jump proves exact loss — the journal never silently lies.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Exact byte-packed layouts of <code>SolError</code> (8 B)
+              and <code>DiagRecord</code> (32 B), verified by compile-time <code>const assert!</code>
+              checks in <code>kernel/abi</code>.
+            </figcaption>
+          </figure>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 156" role="img" aria-labelledby="dpipe-t dpipe-d">
+                <title id="dpipe-t">Deferred binary diagnostics pipeline from Ring 0 hot path to offline human-readable rendering</title>
+                <desc id="dpipe-d">Four stages: 1 Ring 0 / Component hot path writes 32-byte DiagRecord into lockless per-CPU ring with zero strings or allocations; 2 Non-loaded .sol_diag ELF section stores format templates and file:line once at build time; 3 soliton-logs service drains rings into FXT binary journal; 4 CLI/host sol diag render merges journal and .sol_diag metadata into colorized miette diagnostics.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">DEFERRED DIAGNOSTICS PIPELINE · ZERO FORMATTING OR ALLOC ON HOT PATH</text>
+
+                <rect x="16" y="38" width="150" height="72" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="26" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">1 · HOT PATH</text>
+                <text x="26" y="73" font-family="sans-serif" font-size="10" fill="#141413">Write 32-B record</text>
+                <text x="26" y="88" font-family="sans-serif" font-size="10" fill="#3b3b38">to per-CPU ring</text>
+                <text x="26" y="102" font-family="monospace" font-size="8.5" fill="#27536e">target &lt;= 50 ns</text>
+
+                <line x1="166" y1="74" x2="182" y2="74" stroke="#141413" stroke-width="1.1" />
+                <polygon points="186,74 180,70 180,78" fill="#141413" />
+
+                <rect x="188" y="38" width="148" height="72" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="198" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">2 · soliton-logs</text>
+                <text x="198" y="73" font-family="sans-serif" font-size="10" fill="#141413">Drains rings in</text>
+                <text x="198" y="88" font-family="sans-serif" font-size="10" fill="#3b3b38">Ring 3 to FXT</text>
+                <text x="198" y="102" font-family="monospace" font-size="8.5" fill="#25563b">binary journal</text>
+
+                <line x1="336" y1="74" x2="352" y2="74" stroke="#141413" stroke-width="1.1" />
+                <polygon points="356,74 350,70 350,78" fill="#141413" />
+
+                <rect x="358" y="38" width="146" height="72" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="368" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">3 · .sol_diag ELF</text>
+                <text x="368" y="73" font-family="sans-serif" font-size="10" fill="#141413">Strings &amp; spans</text>
+                <text x="368" y="88" font-family="sans-serif" font-size="10" fill="#3b3b38">stored OFF-RAM</text>
+                <text x="368" y="102" font-family="monospace" font-size="8.5" fill="#5e4b27">0 bytes in boot!</text>
+
+                <line x1="504" y1="74" x2="520" y2="74" stroke="#141413" stroke-width="1.1" />
+                <polygon points="524,74 518,70 518,78" fill="#141413" />
+
+                <rect x="526" y="38" width="138" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.2" />
+                <text x="536" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">4 · HUMAN CLI</text>
+                <text x="536" y="73" font-family="sans-serif" font-size="10" fill="#141413">sol diag render</text>
+                <text x="536" y="88" font-family="sans-serif" font-size="10" fill="#3b3b38">Perfetto / JSONL</text>
+                <text x="536" y="102" font-family="monospace" font-size="8.5" fill="#62625c">miette spans</text>
+
+                <text x="16" y="138" font-family="sans-serif" font-size="9.5" fill="#62625c">Splitting storage from rendering keeps hot kernel paths tiny while giving humans rich offline traces.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 04</strong> How Soliton eliminates string formatting and allocations
+              from kernel hot paths while preserving rich human diagnostics (ADR-026).
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 05 · Verification & completeness -->
+        <section id="check-and-complete">
+          <h2><span class="sec-num">05</span>How We Check It &amp; How We Know It Is Complete</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Four host test suites pin every single invariant before a VM boots:
+          </p>
+          <ul>
+            <li><code>cargo nextest run -p sol-arch serial:: fb::</code> — <strong>7 <code>serial.rs</code> tests</strong> (exact init bytes, bounded timeout, CRLF translation, port-range overflow/bounds) + <strong>7 <code>fb.rs</code> tests</strong> (16/24/32-bpp RGB channel packing, padded pitch stride math, out-of-bounds clip rejection, scrolling).</li>
+            <li><code>cargo nextest run -p sol-abi error:: diag::</code> — <strong>12 <code>error.rs</code> tests</strong> (wire pack/unpack round-trips, <code>i32::MIN</code> safety, <code>INTERNAL</code> refusal, flag preservation) + <strong>8 <code>diag.rs</code> tests</strong> (32-byte zero-padding offsets, level/category bitmasks, drop-mark sequencing).</li>
+            <li><strong>Guest boot proof:</strong> <code>run.py --smoke</code> renders the GOP boot banner first (fenced with <code>SeqCst</code>), prints <code>M0 ok</code> &rarr; <code>M1 abi ok</code> over COM1, and verifies generated error constants match <code>kernel/abi/errors.toml</code>.</li>
+          </ul>
+
+          <p id="p-5-2">
+            <a class="p-num" href="#p-5-2" aria-label="Link to paragraph 5.2">&para;5.2</a>
+            <strong>Honest limits &amp; next step:</strong> Today the 8-byte <code>SolError</code>
+            wire framing and 32-byte <code>DiagRecord</code> ABI are implemented and boot-verified,
+            while the Ring-3 <code>soliton-logs</code> drain service and <code>sol diag render</code>
+            CLI land in M3.7 (so the &le; 2 ns off / &le; 50 ns on targets remain design budgets
+            until measured with <code>gungraun</code>/PMC). Next, in
+            <a href="../11/index.html">Entry 11</a>, we wake all eight CPU cores with the Local
+            APIC, legacy PIC masking, per-CPU GS registers, and Limine MP!
+          </p>
+        </section>
+
+        <!-- 06 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">06</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-uart-dlab">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>Baud Rate Divisor Latch (DLAB)</strong> — The 1987 National Semiconductor
+                16550 UART drives its serial line from a 1.8432 MHz crystal divided internally by 16
+                (= <code>115,200 Hz</code> base clock). To save I/O port addresses, the chip reuses
+                ports <code>+0</code> and <code>+1</code>: setting bit 7 (<code>0x80</code>) of the
+                Line Control Register (<code>+3</code>) switches ports <code>+0/+1</code> into the
+                16-bit divisor register. Writing divisor <code>1</code> yields
+                <code>115,200 / 1 = 115,200 baud</code>; writing divisor <code>12</code> would yield
+                <code>9,600 baud</code>. Clearing bit 7 (<code>0x03</code> = 8 data bits, no parity,
+                1 stop bit) returns ports <code>+0/+1</code> to TX/RX data and interrupt enable.
+                <a class="ref-back" href="#t-g-uart-dlab" aria-label="Return to term DLAB baud-rate multiplexing">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 07 · References -->
+        <section id="references">
+          <h2><span class="sec-num">07</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Texas Instruments, <em>PC16550D Universal Asynchronous Receiver/Transmitter with FIFOs</em> datasheet — register offsets <code>+0..+5</code>, DLAB, FIFO control, and LSR bit 5. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Soliton repository, <code>kernel/arch/src/serial.rs</code> (398 LOC, 7 tests) — capability-scoped <code>X86PortRange</code> and <code>Uart16550&lt;P: PortIo&gt;</code>. <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>UEFI Specification v2.10 Ch. 12.9 (Graphics Output Protocol) &amp; Soliton <code>kernel/arch/src/fb.rs</code> (768 LOC, 7 tests) — volatile MMIO linear framebuffer console. <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-4">
+              <span class="ref-id">[4]</span>
+              <span>Soliton diagnostics study &amp; ABI, <code>docs/research/20-diagnostics-and-errors.md</code>, ADR-026, <code>kernel/abi/src/error.rs</code> (12 tests), and <code>kernel/abi/src/diag.rs</code> (8 tests). <a class="ref-back" href="#cite-4" aria-label="Return to citation 4">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../09/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">09 — Hardware Timekeeping: TSC, CPUID 0x15 &amp; Deadlines</span>
+          </a>
+          <a class="pager-link is-next" href="../11/index.html">
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">11 — Local APIC, Legacy PIC Masking &amp; 8-Core SMP Bring-Up</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>What Is to Be Done?</a></li>
+          <li><a href="#serial-uart"><span class="toc-n">02</span>16550 Serial &amp; Port Caps</a></li>
+          <li><a href="#gop-framebuffer"><span class="toc-n">03</span>GOP Pixels &amp; Volatile MMIO</a></li>
+          <li><a href="#solerror-and-diag"><span class="toc-n">04</span>SolError &amp; sol-diag Rings</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">05</span>Checks &amp; Honest Limits</a></li>
+          <li><a href="#glossary"><span class="toc-n">06</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">07</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 10 · M0.4 &amp; M1.1</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>

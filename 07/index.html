@@ -288,6 +288,74 @@
               how 2 MiB and 1 GiB huge pages short-circuit the walk.
             </figcaption>
           </figure>
+
+          <p id="p-2-4">
+            <a class="p-num" href="#p-2-4" aria-label="Link to paragraph 2.4">&para;2.4</a>
+            <strong>Worked concrete memory walk:</strong> Plug real physical frame addresses into
+            our split of <code>VA = 0x0000_1234_5678_9abc</code> (indices <code>36 / 209 / 179 /
+            393</code>, offset <code>0xabc</code>). Remember that each table entry is 8 bytes, so
+            slot <code>k</code> sits at physical address <code>table_base + k &times; 8</code>:
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 210" role="img" aria-labelledby="cwalk-t cwalk-d">
+                <title id="cwalk-t">Concrete numeric 4-level page-table walk from CR3 = 0x0010_0000 to final physical address 0x0080_aabc</title>
+                <desc id="cwalk-d">Step-by-step physical byte offsets for VA 0x0000_1234_5678_9abc: CR3 0x0010_0000 plus 36 times 8 = 0x0010_0120 yields PDPT 0x0020_5000; plus 209 times 8 = 0x0020_5688 yields PD 0x0031_0000; plus 179 times 8 = 0x0031_0598 yields PT 0x0042_8000; plus 393 times 8 = 0x0042_8c48 yields physical frame 0x0080_a000; adding offset 0xabc reaches final physical byte 0x0080_aabc.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">CONCRETE WALK EXAMPLE · TRANSLATING VA 0x0000_1234_5678_9abc BYTE BY BYTE</text>
+
+                <!-- Step 1 -->
+                <rect x="16" y="38" width="150" height="68" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="26" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">1 · PML4[36]</text>
+                <text x="26" y="72" font-family="monospace" font-size="9" fill="#141413">CR3 = 0x0010_0000</text>
+                <text x="26" y="86" font-family="monospace" font-size="9" fill="#3b3b38">+ 36&times;8 (0x120)</text>
+                <text x="26" y="100" font-family="monospace" font-size="9" fill="#5e4b27">= 0x0010_0120</text>
+
+                <line x1="166" y1="72" x2="180" y2="72" stroke="#141413" stroke-width="1.1" />
+                <polygon points="184,72 178,68 178,76" fill="#141413" />
+
+                <!-- Step 2 -->
+                <rect x="186" y="38" width="150" height="68" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="196" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">2 · PDPT[209]</text>
+                <text x="196" y="72" font-family="monospace" font-size="9" fill="#141413">base = 0x0020_5000</text>
+                <text x="196" y="86" font-family="monospace" font-size="9" fill="#3b3b38">+ 209&times;8 (0x688)</text>
+                <text x="196" y="100" font-family="monospace" font-size="9" fill="#27536e">= 0x0020_5688</text>
+
+                <line x1="336" y1="72" x2="350" y2="72" stroke="#141413" stroke-width="1.1" />
+                <polygon points="354,72 348,68 348,76" fill="#141413" />
+
+                <!-- Step 3 -->
+                <rect x="356" y="38" width="150" height="68" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="366" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">3 · PD[179]</text>
+                <text x="366" y="72" font-family="monospace" font-size="9" fill="#141413">base = 0x0031_0000</text>
+                <text x="366" y="86" font-family="monospace" font-size="9" fill="#3b3b38">+ 179&times;8 (0x598)</text>
+                <text x="366" y="100" font-family="monospace" font-size="9" fill="#27536e">= 0x0031_0598</text>
+
+                <line x1="506" y1="72" x2="520" y2="72" stroke="#141413" stroke-width="1.1" />
+                <polygon points="524,72 518,68 518,76" fill="#141413" />
+
+                <!-- Step 4 -->
+                <rect x="526" y="38" width="138" height="68" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="536" y="55" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">4 · PT[393]</text>
+                <text x="536" y="72" font-family="monospace" font-size="9" fill="#141413">base = 0x0042_8000</text>
+                <text x="536" y="86" font-family="monospace" font-size="9" fill="#3b3b38">+ 393&times;8 (0xc48)</text>
+                <text x="536" y="100" font-family="monospace" font-size="9" fill="#27536e">= 0x0042_8c48</text>
+
+                <!-- Result bar -->
+                <line x1="595" y1="106" x2="595" y2="128" stroke="#25563b" stroke-width="1.2" />
+                <polygon points="595,132 591,125 599,125" fill="#25563b" />
+
+                <rect x="16" y="134" width="648" height="58" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="28" y="154" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">5 · LEAF PTE AT 0x0042_8c48 HOLDS FRAME 0x0080_a000 (P=1, W=1, U=1)</text>
+                <text x="28" y="175" font-family="monospace" font-size="10" fill="#141413">Final Physical Address = 0x0080_a000 + offset 0xabc = 0x0080_aabc (loaded into TLB!)</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> A complete hand-worked four-level address translation from
+              <code>CR3</code> down to a concrete physical byte in DRAM.
+            </figcaption>
+          </figure>
         </section>
 
         <!-- 03 · Why Soliton does it this way: history, pros/cons, refuse-don't-truncate -->
@@ -363,7 +431,7 @@
               </svg>
             </div>
             <figcaption>
-              <strong>Figure 03</strong> Every control bit of an x86-64 PTE and the privilege-forging
+              <strong>Figure 04</strong> Every control bit of an x86-64 PTE and the privilege-forging
               bug prevented by Soliton's alignment-checked constructors.
             </figcaption>
           </figure>
