@@ -330,19 +330,56 @@
           </a>
         </li>
 
+        <li class="entry-item">
+          <a class="entry-link" href="16/index.html">
+            <span class="entry-num">16</span>
+            <span>
+              <span class="entry-title">IPC Ports, Channels, and Lockless SPSC Rings Under Weak Memory (<code>wire.rs</code>, <code>ipc/</code> &amp; Kani)</span>
+              <span class="entry-summary">
+                Control vs zero-copy hot path, 192-byte three-cache-line <code>RingHeader</code>,
+                six hardened untrusted-peer rules, Dekker <code>SeqCst</code> doorbell verified by
+                <code>loom</code>/<code>herd7</code>/4 <code>Kani</code> proofs, and 0.40&times; a
+                pinned Linux pipe.
+              </span>
+            </span>
+            <span class="entry-meta">
+              2026-12-08<br />
+              <span class="entry-tag">M1.3 · M1.7 IPC</span>
+            </span>
+          </a>
+        </li>
+
+        <li class="entry-item">
+          <a class="entry-link" href="17/index.html">
+            <span class="entry-num">17</span>
+            <span>
+              <span class="entry-title">Scheduling Threads: Per-CPU EEVDF, BORE Burst, and Context Switching (<code>kernel/sched</code>)</span>
+              <span class="entry-summary">
+                Worked 3-task EEVDF virtual-deadline math, BORE interactive burst clamping,
+                per-CPU run queues with idle work stealing avoiding Asterinas's 30&times; 8-CPU
+                tail, refusing RT admission, and 48 100%-safe host tests.
+              </span>
+            </span>
+            <span class="entry-meta">
+              2026-12-08<br />
+              <span class="entry-tag">M1.4 · Scheduler</span>
+            </span>
+          </a>
+        </li>
+
         <li class="entry-item is-planned">
           <div class="entry-planned-row">
-            <span class="entry-num">16+</span>
+            <span class="entry-num">18+</span>
             <span>
-              <span class="entry-title">IPC &amp; SPSC Rings, EEVDF Scheduling, Drivers &amp; Desktop</span>
+              <span class="entry-title">Components &amp; Virtio Drivers, <code>relibc</code>/<code>std</code>, NVMe/IOMMU, RedoxFS, Compositor, Retained UI &amp; Self-Hosting</span>
               <span class="entry-summary">
-                Planned — continuing strictly in order through Units 16–23 of the
-                <a href="01/index.html#realization-plan">Soliton Master Plan</a>.
+                Planned — continuing strictly in order through Units 18–23 of the
+                <a href="01/index.html#realization-plan">Soliton Master Plan</a> as M1.5–M5 land.
               </span>
             </span>
             <span class="entry-meta">
               Planned<br />
-              <span class="entry-tag">M1–M5 Syllabus</span>
+              <span class="entry-tag">M1.5–M5 Syllabus</span>
             </span>
           </div>
         </li>

@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>16 — IPC Ports, Channels, and Lockless SPSC Rings Under Weak Memory (wire.rs, ipc/ &amp; Kani) · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 16 · M1.3 / M1.7 IPC &amp; SPSC Rings</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 16 · Zero-Copy Communication — wire.rs, ipc/ &amp; kani_proofs.rs</p>
+      <h1>IPC Ports, Channels, and Lockless SPSC Rings Under Weak Memory</h1>
+      <p class="standfirst">
+        First-generation microkernels died on IPC overhead because every packet copied bytes across
+        address spaces one syscall at a time. Soliton splits communication cleanly: channels and
+        ports carry control and capabilities, while cache-line-isolated SPSC rings move bulk data
+        with zero locks, zero copies, and zero syscalls under load — verified by <code>loom</code>,
+        <code>herd7</code>, and four universal <code>Kani</code> proofs, and measured at 0.40&times;
+        a Linux pipe.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Milestones M1.3 &amp; M1.7 · ADR-004</span>
+        <span>30 min read</span>
+        <span class="meta-pill">Implemented &amp; Verified (69 Tests + 4 Kani Proofs + 0.40&times; KVM)</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Fast Isolation Without Microkernel Tax</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            In <a href="../01/index.html#p-3-3">Entry 01 (&para;3.3)</a> we traced the historical
+            curse of microkernels: isolating drivers, filesystems, and network stacks into Ring 3
+            saves the computer when a driver crashes, but bouncing 1,000,000 NVMe blocks or network
+            packets per second through individual syscalls and kernel copies destroys throughput!
+          </p>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            <strong>ADR-004</strong> solves this cleanly by separating two fundamentally different
+            kinds of Inter-Process Communication (IPC):<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+          </p>
+          <ul>
+            <li>
+              <strong>Control Path — Channels, Ports, Events &amp; Futexes (<code>kernel/core/src/ipc/</code>):</strong>
+              Low-frequency setup, capability handle transfer, and sleep/wakeup orchestration
+              (<code>channel_send</code>/<code>recv</code>, <code>port_queue</code>/<code>wait</code>,
+              <code>futex_wait</code>/<code>wake</code>). Bounded 64-byte payloads keep the kernel
+              fast and immune to heap flooding.
+            </li>
+            <li>
+              <strong>Hot Data Path — Hardened Shared-Memory SPSC Rings (<code>kernel/abi/src/wire.rs</code> &amp; <code>ipc/ring.rs</code>):</strong>
+              Inspired by Linux's <code>io_uring</code> and our research OS <em>F</em>: once a ring
+              and its registered frame arena are set up via control IPC, producer and consumer
+              exchange thousands of I/O descriptors in shared RAM with <strong>zero locks, zero
+              copies, and zero syscalls</strong> while busy!
+            </li>
+          </ul>
+        </section>
+
+        <!-- 02 · 192-byte RingHeader & Cache-Line Isolation -->
+        <section id="ring-layout">
+          <h2><span class="sec-num">02</span>Cache-Line Isolation: Inside the 192-Byte Zero-Padding <code>RingHeader</code></h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Suppose Core 0 (producer) updates <code>producer_cursor</code> and Core 1 (consumer)
+            updates <code>consumer_cursor</code> right next to each other in RAM. Because x86-64
+            CPU caches transfer memory in <strong>64-byte cache lines</strong>, placing both
+            cursors inside the same 64 bytes causes
+            <a class="term" href="#mn-1" id="t-mn-1">false sharing</a>: every write by Core 0
+            invalidates Core 1's cache line, bouncing it back and forth over the interconnect and
+            cutting throughput by 5&times;–10&times;!
+          </p>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>False sharing</strong> — two CPU cores writing
+            two <em>independent</em> variables that happen to share one 64-byte cache line, forcing
+            hardware MESI coherence traffic on every write.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term false sharing">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            Soliton's <code>RingHeader</code> (<code>kernel/abi/src/wire.rs:129–171</code>) puts
+            geometry/flags, producer cursor, and consumer cursor on <strong>three separate 64-byte
+            cache lines</strong> (<code>3 &times; 64 = 192 bytes</code>), with every single padding
+            byte declared explicitly as zeroed arrays so copying a header into shared memory can
+            never leak uninitialized kernel stack bytes:<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 226" role="img" aria-labelledby="hdr-t hdr-d">
+                <title id="hdr-t">192-byte RingHeader laid across three 64-byte cache lines with zero implicit padding</title>
+                <desc id="hdr-d">Three stacked 64-byte cache lines: Line 0 (bytes 0..64) holds magic 0x534F4C52 ("SOLR") @0, capacity_pow2 @4, entry_bytes_pow2 @8, epoch @12, flags (NEED_WAKEUP=1) @16, and explicit zero _pad0 (44 B) @20..64. Line 1 (bytes 64..128) holds Producer Cursor (AtomicU64 count @64 + _pad 56 B). Line 2 (bytes 128..192) holds Consumer Cursor (AtomicU64 count @128 + _pad 56 B). Every field is atomic because peer-writable shared memory is untrusted.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">192-BYTE RingHeader &middot; THREE 64-BYTE CACHE LINES (ZERO FALSE SHARING)</text>
+
+                <!-- Line 0 -->
+                <text x="16" y="44" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">CACHE LINE 0 (0..64): IMMUTABLE GEOMETRY, EPOCH &amp; DOORBELL FLAGS</text>
+                <rect x="16" y="50" width="96" height="34" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.1" />
+                <text x="64" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">magic @0</text>
+                <rect x="112" y="50" width="90" height="34" fill="#ffffff" stroke="#141413" stroke-width="1" />
+                <text x="157" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#141413">cap_p2 @4</text>
+                <rect x="202" y="50" width="92" height="34" fill="#ffffff" stroke="#141413" stroke-width="1" />
+                <text x="248" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#141413">ent_p2 @8</text>
+                <rect x="294" y="50" width="84" height="34" fill="#ebf2f6" stroke="#27536e" stroke-width="1.1" />
+                <text x="336" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#27536e">epoch @12</text>
+                <rect x="378" y="50" width="84" height="34" fill="#edf4ee" stroke="#25563b" stroke-width="1.1" />
+                <text x="420" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">flags @16</text>
+                <rect x="462" y="50" width="202" height="34" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="563" y="71" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">_pad0: [u8; 44] @20..64</text>
+
+                <!-- Line 1 -->
+                <text x="16" y="106" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">CACHE LINE 1 (64..128): PRODUCER CURSOR (WRITTEN ONLY BY PRODUCER)</text>
+                <rect x="16" y="112" width="188" height="34" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="110" y="133" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">producer: AtomicU64 @64</text>
+                <rect x="204" y="112" width="460" height="34" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="434" y="133" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">explicit zero _pad: [u8; 56] @72..128 (blocks false sharing &amp; leaks)</text>
+
+                <!-- Line 2 -->
+                <text x="16" y="168" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">CACHE LINE 2 (128..192): CONSUMER CURSOR (WRITTEN ONLY BY CONSUMER)</text>
+                <rect x="16" y="174" width="188" height="34" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="110" y="195" text-anchor="middle" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">consumer: AtomicU64 @128</text>
+                <rect x="204" y="174" width="460" height="34" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" />
+                <text x="434" y="195" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#62625c">explicit zero _pad: [u8; 56] @136..192 (monotonic u64; masked at use time)</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> Every shared header field — even immutable geometry — is an
+              <code>AtomicU32</code> so a hostile peer overwriting shared memory can never trigger
+              Rust data-race UB.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · Six Hardened Ring Rules & Dekker Doorbell -->
+        <section id="ring-security">
+          <h2><span class="sec-num">03</span>Six Hardened Shared-Memory Rules &amp; the Dekker Doorbell</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Because the ring page is mapped writable in an untrusted user process, the kernel treats
+            every byte on that page as <strong>actively hostile at every single access</strong>
+            (<code>kernel/core/src/ipc/ring.rs</code>):
+          </p>
+          <ol>
+            <li><strong>No lock in shared memory:</strong> a crashed peer can never hold a mutex that wedges the kernel.</li>
+            <li><strong>Never trust the header's own geometry:</strong> at adoption time the kernel records <code>RingIdentity { layout, epoch }</code> in <em>private Ring-0 RAM</em> and re-validates the shared header against it on every call (pinned by <code>mutate-believed-header</code>!).</li>
+            <li><strong>Copy the entry out, then validate:</strong> stops <a class="term is-long" href="#g-toctou" id="t-g-toctou">TOCTOU double-fetch attacks</a> where a second Ring-3 thread mutates an entry between validation and use!</li>
+            <li><strong>Indices, never pointers:</strong> cursors are raw monotonic <code>u64</code> counts masked only at lookup (`cursor &amp; (cap - 1)`), keeping full vs empty unambiguous.</li>
+            <li><strong>Epoch in the header:</strong> when a driver restarts ("place survives occupant"), bumping <code>epoch</code> invalidates every stale in-flight token immediately (<code>PEER_RESTARTED</code>).</li>
+            <li><strong>Ring the doorbell ONLY when <code>NEED_WAKEUP</code> is set:</strong> under heavy load the consumer keeps polling and never sets <code>NEED_WAKEUP</code>, driving syscall overhead to <strong>zero</strong>; when idle, both sides execute a symmetric <strong>Dekker <code>SeqCst</code> store-load barrier</strong> (<a href="../12/index.html#p-4-2">Entry 12, Figure 04</a>) so neither side can ever miss a wakeup!</li>
+          </ol>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 184" role="img" aria-labelledby="secr-t secr-d">
+                <title id="secr-t">RingIdentity untrusted-peer validation and copy-out-then-validate flow in ipc/ring.rs</title>
+                <desc id="secr-d">Top: Peer-writable shared memory page holding RingHeader + entry slots (untrusted). Bottom: Private Ring-0 kernel memory holding RingIdentity (magic, capacity_pow2, entry_bytes_pow2, epoch). Four arrows trace every kernel read: 1 Re-validate shared header against private RingIdentity; 2 Verify cursor distance &lt;= capacity; 3 Copy entry bytes once onto private stack; 4 Validate closed opcode (1..=4) on the private copy — immune to TOCTOU.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">HOSTILE-PEER DEFENSE &middot; NEVER TRUST SHARED MEMORY TWICE (ipc/ring.rs)</text>
+
+                <rect x="16" y="38" width="150" height="76" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="26" y="56" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">1 &middot; RE-VALIDATE</text>
+                <text x="26" y="74" font-family="sans-serif" font-size="9.5" fill="#141413">Compare shared</text>
+                <text x="26" y="89" font-family="sans-serif" font-size="9.5" fill="#141413">header vs private</text>
+                <text x="26" y="104" font-family="monospace" font-size="8.5" fill="#5e4b27">RingIdentity!</text>
+                <line x1="166" y1="76" x2="180" y2="76" stroke="#141413" stroke-width="1.1" />
+                <polygon points="184,76 178,72 178,80" fill="#141413" />
+
+                <rect x="186" y="38" width="150" height="76" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="196" y="56" font-family="monospace" font-size="9" font-weight="600" fill="#27536e">2 &middot; EPOCH &amp; DIST</text>
+                <text x="196" y="74" font-family="sans-serif" font-size="9.5" fill="#141413">epoch moved &rarr;</text>
+                <text x="196" y="89" font-family="monospace" font-size="8.5" fill="#27536e">PEER_RESTARTED</text>
+                <text x="196" y="104" font-family="monospace" font-size="8.5" fill="#3b3b38">prod - cons &lt;= cap</text>
+                <line x1="336" y1="76" x2="350" y2="76" stroke="#141413" stroke-width="1.1" />
+                <polygon points="354,76 348,72 348,80" fill="#141413" />
+
+                <rect x="356" y="38" width="148" height="76" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="366" y="56" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">3 &middot; COPY OUT ONCE</text>
+                <text x="366" y="74" font-family="sans-serif" font-size="9.5" fill="#141413">Copy entry bytes</text>
+                <text x="366" y="89" font-family="sans-serif" font-size="9.5" fill="#141413">to Ring-0 stack</text>
+                <text x="366" y="104" font-family="monospace" font-size="8.5" fill="#25563b">(kills TOCTOU!)</text>
+                <line x1="504" y1="76" x2="518" y2="76" stroke="#141413" stroke-width="1.1" />
+                <polygon points="522,76 516,72 516,80" fill="#141413" />
+
+                <rect x="524" y="38" width="140" height="76" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="534" y="56" font-family="monospace" font-size="9" font-weight="600" fill="#141413">4 &middot; CLOSED OP</text>
+                <text x="534" y="74" font-family="sans-serif" font-size="9.5" fill="#141413">Check opcode 1..4</text>
+                <text x="534" y="89" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Zero handles on</text>
+                <text x="534" y="104" font-family="sans-serif" font-size="9.5" fill="#62625c">wire (ADR-004)</text>
+
+                <text x="16" y="144" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Even if a compromised driver rewrites capacity_pow2 mid-flight, step 1 refuses with ARGUMENT_INVALID_FIELD.</text>
+                <text x="16" y="164" font-family="monospace" font-size="8.5" fill="#62625c">Pinned by mutate-believed-header in tools/scripts/mutate.py.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> The four-step kernel adoption and copy-out discipline
+              blocking hostile-peer ring spoofing and TOCTOU double-fetch attacks.
+            </figcaption>
+          </figure>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/abi/src/wire.rs · lines 324–327 &amp; kani_proofs.rs · lines 61–99</span>
+              <span class="code-lang">Rust + Kani Proof</span>
+            </div>
+            <pre><code>    <span class="tok-cm">// Consumer side: arm wake flag, then SeqCst fence before re-checking producer!</span>
+    <span class="tok-kw">pub fn</span> arm_need_wakeup(&amp;<span class="tok-kw">self</span>) {<a class="code-mark" href="#cn-w1">01</a>
+        <span class="tok-kw">self</span>.flags.fetch_or(<span class="tok-ty">NEED_WAKEUP</span>, <span class="tok-ty">Ordering</span>::<span class="tok-ty">Relaxed</span>);
+        fence(<span class="tok-ty">Ordering</span>::<span class="tok-ty">SeqCst</span>);
+    }
+
+<span class="tok-kw">#[kani::proof]</span>
+<span class="tok-kw">fn</span> validate_fails_closed_on_arbitrary_header_words() {<a class="code-mark" href="#cn-w2">02</a>
+    <span class="tok-kw">let</span> magic: <span class="tok-ty">u32</span> = kani::any();
+    <span class="tok-kw">let</span> capacity_pow2: <span class="tok-ty">u32</span> = kani::any();
+    <span class="tok-kw">let</span> producer: <span class="tok-ty">u64</span> = kani::any();
+    <span class="tok-kw">let</span> consumer: <span class="tok-ty">u64</span> = kani::any();
+    <span class="tok-cm">/* ... stores all arbitrary peer words, proves validate() accepts IFF coherent! ... */</span>
+}</code></pre>
+            <ol class="code-notes">
+              <li id="cn-w1">
+                <span class="note-num">01</span>
+                <span>Under <code>--features loom</code>, <code>wire.rs</code> swaps in <code>loom::sync::atomic</code> so <code>doorbell_never_loses_a_wakeup</code> exhaustively verifies the <em>actual shipped methods</em>, and <code>herd7</code> checks the formal x86-TSO/RC11 litmus in &lt; 2 s!</span>
+              </li>
+              <li id="cn-w2">
+                <span class="note-num">02</span>
+                <span>One of four universal Kani proofs in <code>kernel/abi/src/kani_proofs.rs</code> (running in <code>verify.py --tier 4</code>): mathematically checks every possible <code>u32</code>/<code>u64</code> bit pattern a hostile peer could scribble into shared memory!</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 04 · Measured 0.40x Linux Pipe IPC -->
+        <section id="ipc-bench">
+          <h2><span class="sec-num">04</span>Measured: Crossed-Port IPC Ping-Pong at 0.40&times; a Pinned Linux Pipe</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Beyond rings, Soliton's M1 gate requires full kernel-mediated IPC round trips to stay
+            within <strong>2&times; Linux</strong> on the same machine. <code>tools/scripts/bench_ipc.py</code>
+            measures the fairest possible comparison:<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+            on Linux, it pins an echo child to one core over a raw <strong>POSIX pipe</strong> (NOT
+            a Unix <code>socketpair</code>, which allocates an SKB per message and would unfairly
+            inflate Linux's baseline — and flushes Rust's <code>LineWriter</code> stdout cleanly!),
+            measuring 100,000 ping-pong round trips via <code>perf stat -e cycles</code>. On
+            Soliton, two Ring-3 tasks exchange messages across two crossed <code>Port</code>
+            handles (each round trip = two full park/wake context switches <em>with per-task
+            <code>CR3</code> TLB flushes</em> — even harder than Linux's shared-address-space
+            threads!):
+          </p>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 184" role="img" aria-labelledby="ipcb-t ipcb-d">
+                <title id="ipcb-t">Measured KVM IPC ping-pong round trip: Soliton crossed ports (7,415 cycles) vs Linux pinned pipe (18,689 cycles)</title>
+                <desc id="ipcb-d">Horizontal bar chart comparing TSC cycles per ping-pong round trip on the same KVM laptop host: Soliton crossed-port ping-pong mean 7,415 cycles (wave p50 6,417 cycles = ~3,300 cycles per park/wake switch) versus Linux pinned pipe at 18,689 cycles = 0.40x Linux, well inside M1's 2x budget.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">MEASURED KVM IPC ROUND TRIP (CYCLES, LOWER IS BETTER &middot; bench_ipc.py)</text>
+
+                <text x="16" y="58" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">Soliton ports</text>
+                <rect x="148" y="44" width="154" height="20" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="312" y="58" font-family="monospace" font-size="10" font-weight="600" fill="#25563b">7,415 mean / 6,417 p50 (0.40&times; Linux)</text>
+
+                <text x="16" y="96" font-family="monospace" font-size="10" fill="#3b3b38">Linux pipe</text>
+                <rect x="148" y="82" width="388" height="20" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="546" y="96" font-family="monospace" font-size="10" fill="#27536e">18,689 cycles</text>
+
+                <line x1="16" y1="122" x2="664" y2="122" stroke="#e6e6e0" stroke-width="1" />
+                <text x="16" y="144" font-family="sans-serif" font-size="10" fill="#3b3b38">One round trip = 2 park/wake switches (~3,300 cycles/switch), even WITH full per-task CR3 TLB flushes!</text>
+                <text x="16" y="164" font-family="monospace" font-size="9" fill="#62625c">Reproduce: python3 -I tools/scripts/bench_ipc.py (KVM only; laptop pre-Ref-VM baseline)</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Soliton's crossed-port IPC hits 0.40&times; a pinned Linux
+              pipe even before PCID TLB preservation lands.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 05 · Checks & limits -->
+        <section id="check-and-complete">
+          <h2><span class="sec-num">05</span>How We Check It &amp; Honest Next Steps</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Verification spans four independent layers: (1) <strong>69 host unit tests</strong>
+            (16 in <code>wire.rs</code> + 53 across <code>kernel/core/src/ipc/*.rs</code>),
+            (2) <strong><code>loom</code> + <code>herd7</code> + <code>Miri</code></strong>
+            automatically triggered by <code>verify.py --tier 2</code> whenever ring paths change,
+            (3) <strong>4 universal <code>Kani</code> proofs</strong> in
+            <code>verify.py --tier 4</code>, and (4) live Ring-3 guest execution in T3 KVM
+            (<code>sched port wake: ok (delivered [100, 101] FIFO)</code> +
+            <code>sched ipc pingpong: ok</code>). Next, in <a href="../17/index.html">Entry 17</a>,
+            we step inside the scheduler that orchestrates those park/wake switches: per-CPU
+            <strong>EEVDF + BORE burst</strong>!
+          </p>
+        </section>
+
+        <!-- 06 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">06</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-toctou">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>TOCTOU (Time-of-Check to Time-of-Use) Double-Fetch Attack</strong> — Suppose
+                a kernel reads <code>entry.length</code> directly from shared user memory, checks
+                <code>entry.length &lt;= 64</code> (passes!), and one microsecond later reads
+                <code>entry.length</code> a <em>second</em> time to drive a copy loop. A malicious
+                sibling thread in Ring 3 spinning in a tight loop can flip
+                <code>entry.length</code> from <code>16</code> to <code>1,000,000</code> right
+                between the two reads, overflowing the kernel buffer! Copying the entire ring entry
+                once into private kernel stack bytes <em>before</em> validating makes double-fetch
+                attacks physically impossible.
+                <a class="ref-back" href="#t-g-toctou" aria-label="Return to term TOCTOU">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 07 · References -->
+        <section id="references">
+          <h2><span class="sec-num">07</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Soliton ADR-004 &amp; <code>docs/plan/17-architecture.md</code> §3.4 ("Rings for the hot path, messages for control") + Jens Axboe, <em>Efficient IO with io_uring</em> (2019). <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Soliton repository: <code>kernel/abi/src/wire.rs</code> (1,042 LOC, 16 tests), <code>kernel/abi/src/kani_proofs.rs</code> (4 universal proofs), and <code>kernel/core/src/ipc/ring.rs</code> (1,005 LOC, 15 tests). <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>Soliton IPC benchmark, <code>tools/scripts/bench_ipc.py</code> (commit <code>0d0781a</code>; guest wave script 12 in <code>6eb3b94</code>). <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../15/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">15 — Object Capabilities, Derivation Trees &amp; 11 Negative Boots</span>
+          </a>
+          <a class="pager-link is-next" href="../17/index.html">
+            <span class="pager-dir">Next Entry &rarr;</span>
+            <span class="pager-title">17 — Scheduling Threads: Per-CPU EEVDF, BORE Burst &amp; Context Switch</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>Control vs Hot Path</a></li>
+          <li><a href="#ring-layout"><span class="toc-n">02</span>192-B Cache-Line Header</a></li>
+          <li><a href="#ring-security"><span class="toc-n">03</span>6 Ring Rules &amp; Dekker</a></li>
+          <li><a href="#ipc-bench"><span class="toc-n">04</span>0.40&times; Linux Pipe KVM</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">05</span>Checks &amp; Next Step</a></li>
+          <li><a href="#glossary"><span class="toc-n">06</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">07</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 16 · M1.3 &amp; M1.7 IPC</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>

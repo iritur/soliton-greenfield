@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>17 — Scheduling Threads: Per-CPU EEVDF, BORE Burst, and Context Switching (kernel/sched) · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 17 · M1.4 Scheduler — sol-sched</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 17 · CPU Virtualization — EEVDF, BORE &amp; Per-CPU Queues</p>
+      <h1>Scheduling Threads: Per-CPU EEVDF, BORE Burst, and Context Switching</h1>
+      <p class="standfirst">
+        A scheduler must balance two enemies at once: giving heavy batch jobs fair throughput while
+        waking interactive editors and audio threads in microseconds — across eight cores with zero
+        global lock contention. This tutorial derives the EEVDF lag and virtual-deadline formulas
+        with a hand-worked 3-task example, explains Soliton's BORE burst ramp, and shows how
+        100%-safe, deterministic <code>sol-sched</code> avoids Asterinas's 30&times; 8-CPU tail.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Milestone M1.4 · ADR-007</span>
+        <span>29 min read</span>
+        <span class="meta-pill">Implemented &amp; Verified (48 Safe Host Tests + Ring-3 KVM)</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Fairness and Microsecond Responsiveness at Once</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            Suppose your laptop has 8 CPU cores and 60 ready threads: a Rust compiler burning 100%
+            CPU on 8 threads, a 120 Hz desktop compositor needing 0.5 ms every 8.33 ms, an audio
+            mixer needing a strict deadline, and a terminal waiting on your next keystroke. How
+            does the kernel pick <em>which</em> thread runs next on each core — without letting
+            the compiler stutter your mouse cursor or letting interactive tasks starve the build?
+          </p>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            History taught OS designers three hard lessons:<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+            (1) <strong>1990s static priority queues</strong> starved low-priority work and invited
+            priority gaming; (2) <strong>Linux's 2007 CFS</strong> achieved smooth fairness via
+            virtual runtime (<code>vruntime</code>), but had no clean way for a latency-sensitive
+            task to ask for a <em>short, prompt slice</em> without distorting its CPU share; and
+            (3) <strong>putting all 8 cores behind one global run-queue lock</strong> (as seen in
+            Asterinas) caused a catastrophic <strong>30&times; tail-latency blowup at 8 CPUs</strong>
+            (<code>100–185 ms</code> vs Linux's <code>2.8–4.7 ms</code> on <code>schbench</code>)!
+          </p>
+        </section>
+
+        <!-- 02 · EEVDF Math + Worked 3-Task Example -->
+        <section id="eevdf-math">
+          <h2><span class="sec-num">02</span>How EEVDF Works: Virtual Runtime, Lag, Eligibility &amp; Virtual Deadlines</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Invented by Ion Stoica and Hussein Abdel-Wahab in 1995 (and adopted by Linux 6.6,
+            Redox 2026, edos, and Soliton ADR-007),
+            <a class="term" href="#mn-1" id="t-mn-1">EEVDF (Earliest Eligible Virtual Deadline First)</a>
+            unifies fairness and latency in three pure integer formulas with <em>zero floating
+            point</em> (preserving Soliton's determinism invariant I6):<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>EEVDF</strong> — picks the task with the earliest
+            virtual deadline among those whose <code>lag &gt;= 0</code> (eligible = not ahead of
+            their fair share).
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term EEVDF">&hookleftarrow;</a>
+          </aside>
+          <ol>
+            <li><strong>Virtual runtime accrual:</strong> running for <code>dt</code> ticks advances a task's virtual runtime <code>v</code> by <code>dt &times; WEIGHT_BASE / weight</code> (<code>WEIGHT_BASE = 1024</code>), so higher-weight tasks age more slowly.</li>
+            <li><strong>Lag &amp; Eligibility:</strong> let <code>avg</code> be the weight-weighted average <code>v</code> across ready tasks. A task's <code>lag = avg &minus; v</code>. It is <strong>eligible</strong> if and only if <code>v &lt;= avg</code> (<code>lag &gt;= 0</code> — it is owed service, not a debtor!).</li>
+            <li><strong>Virtual Deadline:</strong> <code>vd = v + slice &times; 1024 / weight</code>. Among all eligible tasks, EEVDF runs the one with the <strong>smallest <code>vd</code></strong>! Asking for a shorter <code>slice</code> buys an earlier deadline <em>without</em> taking more total CPU share!</li>
+          </ol>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 236" role="img" aria-labelledby="eevdf-t eevdf-d">
+                <title id="eevdf-t">Worked 3-task EEVDF numerical example showing eligibility filtering and deadline winner</title>
+                <desc id="eevdf-d">Three tasks with exact integer arithmetic: weighted average avg = (1200*1024 + 900*1024 + 1000*2048) / 4096 = 1025. Task A (CPU hog, v=1200, slice=4000, w=1024) has lag -175 (INELIGIBLE debtor). Task B (Editor, v=900, slice=250, w=1024) has lag +125 (ELIGIBLE) and vd = 900 + 250 = 1150 (WINNER!). Task C (Audio, v=1000, slice=500, w=2048) has lag +25 (ELIGIBLE) and vd = 1000 + 250 = 1250 (2nd).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WORKED EEVDF EXAMPLE &middot; weighted_avg = 4,198,400 / 4,096 = 1,025</text>
+
+                <!-- Task A -->
+                <rect x="16" y="38" width="204" height="126" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="26" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">TASK A &middot; CPU HOG</text>
+                <text x="26" y="75" font-family="monospace" font-size="9" fill="#141413">v=1200, w=1024, sl=4000</text>
+                <text x="26" y="93" font-family="monospace" font-size="9" fill="#5e4b27">lag = 1025 - 1200 = -175</text>
+                <line x1="26" y1="106" x2="210" y2="106" stroke="#ddd6c5" stroke-width="1" />
+                <text x="26" y="126" font-family="sans-serif" font-size="10" font-weight="600" fill="#5e4b27">INELIGIBLE (debtor!)</text>
+                <text x="26" y="146" font-family="sans-serif" font-size="9.5" fill="#62625c">Waits until avg &gt;= 1200</text>
+
+                <!-- Task B (Winner) -->
+                <rect x="238" y="38" width="204" height="126" fill="#edf4ee" stroke="#25563b" stroke-width="1.5" />
+                <text x="248" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">TASK B &middot; EDITOR (PICK #1)</text>
+                <text x="248" y="75" font-family="monospace" font-size="9" fill="#141413">v=900, w=1024, sl=250</text>
+                <text x="248" y="93" font-family="monospace" font-size="9" fill="#25563b">lag = 1025 - 900 = +125</text>
+                <line x1="248" y1="106" x2="432" y2="106" stroke="#bdd4c1" stroke-width="1" />
+                <text x="248" y="126" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">vd = 900 + 250 = 1,150</text>
+                <text x="248" y="146" font-family="sans-serif" font-size="9.5" fill="#25563b">Smallest eligible vd &rarr; RUNS!</text>
+
+                <!-- Task C -->
+                <rect x="460" y="38" width="204" height="126" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="470" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">TASK C &middot; AUDIO (PICK #2)</text>
+                <text x="470" y="75" font-family="monospace" font-size="9" fill="#141413">v=1000, w=2048, sl=500</text>
+                <text x="470" y="93" font-family="monospace" font-size="9" fill="#27536e">lag = 1025 - 1000 = +25</text>
+                <line x1="470" y1="106" x2="654" y2="106" stroke="#b9d0de" stroke-width="1" />
+                <text x="470" y="126" font-family="monospace" font-size="9.5" fill="#27536e">vd = 1000 + 250 = 1,250</text>
+                <text x="470" y="146" font-family="sans-serif" font-size="9.5" fill="#3b3b38">2&times; weight halves vd step!</text>
+
+                <text x="16" y="194" font-family="sans-serif" font-size="10" fill="#141413">Ties break strictly by (virtual_deadline, vruntime, task_id) — zero floats, zero randomness (invariant I6).</text>
+                <text x="16" y="214" font-family="monospace" font-size="9" fill="#62625c">Verified in kernel/sched/src/eevdf.rs:43&ndash;105 using saturating i128 intermediate sums.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> Complete hand-worked EEVDF pick demonstrating how
+              eligibility prevents CPU hogs from starving interactive tasks while shorter slices
+              and heavier weights earn prompt deadlines.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · BORE Burst, Per-CPU Queues & Real-Time Admission -->
+        <section id="bore-and-percpu">
+          <h2><span class="sec-num">03</span>BORE Burst Refinement, Per-CPU Run Queues, and Real-Time Admission</h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            On top of pure EEVDF, Soliton adds three clean, zero-<code>unsafe</code> modules inside
+            <code>kernel/sched/</code> (inheriting workspace <code>#![forbid(unsafe_code)]</code>!):
+          </p>
+          <ul>
+            <li>
+              <strong>BORE-style burst refinement (<code>bore.rs</code>):</strong> Interactive
+              desktop tasks repeatedly sleep briefly (<code>&lt;= SLEEP_GRACE = 2</code> logical
+              ticks) and run short bursts. Each qualifying wake increments a bounded
+              <code>boost</code> counter up to <code>BOOST_MAX = 16</code>, pulling the task's
+              wake <code>vruntime</code> closer to <code>queue_min</code> by
+              <code>boost / 16</code> — <strong>clamped strictly <code>&gt;= queue_min</code></strong>
+              so boosted tasks can never starve batch jobs, and resetting to <code>0</code> on one
+              long sleep so no task can bank boost!
+            </li>
+            <li>
+              <strong>Per-CPU run queues + bounded work stealing (<code>queue.rs</code>,
+              <code>steal.rs</code>):</strong> Every core owns its own private
+              <code>RunQueue</code> — eliminating Asterinas's global scheduler lock contention —
+              and steals from overloaded siblings only when idle.
+            </li>
+            <li>
+              <strong>Refusing Real-Time admission (<code>rt.rs</code>):</strong> Hard real-time
+              audio/compositor threads reserve explicit bandwidth; if admission would overcommit
+              the core, Soliton refuses loudly at admission time instead of silently dropping frames
+              later.
+            </li>
+          </ul>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 184" role="img" aria-labelledby="sched-t sched-d">
+                <title id="sched-t">Soliton per-CPU scheduler architecture with RT class, EEVDF+BORE fair class, and bounded work stealing</title>
+                <desc id="sched-d">Three per-CPU run-queue columns (Core 0, Core 1, Core 7) each holding an admission-checked RT lane above an EEVDF + BORE fair queue, with an idle-only work-stealing arrow from an overloaded sibling and zero global scheduler lock. Bottom strip notes 100% safe Rust (forbid(unsafe_code)) and logical ticks via Env for deterministic kSTEP simulation.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">PER-CPU SCHEDULER ARCHITECTURE &middot; ZERO GLOBAL LOCK, 100% SAFE RUST</text>
+
+                <!-- Core 0 -->
+                <rect x="16" y="38" width="194" height="96" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="26" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">CORE 0 &middot; RunQueue[0]</text>
+                <rect x="26" y="64" width="174" height="24" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="113" y="80" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">RT Class (refusing admit)</text>
+                <rect x="26" y="94" width="174" height="30" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="113" y="113" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">EEVDF + BORE (0..16)</text>
+
+                <!-- Core 1 -->
+                <rect x="242" y="38" width="194" height="96" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="252" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">CORE 1 &middot; RunQueue[1]</text>
+                <rect x="252" y="64" width="174" height="24" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1" />
+                <text x="339" y="80" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#5e4b27">RT Class (refusing admit)</text>
+                <rect x="252" y="94" width="174" height="30" fill="#edf4ee" stroke="#25563b" stroke-width="1" />
+                <text x="339" y="113" text-anchor="middle" font-family="monospace" font-size="8.5" fill="#25563b">EEVDF + BORE (idle!)</text>
+
+                <!-- Steal arrow -->
+                <line x1="210" y1="108" x2="238" y2="108" stroke="#25563b" stroke-width="1.3" stroke-dasharray="3 2" />
+                <polygon points="242,108 236,104 236,112" fill="#25563b" />
+
+                <!-- Core 7 -->
+                <rect x="468" y="38" width="196" height="96" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="478" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">... CORE 7 &middot; RunQueue[7]</text>
+                <text x="478" y="84" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Each core picks from its</text>
+                <text x="478" y="100" font-family="sans-serif" font-size="9.5" fill="#3b3b38">own local queue; steals</text>
+                <text x="478" y="116" font-family="sans-serif" font-size="9.5" fill="#25563b">only on idle (steal.rs).</text>
+
+                <text x="16" y="162" font-family="sans-serif" font-size="9.5" fill="#3b3b38">sol-sched contains ZERO unsafe code and observes time strictly as logical ticks through Env (kSTEP DST ready).</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Per-CPU run queues with bounded idle stealing eliminate
+              cross-core lock contention while keeping scheduling deterministic.
+            </figcaption>
+          </figure>
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 174" role="img" aria-labelledby="bore-t bore-d">
+                <title id="bore-t">BORE burst ramp and queue_min anti-starvation clamp over logical ticks</title>
+                <desc id="bore-d">Three-stage BORE burst diagram: short sleeps &lt;= SLEEP_GRACE (2 ticks) step boost +1 up to BOOST_MAX (16), pulling wake vruntime toward queue_min by boost/16; clamped strictly at &gt;= queue_min so peers never starve; a single long sleep (&gt; 2 ticks) resets boost immediately to 0.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">BORE BURST REFINEMENT &middot; RESPONSIVE WAKES WITHOUT STARVATION (bore.rs)</text>
+
+                <rect x="16" y="38" width="204" height="84" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="26" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">1 &middot; SHORT-SLEEP RAMP</text>
+                <text x="26" y="74" font-family="sans-serif" font-size="9.5" fill="#141413">sleep &lt;= 2 logical ticks:</text>
+                <text x="26" y="90" font-family="monospace" font-size="9" fill="#25563b">boost = min(boost + 1, 16)</text>
+                <text x="26" y="108" font-family="sans-serif" font-size="9" fill="#62625c">Interactive editor/UI wakes</text>
+
+                <line x1="220" y1="80" x2="238" y2="80" stroke="#141413" stroke-width="1.1" />
+                <polygon points="242,80 236,76 236,84" fill="#141413" />
+
+                <rect x="244" y="38" width="200" height="84" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="254" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">2 &middot; CLAMPED PULL</text>
+                <text x="254" y="74" font-family="sans-serif" font-size="9.5" fill="#141413">Pulls wake vruntime toward</text>
+                <text x="254" y="90" font-family="monospace" font-size="9" fill="#27536e">queue_min (by boost / 16)</text>
+                <text x="254" y="108" font-family="sans-serif" font-size="9" fill="#27536e">NEVER below queue_min!</text>
+
+                <line x1="444" y1="80" x2="462" y2="80" stroke="#5e4b27" stroke-width="1.1" />
+                <polygon points="466,80 460,76 460,84" fill="#5e4b27" />
+
+                <rect x="468" y="38" width="196" height="84" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="478" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">3 &middot; LONG-SLEEP RESET</text>
+                <text x="478" y="74" font-family="sans-serif" font-size="9.5" fill="#141413">sleep &gt; 2 logical ticks:</text>
+                <text x="478" y="90" font-family="monospace" font-size="9" fill="#5e4b27">boost = 0 immediately!</text>
+                <text x="478" y="108" font-family="sans-serif" font-size="9" fill="#62625c">Cannot bank idle boost</text>
+
+                <text x="16" y="150" font-family="sans-serif" font-size="9.5" fill="#62625c">All thresholds live in logical ticks (zero wall-clock calls) so (seed, commit) replays identically.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> How BORE rewards bursty interactive tasks while its
+              <code>queue_min</code> floor and long-sleep reset prevent starvation or gaming.
+            </figcaption>
+          </figure>
+        </section>
+        <section id="check-and-complete">
+          <h2><span class="sec-num">04</span>Real Code, Verification, and Where Soliton Goes Next</h2>
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/sched/src/eevdf.rs · lines 43–75 (100% safe Rust, verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code><span class="tok-kw">pub const fn</span> deadline_increment(slice: <span class="tok-ty">u64</span>, weight: <span class="tok-ty">u32</span>) -&gt; <span class="tok-ty">i64</span> {<a class="code-mark" href="#cn-e1">01</a>
+    <span class="tok-kw">let</span> clamped = <span class="tok-kw">if</span> weight == <span class="tok-nu">0</span> { <span class="tok-nu">1</span> } <span class="tok-kw">else</span> { weight };
+    <span class="tok-kw">let</span> increment = slice <span class="tok-kw">as</span> <span class="tok-ty">i128</span> * <span class="tok-ty">WEIGHT_BASE</span> <span class="tok-kw">as</span> <span class="tok-ty">i128</span> / clamped <span class="tok-kw">as</span> <span class="tok-ty">i128</span>;
+    <span class="tok-kw">if</span> increment &gt; <span class="tok-ty">i64</span>::<span class="tok-ty">MAX</span> <span class="tok-kw">as</span> <span class="tok-ty">i128</span> { <span class="tok-ty">i64</span>::<span class="tok-ty">MAX</span> }
+    <span class="tok-kw">else if</span> increment &lt; <span class="tok-ty">i64</span>::<span class="tok-ty">MIN</span> <span class="tok-kw">as</span> <span class="tok-ty">i128</span> { <span class="tok-ty">i64</span>::<span class="tok-ty">MIN</span> }
+    <span class="tok-kw">else</span> { increment <span class="tok-kw">as</span> <span class="tok-ty">i64</span> }
+}
+
+<span class="tok-kw">pub const fn</span> key(vruntime: <span class="tok-ty">i64</span>, slice: <span class="tok-ty">u64</span>, weight: <span class="tok-ty">u32</span>, id: <span class="tok-ty">u64</span>) -&gt; <span class="tok-ty">EevdfKey</span> {<a class="code-mark" href="#cn-e2">02</a>
+    <span class="tok-ty">EevdfKey</span> {
+        virtual_deadline: vruntime.saturating_add(deadline_increment(slice, weight)),
+        vruntime,
+        id,
+    }
+}</code></pre>
+            <ol class="code-notes">
+              <li id="cn-e1">
+                <span class="note-num">01</span>
+                <span><code>i128</code> intermediate + clamping <code>weight == 0</code> to <code>1</code> makes deadline arithmetic total — zero divide-by-zero panics and zero integer wraparound!</span>
+              </li>
+              <li id="cn-e2">
+                <span class="note-num">02</span>
+                <span>Deriving <code>Ord</code> on <code>(virtual_deadline, vruntime, id)</code> makes every pick completely deterministic down to the final tie-breaker.</span>
+              </li>
+            </ol>
+          </figure>
+
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            <strong>Verification:</strong> Run <code>cargo nextest run -p sol-sched</code>:
+            <strong>48 pure host tests</strong> (<code>7 eevdf + 1 env + 6 policy + 18 queue + 6 rt +
+            5 steal + 5 task</code>) prove lag signs, deadline monotonicity, BORE ramp/clamp/reset,
+            work-stealing conservation, and RT refusal in milliseconds; in QEMU/KVM T3,
+            multi-task Ring-3 scheduling executes real
+            <a class="term is-long" href="#g-context-switch" id="t-g-context-switch">context switches</a>
+            live across ports and crossed-port ping-pong
+            (<code>sched port wake: ok</code> &rarr; <code>sched ipc pingpong: ok</code>).
+          </p>
+
+          <p id="p-4-2">
+            <a class="p-num" href="#p-4-2" aria-label="Link to paragraph 4.2">&para;4.2</a>
+            <strong>Honest open gate &amp; milestone frontier:</strong> Today's live Ring-3
+            scheduler wave runs on the BSP while AP guest-hosting and the 8-vCPU
+            <code>schbench</code>-style p99 tail gate (&lt;= 3&times; Linux on the reference VM)
+            are the final M1.4 frontier! You have now walked through <strong>every single
+            implemented kernel subsystem on Soliton's <code>main</code> branch</strong> — from
+            silicon reset and Rust bare-metal discipline all the way through GDT, paging, IDT, TSC,
+            serial/GOP/diagnostics, 8-core SMP, physical frames, Ring-3 syscalls, 11 capability
+            escapes, lockless SPSC rings, and EEVDF scheduling. As M1.5–M5 land (components, virtio
+            drivers, <code>relibc</code>, NVMe, RedoxFS, Wayland compositor, retained UI, and
+            self-hosting), Units 18–23 will continue this exact step-by-step course!
+          </p>
+        </section>
+
+        <!-- 05 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">05</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-context-switch">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>What a Context Switch Actually Costs on x86-64</strong> — Switching from
+                Task A to Task B saves Task A's callee-saved registers (or full
+                <code>TrapFrame</code> at a syscall/IRQ), swaps <code>RSP</code> to Task B's kernel
+                stack, updates <code>TSS.RSP0</code> and <code>PER_CPU.kernel_stack_top</code>,
+                loads Task B's <code>CR3</code> (flushing non-PCID TLB entries), and restores Task
+                B's registers. Direct register swap takes only ~50 cycles; the real cost (~3,300
+                cycles in Soliton's KVM wave) is dominated by the <code>CR3</code> TLB flush and
+                cache-line cold misses — which is why PCID tagging (<a href="../07/index.html#g-tlb-pcid">Entry 07</a>)
+                and per-CPU run queues matter so much!
+                <a class="ref-back" href="#t-g-context-switch" aria-label="Return to term context switches">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 06 · References -->
+        <section id="references">
+          <h2><span class="sec-num">06</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Soliton ADR-007 &amp; comparative study <code>docs/research/15-comparison.md</code> — Asterinas 30&times; 8-CPU <code>schbench</code> tail vs Linux/edos/Redox EEVDF. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Ion Stoica &amp; Hussein Abdel-Wahab, "Earliest Eligible Virtual Deadline First: A Flexible and Accurate Mechanism for Proportional Share Resource Allocation" (1995) &amp; Soliton <code>kernel/sched/src/{eevdf,bore,queue,rt,steal}.rs</code> (48 tests, 0 <code>unsafe</code>). <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../16/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">16 — IPC Ports, Channels &amp; Lockless SPSC Rings</span>
+          </a>
+          <a class="pager-link is-next" href="../milestones/index.html">
+            <span class="pager-dir">See Live Roadmap &rarr;</span>
+            <span class="pager-title">Milestones &amp; Timeline</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>Fairness &amp; Latency</a></li>
+          <li><a href="#eevdf-math"><span class="toc-n">02</span>EEVDF Math &amp; Example</a></li>
+          <li><a href="#bore-and-percpu"><span class="toc-n">03</span>BORE, Per-CPU &amp; RT</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">04</span>Code, Checks &amp; Next</a></li>
+          <li><a href="#glossary"><span class="toc-n">05</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">06</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 17 · M1.4 Scheduler</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>
