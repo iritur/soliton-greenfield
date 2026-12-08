@@ -1031,8 +1031,37 @@ fn resume_task_on_ap(task: usize, slot: usize) -> ! {
     // each other's program pages.
     sol_arch::smp::set_prog_frame(prog_frame);
     sol_arch::smp::set_current_task(task);
+    com1_print_hex(
+        "dbg: bsp STAR ",
+        {
+            let lo: u32;
+            let hi: u32;
+            // SAFETY: rdmsr is ring-0-only, no memory operands.
+            unsafe {
+                core::arch::asm!("rdmsr", in("ecx") 0xC000_0081u32, out("eax") lo, out("edx") hi, options(nostack));
+            }
+            (u64::from(hi) << 32) | u64::from(lo)
+        },
+        "",
+    );
     com1_print_hex("dbg: resumed task ", task as u64, " on slot ");
     com1_print_hex("", slot as u64, "");
+    com1_print_hex("dbg: saved.user_cs ", saved.user_cs, " saved.user_ss ");
+    com1_print_hex("", saved.user_ss, " saved.rip ");
+    com1_print_hex("", saved.user_rip, "");
+    com1_print_hex(
+        "dbg: ap STAR ",
+        {
+            let lo: u32;
+            let hi: u32;
+            // SAFETY: rdmsr is ring-0-only, no memory operands.
+            unsafe {
+                core::arch::asm!("rdmsr", in("ecx") 0xC000_0081u32, out("eax") lo, out("edx") hi, options(nostack));
+            }
+            (u64::from(hi) << 32) | u64::from(lo)
+        },
+        "",
+    );
     let space = unsafe { driver_ref() }.tasks[task]
         .as_ref()
         .expect("posted task exists")

@@ -191,9 +191,20 @@ pub struct IsrFrame {
     pub stack_segment: u64,
 }
 
+/// The interrupted context's RSP, recorded by the dispatcher before the
+/// fatal print so the print can dump the stack around the fault.
+static FRAME_STACK_POINTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Shared fatal path for every exception entry point: report the vector on
 /// COM1 and exit via QEMU's isa-debug-exit port (35) — or halt on hardware.
-fn fatal_exception(vector: u8, error_code: Option<u64>, rip: u64, cs: u64, flags: u64) -> ! {
+fn fatal_exception(
+    vector: u8,
+    error_code: Option<u64>,
+    rip: u64,
+    cs: u64,
+    flags: u64,
+    rsp: u64,
+) -> ! {
     // #PF's CR2 still names the faulting address at handler entry; read it
     // first so the print can point at the exact access that died.
     let cr2: u64 = if vector == 14 {
@@ -216,21 +227,33 @@ fn fatal_exception(vector: u8, error_code: Option<u64>, rip: u64, cs: u64, flags
         let _ = if vector == 14 {
             writeln!(
                 serial,
-                "Soliton exception #{vector} err={:?} cr2={cr2:#x} rip={rip:#x} cs={cs:#x} flags={flags:#x}",
+                "Soliton exception #{vector} err={:?} cr2={cr2:#x} rip={rip:#x} cs={cs:#x} flags={flags:#x} rsp={rsp:#x}",
                 error_code
             )
         } else {
             match error_code {
                 Some(code) => writeln!(
                     serial,
-                    "Soliton exception #{vector} err={code:#x} rip={rip:#x} cs={cs:#x} flags={flags:#x}"
+                    "Soliton exception #{vector} err={code:#x} rip={rip:#x} cs={cs:#x} flags={flags:#x} rsp={rsp:#x}"
                 ),
                 None => writeln!(
                     serial,
-                    "Soliton exception #{vector} rip={rip:#x} cs={cs:#x} flags={flags:#x}"
+                    "Soliton exception #{vector} rip={rip:#x} cs={cs:#x} flags={flags:#x} rsp={rsp:#x}"
                 ),
             }
         };
+        // The IRET frame the faulting context would have restored (for a
+        // faulting `iretq` this IS the rejected return state — the CS slot
+        // names what the CPU refused). Read from the interrupted RSP.
+        let sp = FRAME_STACK_POINTER.load(core::sync::atomic::Ordering::Relaxed);
+        if sp != 0 {
+            for k in 0..6u64 {
+                // SAFETY: the interrupted stack is kernel-mapped memory at
+                // the recorded RSP; a bounded dump of six qwords.
+                let v = unsafe { core::ptr::read_unaligned((sp + k * 8) as *const u64) };
+                let _ = writeln!(serial, "  istack[{k}] = {v:#x}");
+            }
+        }
     }
     // SAFETY: Exclusive ownership of QEMU's isa-debug-exit port 0xf4 on the
     // single bootstrap processor (disjoint from COM1), as in main.rs.
@@ -278,12 +301,14 @@ extern "sysv64" fn isr_dispatcher(frame: *mut IsrFrame) {
     } else {
         None
     };
+    FRAME_STACK_POINTER.store(frame.stack_pointer, core::sync::atomic::Ordering::Relaxed);
     fatal_exception(
         vector,
         code,
         frame.instruction_pointer,
         frame.code_segment,
         frame.cpu_flags,
+        frame.stack_pointer,
     )
 }
 
