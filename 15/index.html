@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="en" data-zcode-design>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>15 — Object Capabilities, Derivation Trees, and Eleven Negative Escape Boots (handle.rs, dispatch.rs &amp; ADR-028) · Soliton Journal</title>
+  <link rel="stylesheet" href="../css/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../index.html" aria-label="Soliton Journal home">
+        <svg class="brand-mark" viewBox="0 0 30 14" fill="none" aria-hidden="true">
+          <path d="M1 11.5 C7 11.5, 10 2.5, 15 2.5 C20 2.5, 23 11.5, 29 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" />
+        </svg>
+        <span class="brand-name">Soliton</span>
+        <span class="brand-sub">Development Journal</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul class="site-nav">
+          <li><a href="../index.html">Index</a></li>
+          <li><a href="../workflow/index.html">Workflow</a></li>
+          <li><a href="../milestones/index.html">Milestones</a></li>
+          <li><a href="../phases/index.html">Phases</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell article-wrap">
+    <div class="breadcrumb">
+      <a href="../index.html">&larr; Back to Index</a>
+      <span>Entry 15 · M1.3 Capabilities &amp; Security Proofs</span>
+    </div>
+
+    <header class="article-header">
+      <p class="eyebrow">Entry № 15 · Authority by Construction — handle.rs, dispatch.rs &amp; ADR-028</p>
+      <h1>Object Capabilities, Derivation Trees, and Eleven Negative Escape Boots</h1>
+      <p class="standfirst">
+        Traditional operating systems grant every program ambient authority over your files and
+        patch the leak later with sandboxes. Soliton flips the foundation: authority is an
+        unforgeable, generation-tagged capability handle or it does not exist. This lecture walks
+        through Norm Hardy's Confused Deputy problem, wrap-safe handle tables, grandparent-splicing
+        close versus transitive cross-process revocation, and the eleven mutation-pinned Ring-3
+        escape boots that prove our security walls hold.
+      </p>
+      <div class="article-meta">
+        <span>2026-12-08</span>
+        <span>Milestone M1.3 · ADR-003 / ADR-028</span>
+        <span>32 min read</span>
+        <span class="meta-pill">Implemented &amp; Exited (46 Host Tests + 11 KVM Boots)</span>
+      </div>
+    </header>
+
+    <div class="article-grid">
+      <article class="prose">
+        <!-- 01 · What is to be done -->
+        <section id="what-to-do">
+          <h2><span class="sec-num">01</span>What Is to Be Done? Replacing Ambient Authority With Unforgeable Capabilities</h2>
+          <p id="p-1-1">
+            <a class="p-num" href="#p-1-1" aria-label="Link to paragraph 1.1">&para;1.1</a>
+            In <a href="../13/index.html">Entry 13</a> we isolated processes in separate virtual
+            memory address spaces, and in <a href="../14/index.html">Entry 14</a> we opened the
+            <code>syscall</code> door into Ring 0. Now comes the defining security question of any
+            operating system: <strong>when Process A calls a syscall, how does the kernel decide
+            whether Process A is actually allowed to touch Object X?</strong>
+          </p>
+
+          <p id="p-1-2">
+            <a class="p-num" href="#p-1-2" aria-label="Link to paragraph 1.2">&para;1.2</a>
+            On Unix, Linux, and Windows, security grew out of 1970s time-sharing mainframes using
+            <a class="term" href="#mn-1" id="t-mn-1">Access Control Lists (ACLs)</a> and
+            <strong>ambient authority</strong>: every program you launch inherits your entire user
+            identity (<code>UID 1000</code>). That means a simple PDF viewer or syntax highlighter
+            can silently open <code>~/.ssh/id_ed25519</code>, read your browser cookies, and open a
+            TCP socket to exfiltrate them — even though it only ever needed permission to read
+            <em>one</em> PDF file! In 1988, Norm Hardy named the deeper architectural trap behind
+            ACLs the <a class="term is-long" href="#g-confused-deputy" id="t-g-confused-deputy">Confused Deputy Problem</a>.<a class="cite" id="cite-1" href="#ref-1" aria-label="Reference 1">[1]</a>
+          </p>
+          <aside class="margin-note" id="mn-1">
+            <span class="mn-num">M1</span><strong>Ambient authority</strong> — permissions attached
+            to <em>who</em> is running (UID/root) rather than to the specific reference passed into
+            an operation, allowing any compromised app to touch all your files.
+            <a class="ref-back" href="#t-mn-1" aria-label="Return to term ACLs">&hookleftarrow;</a>
+          </aside>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 194" role="img" aria-labelledby="cap-t cap-d">
+                <title id="cap-t">Ambient authority (Unix UID/ACLs) versus Object Capabilities (Soliton handle tables)</title>
+                <desc id="cap-d">Left panel (Ambient Authority): PDF Viewer running as UID 1000 can pass any global string path like ~/.ssh/id_ed25519 to open() and the kernel grants access because UID matches. Right panel (Soliton Capabilities): PDF Viewer holds only handle H0 = (slot 0, gen 1, READ-only) pointing to report.pdf; there is no global open-by-path syscall, so reaching ~/.ssh or writing report.pdf is structurally impossible.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">WHY OBJECT CAPABILITIES &middot; STRUCTURAL LEAST PRIVILEGE VS AMBIENT AUTHORITY</text>
+
+                <!-- Left: Ambient -->
+                <rect x="16" y="38" width="310" height="142" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="28" y="57" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">TRADITIONAL OS (AMBIENT UID 1000)</text>
+                <text x="28" y="78" font-family="sans-serif" font-size="10" fill="#141413">Compromised PDF Viewer calls:</text>
+                <text x="28" y="96" font-family="monospace" font-size="9" fill="#5e4b27">open("/home/alice/.ssh/id_ed25519")</text>
+                <line x1="28" y1="108" x2="314" y2="108" stroke="#ddd6c5" stroke-width="1" />
+                <text x="28" y="128" font-family="sans-serif" font-size="10" fill="#141413">Kernel checks: "Is caller UID 1000? Yes!"</text>
+                <text x="28" y="148" font-family="sans-serif" font-size="10" font-weight="600" fill="#5e4b27">Result: SSH private key stolen silently.</text>
+                <text x="28" y="168" font-family="monospace" font-size="8.5" fill="#62625c">Requires bolted-on seccomp/AppArmor filters</text>
+
+                <!-- Right: Capabilities -->
+                <rect x="344" y="38" width="320" height="142" fill="#edf4ee" stroke="#25563b" stroke-width="1.3" />
+                <text x="356" y="57" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">SOLITON (OBJECT CAPABILITIES &middot; ADR-003)</text>
+                <text x="356" y="78" font-family="sans-serif" font-size="10" fill="#141413">PDF Viewer's private HandleTable holds ONLY:</text>
+                <text x="356" y="96" font-family="monospace" font-size="9" fill="#25563b">slot 0: (gen=1, File, READ only) &rarr; report.pdf</text>
+                <line x1="356" y1="108" x2="652" y2="108" stroke="#bdd4c1" stroke-width="1" />
+                <text x="356" y="128" font-family="sans-serif" font-size="10" fill="#141413">No global path lookup. No root UID 0.</text>
+                <text x="356" y="148" font-family="sans-serif" font-size="10" font-weight="600" fill="#25563b">Cannot name SSH key; cannot even write PDF!</text>
+                <text x="356" y="168" font-family="monospace" font-size="8.5" fill="#25563b">Proven by 11 negative escape boots (ADR-028)</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 01</strong> In Soliton (following seL4, Zircon, and <em>F</em>), a
+              capability simultaneously <em>names</em> an object and <em>grants</em> a bounded set
+              of methods on it — zero ambient authority exists anywhere.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 02 · Generation-Carrying Handles & ABA Protection -->
+        <section id="generation-handles">
+          <h2><span class="sec-num">02</span>Generation-Carrying Handles: Stopping the Classic ABA Reuse Attack</h2>
+          <p id="p-2-1">
+            <a class="p-num" href="#p-2-1" aria-label="Link to paragraph 2.1">&para;2.1</a>
+            Suppose we represent a process's capabilities in a simple array
+            <code>slots: [Slot; CAPACITY]</code>, just like Unix file descriptors
+            <code>fd = 3</code>. Watch what goes wrong with plain integer indices: Thread 1 holds
+            <code>fd = 3</code> (a harmless log file). Thread 2 closes <code>fd = 3</code> and
+            opens a sensitive password file — which the OS places right back into free slot
+            <code>3</code>! When Thread 1 runs its next write on stale <code>fd = 3</code>, it
+            silently overwrites the password file! That is the classic
+            <a class="term" href="#mn-2" id="t-mn-2">ABA handle-reuse bug</a>.
+          </p>
+          <aside class="margin-note" id="mn-2">
+            <span class="mn-num">M2</span><strong>ABA handle-reuse bug</strong> — closing slot
+            <code>k</code> and re-minting a different object into slot <code>k</code> lets a stale
+            reference to the old object silently act on the new occupant.
+            <a class="ref-back" href="#t-mn-2" aria-label="Return to term ABA handle-reuse bug">&hookleftarrow;</a>
+          </aside>
+
+          <p id="p-2-2">
+            <a class="p-num" href="#p-2-2" aria-label="Link to paragraph 2.2">&para;2.2</a>
+            Soliton's <code>HandleTable</code> (<code>kernel/core/src/handle.rs</code>,
+            <strong>1,039 LOC, <code>#![deny(unsafe_code)]</code>!</strong>) eliminates ABA reuse
+            permanently by pairing every 32-bit slot index with a 32-bit
+            <strong>occupant generation</strong> packed into one 64-bit word
+            (<code>(generation &lt;&lt; 32) | index</code>).<a class="cite" id="cite-2" href="#ref-2" aria-label="Reference 2">[2]</a>
+            Every fresh mint into slot <code>i</code> increments <code>slots[i].generation</code>
+            first, and <strong>generation <code>0</code> is permanently unmintable</strong> (even
+            if a slot wraps past <code>u32::MAX</code> after four billion re-mints,
+            <code>0</code> skips directly to <code>1</code>!). Thus:
+          </p>
+          <ul>
+            <li>Forged <code>Handle(index, gen = 0)</code> &rarr; always <code>AUTHORITY_MISSING_CAPABILITY</code> (even on empty slots!).</li>
+            <li>Out-of-bounds <code>index &gt;= CAPACITY</code> &rarr; always <code>ARGUMENT_INVALID_FIELD</code>.</li>
+            <li>Closed, revoked, or re-minted slot (generation mismatch!) &rarr; always <code>AUTHORITY_REVOKED</code>.</li>
+          </ul>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 184" role="img" aria-labelledby="gen-t gen-d">
+                <title id="gen-t">64-bit Handle bit layout and step-by-step slot generation bump stopping ABA reuse</title>
+                <desc id="gen-d">Top: 64-bit packed Handle word with bits 63..32 holding generation (1..u32::MAX, 0 permanently unmintable) and bits 31..0 holding table slot index (0..CAPACITY-1). Bottom: three states of slot 3 — Mint A (gen=1, Log) gives Handle(3,1); Close A sets occupied=false (gen stays 1); Mint B bumps gen=2 (Secret) giving Handle(3,2). Thread 1 presenting stale Handle(3,1) sees 1 != 2 and is refused with AUTHORITY_REVOKED.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">GENERATION-CARRYING HANDLE (64 BITS) &amp; WRAP-SAFE ABA PROTECTION</text>
+
+                <!-- 64-bit packed word -->
+                <rect x="16" y="34" width="320" height="36" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="176" y="56" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">generation: u32 (bits 63..32 &middot; NEVER 0!)</text>
+                <rect x="336" y="34" width="328" height="36" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="500" y="56" text-anchor="middle" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">index: u32 (bits 31..0 &middot; 0..CAPACITY-1)</text>
+
+                <!-- 3 lifecycle boxes -->
+                <rect x="16" y="88" width="184" height="72" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="26" y="106" font-family="monospace" font-size="9" font-weight="600" fill="#141413">1 &middot; MINT LOG FILE</text>
+                <text x="26" y="124" font-family="monospace" font-size="9" fill="#27536e">slot[3]: gen=1, occ=T</text>
+                <text x="26" y="142" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Returns Handle(3, 1)</text>
+
+                <line x1="200" y1="124" x2="218" y2="124" stroke="#141413" stroke-width="1.1" />
+                <polygon points="222,124 216,120 216,128" fill="#141413" />
+
+                <rect x="224" y="88" width="200" height="72" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="234" y="106" font-family="monospace" font-size="9" font-weight="600" fill="#25563b">2 &middot; CLOSE &amp; RE-MINT SECRET</text>
+                <text x="234" y="124" font-family="monospace" font-size="9" fill="#25563b">slot[3]: gen=2, occ=T</text>
+                <text x="234" y="142" font-family="sans-serif" font-size="9.5" fill="#141413">Returns Handle(3, 2)</text>
+
+                <line x1="424" y1="124" x2="442" y2="124" stroke="#5e4b27" stroke-width="1.1" />
+                <polygon points="446,124 440,120 440,128" fill="#5e4b27" />
+
+                <rect x="448" y="88" width="216" height="72" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="458" y="106" font-family="monospace" font-size="9" font-weight="600" fill="#5e4b27">3 &middot; STALE Handle(3, 1) USED</text>
+                <text x="458" y="124" font-family="monospace" font-size="9" fill="#5e4b27">1 != 2 &rarr; AUTHORITY_REVOKED</text>
+                <text x="458" y="142" font-family="sans-serif" font-size="9.5" fill="#141413">Secret untouched! ABA killed.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 02</strong> Why bumping the slot generation on every mint turns ABA
+              handle reuse into a deterministic <code>AUTHORITY_REVOKED</code> refusal.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 03 · Derivation Trees: Close Splicing vs Transitive Revoke -->
+        <section id="derivation-trees">
+          <h2><span class="sec-num">03</span>Derivation Trees: Attenuation, Grandparent-Splicing <code>close</code>, and Transitive <code>revoke</code></h2>
+          <p id="p-3-1">
+            <a class="p-num" href="#p-3-1" aria-label="Link to paragraph 3.1">&para;3.1</a>
+            Capabilities shine when you delegate limited authority to a helper process: you hold
+            handle <code>A</code> with <code>READ | WRITE | DUPLICATE | TRANSFER</code>, call
+            <code>handle_duplicate(A, READ | DUPLICATE)</code> to mint narrowed child
+            <code>B</code> (requesting any right <code>A</code> lacks fails closed with
+            <code>AUTHORITY_MISSING_RIGHT</code> — never silently clamped!), and send
+            <code>B</code> across a channel to a worker. Later, the worker derives grandchild
+            <code>C</code> (<code>READ</code> only). Now contrast two very different operations:
+          </p>
+          <ul>
+            <li>
+              <strong><code>close(B)</code> — removes ONLY <code>B</code> and splices <code>C</code>
+              onto grandparent <code>A</code>!</strong> Notice why that splice
+              (<code>handle.rs:450–479</code>) is vital: if closing <code>B</code> simply left
+              <code>C</code> orphaned with <code>parent = Link::NONE</code>, then a rogue worker
+              could launder a revocable handle into a permanently irrevocable handle just by
+              deriving once and closing the middleman! Splicing <code>C.parent = A</code> guarantees
+              that revoking <code>A</code> later <em>still</em> reaches <code>C</code>!
+            </li>
+            <li>
+              <strong><code>revoke(A)</code> — kills <code>A</code> and iteratively cascades to
+              every living descendant across ALL process tables!</strong> Even if <code>B</code>
+              and <code>C</code> were transferred to two completely different processes, each
+              <code>Link { owner: Option&lt;KoId&gt;, slot, generation }</code> remembers its
+              parent's exact table and generation — and the kernel walks the dead-set iteratively
+              (zero recursion, zero Ring-0 stack overflow!).
+            </li>
+          </ul>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 212" role="img" aria-labelledby="tree-t tree-d">
+                <title id="tree-t">Comparing close(B) grandparent splicing versus revoke(A) transitive cascade across processes</title>
+                <desc id="tree-d">Left: Derivation tree A (Parent, R+W+DUP) -> B (Helper, R+DUP) -> C (Worker, R). Middle (after close(B)): B is removed and C's parent link is spliced directly to grandparent A so A retains revocation authority over C. Right (after revoke(A)): iterative dead-set wave kills A, B, and C across all process tables simultaneously.</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">LINEAGE INVARIANT &middot; close(B) SPLICES TO GRANDPARENT; revoke(A) KILLS ALL</text>
+
+                <!-- Left: Initial Tree -->
+                <rect x="16" y="38" width="200" height="156" fill="#ffffff" stroke="#141413" stroke-width="1.1" />
+                <text x="26" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#141413">1 &middot; INITIAL LINEAGE</text>
+                <rect x="46" y="68" width="140" height="26" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="116" y="85" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">A (Proc 1: R|W|DUP)</text>
+                <line x1="116" y1="94" x2="116" y2="110" stroke="#141413" stroke-width="1.1" />
+                <rect x="46" y="110" width="140" height="26" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="116" y="127" text-anchor="middle" font-family="monospace" font-size="9" fill="#25563b">B (Proc 2: R|DUP)</text>
+                <line x1="116" y1="136" x2="116" y2="152" stroke="#141413" stroke-width="1.1" />
+                <rect x="46" y="152" width="140" height="26" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="116" y="169" text-anchor="middle" font-family="monospace" font-size="9" fill="#25563b">C (Proc 3: R only)</text>
+
+                <!-- Middle: close(B) -->
+                <rect x="236" y="38" width="208" height="156" fill="#ffffff" stroke="#27536e" stroke-width="1.2" />
+                <text x="246" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">2 &middot; AFTER close(B)</text>
+                <rect x="270" y="68" width="140" height="26" fill="#ebf2f6" stroke="#27536e" stroke-width="1.2" />
+                <text x="340" y="85" text-anchor="middle" font-family="monospace" font-size="9" fill="#27536e">A (still live)</text>
+                <rect x="270" y="110" width="140" height="26" fill="#fafaf8" stroke="#b6b6ae" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="340" y="127" text-anchor="middle" font-family="monospace" font-size="9" fill="#62625c">B (closed)</text>
+                <rect x="270" y="152" width="140" height="26" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="340" y="169" text-anchor="middle" font-family="monospace" font-size="9" fill="#25563b">C (parent = A!)</text>
+                <!-- Splice curve on left side of boxes -->
+                <path d="M 270 165 L 252 165 L 252 81 L 266 81" fill="none" stroke="#25563b" stroke-width="1.4" />
+                <polygon points="270,81 264,77 264,85" fill="#25563b" />
+
+                <!-- Right: revoke(A) -->
+                <rect x="464" y="38" width="200" height="156" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="474" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">3 &middot; AFTER revoke(A)</text>
+                <rect x="494" y="68" width="140" height="26" fill="#fafaf8" stroke="#5e4b27" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="564" y="85" text-anchor="middle" font-family="monospace" font-size="9" fill="#5e4b27">A &rarr; REVOKED</text>
+                <rect x="494" y="110" width="140" height="26" fill="#fafaf8" stroke="#5e4b27" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="564" y="127" text-anchor="middle" font-family="monospace" font-size="9" fill="#5e4b27">B &rarr; REVOKED</text>
+                <rect x="494" y="152" width="140" height="26" fill="#fafaf8" stroke="#5e4b27" stroke-width="1" stroke-dasharray="3 2" />
+                <text x="564" y="169" text-anchor="middle" font-family="monospace" font-size="9" fill="#5e4b27">C &rarr; REVOKED!</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 03</strong> Why grandparent splicing inside <code>close()</code> stops
+              intermediaries from laundering revocable handles into permanent ones.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 04 · Safe Dispatcher & Real Code -->
+        <section id="dispatcher-boundary">
+          <h2><span class="sec-num">04</span>Validate Everything First, Then Mutate: The Zero-Unsafe Dispatcher</h2>
+          <p id="p-4-1">
+            <a class="p-num" href="#p-4-1" aria-label="Link to paragraph 4.1">&para;4.1</a>
+            Read <code>kernel/core/src/handle.rs</code> lines 252–266 and 316–327 — notice that
+            the entire handle table AND the 22-syscall dispatcher
+            (<code>kernel/core/src/dispatch.rs</code>) both enforce
+            <code>#![deny(unsafe_code)]</code>! Even though <code>kernel/core</code> sits on the
+            workspace unsafe allow-list, Soliton re-forbids <code>unsafe</code> at the module top
+            so the core capability and dispatch boundary is 100% safe Rust:<a class="cite" href="#ref-2" aria-label="Reference 2">[2]</a>
+          </p>
+
+          <figure class="code-figure">
+            <div class="code-head">
+              <span>kernel/core/src/handle.rs · lines 252–266 &amp; 316–327 (verified on main)</span>
+              <span class="code-lang">Rust</span>
+            </div>
+            <pre><code>    <span class="tok-kw">const fn</span> resolve(&amp;<span class="tok-kw">self</span>, handle: <span class="tok-ty">Handle</span>) -&gt; <span class="tok-ty">Result</span>&lt;<span class="tok-ty">usize</span>, <span class="tok-ty">SolError</span>&gt; {<a class="code-mark" href="#cn-h1">01</a>
+        <span class="tok-kw">let</span> index = handle.index();
+        <span class="tok-kw">if</span> index &gt;= <span class="tok-ty">CAPACITY</span> <span class="tok-kw">as</span> <span class="tok-ty">u32</span> {
+            <span class="tok-kw">return</span> <span class="tok-ty">Err</span>(<span class="tok-ty">ARGUMENT_INVALID_FIELD</span>.with_detail(index));
+        }
+        <span class="tok-kw">let</span> slot = <span class="tok-kw">self</span>.slots[index <span class="tok-kw">as</span> <span class="tok-ty">usize</span>];
+        <span class="tok-kw">if</span> slot.occupied &amp;&amp; slot.generation == handle.generation() {
+            <span class="tok-kw">return</span> <span class="tok-ty">Ok</span>(index <span class="tok-kw">as</span> <span class="tok-ty">usize</span>);
+        }
+        <span class="tok-kw">if</span> handle.generation() == <span class="tok-nu">0</span> {
+            <span class="tok-ty">Err</span>(<span class="tok-ty">AUTHORITY_MISSING_CAPABILITY</span>.with_detail(index))
+        } <span class="tok-kw">else</span> {
+            <span class="tok-ty">Err</span>(<span class="tok-ty">AUTHORITY_REVOKED</span>.with_detail(index))
+        }
+    }
+
+        <span class="tok-kw">let mut</span> generation = <span class="tok-kw">self</span>.slots[index].generation.wrapping_add(<span class="tok-nu">1</span>);<a class="code-mark" href="#cn-h2">02</a>
+        <span class="tok-kw">if</span> generation == <span class="tok-nu">0</span> {
+            generation = <span class="tok-nu">1</span>;
+        }</code></pre>
+            <ol class="code-notes">
+              <li id="cn-h1">
+                <span class="note-num">01</span>
+                <span>Every check is pinned by a named mutation in <code>tools/scripts/mutate.py</code>: replacing <code>index &gt;= CAPACITY</code> with <code>false</code> (<code>mutate-unchecked-index</code>) must turn the negative suite red!</span>
+              </li>
+              <li id="cn-h2">
+                <span class="note-num">02</span>
+                <span>Skipping generation <code>0</code> across <code>u32::MAX</code> wrap ensures <code>Handle(i, 0)</code> can never resolve even after 4,294,967,295 mints (pinned by <code>mutate-generation</code>).</span>
+              </li>
+            </ol>
+          </figure>
+        </section>
+
+        <!-- 05 · All 11 ADR-028 Negative Escape Boots -->
+        <section id="eleven-escapes">
+          <h2><span class="sec-num">05</span>Proving the Walls Hold: All Eleven ADR-028 Negative Escapes &amp; Mutations</h2>
+          <p id="p-5-1">
+            <a class="p-num" href="#p-5-1" aria-label="Link to paragraph 5.1">&para;5.1</a>
+            Claiming "our kernel is capability-secure" earns nothing until hostile Ring-3 guests
+            try every known attack and are proved refused! Under <strong>ADR-028</strong>, Soliton
+            runs <strong>ten named escapes + one legitimate control</strong> first as host unit
+            tests (<code>kernel/core/tests/escapes.rs</code>) and second as real isolated Ring-3
+            guest boots in QEMU/KVM (T3 gate), asserting <em>three</em> properties on every
+            refusal: (1) the exact <code>SolError</code> code, (2) zero target mutation (no handle
+            consumed or leaked), and (3) the legitimate control succeeds!<a class="cite" id="cite-3" href="#ref-3" aria-label="Reference 3">[3]</a>
+          </p>
+
+          <div class="spec-table-wrap">
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th scope="col">#</th>
+                  <th scope="col">Escape Name</th>
+                  <th scope="col">Attack Attempted</th>
+                  <th scope="col">Expected Refusal</th>
+                  <th scope="col">Pinned Mutation</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="num">01</td>
+                  <td><strong><code>unowned</code></strong></td>
+                  <td>Child copies parent's raw handle value and tries to use it.</td>
+                  <td><code>AUTHORITY_REVOKED</code></td>
+                  <td>Structural (per-process table)</td>
+                </tr>
+                <tr>
+                  <td class="num">02</td>
+                  <td><strong><code>forge</code></strong></td>
+                  <td>Guest fabricates <code>Handle(0, 0)</code> or bogus high generation.</td>
+                  <td><code>MISSING_CAPABILITY</code> / <code>REVOKED</code></td>
+                  <td><code>mutate-generation</code></td>
+                </tr>
+                <tr>
+                  <td class="num">03</td>
+                  <td><strong><code>stale</code></strong></td>
+                  <td>Uses closed handle both while slot is empty and after re-mint.</td>
+                  <td><code>AUTHORITY_REVOKED</code></td>
+                  <td><code>mutate-generation</code></td>
+                </tr>
+                <tr>
+                  <td class="num">04</td>
+                  <td><strong><code>rights</code></strong></td>
+                  <td>Calls operation or <code>duplicate</code> asking for a right it lacks.</td>
+                  <td><code>AUTHORITY_MISSING_RIGHT</code></td>
+                  <td><code>mutate-rights-check</code></td>
+                </tr>
+                <tr>
+                  <td class="num">05</td>
+                  <td><strong><code>type</code></strong></td>
+                  <td>Passes a full-rights Channel handle where a Job/Port is required.</td>
+                  <td><code>AUTHORITY_MISSING_RIGHT</code></td>
+                  <td><code>mutate-rights-check</code></td>
+                </tr>
+                <tr>
+                  <td class="num">06</td>
+                  <td><strong><code>unmap</code> (revoke)</strong></td>
+                  <td>Transitive descendant in another process used after ancestor revoke.</td>
+                  <td><code>AUTHORITY_REVOKED</code></td>
+                  <td><code>mutate-revoke-depth</code></td>
+                </tr>
+                <tr>
+                  <td class="num">07</td>
+                  <td><strong><code>flood</code></strong></td>
+                  <td>Fills channel/table past capacity hoping to wedge another process.</td>
+                  <td><code>RESOURCE_QUOTA_EXHAUSTED</code></td>
+                  <td>Local bounded cap</td>
+                </tr>
+                <tr>
+                  <td class="num">08</td>
+                  <td><strong><code>quota</code></strong></td>
+                  <td>Exceeds per-process object budget; checks refunds restore on close.</td>
+                  <td><code>RESOURCE_QUOTA_EXHAUSTED</code></td>
+                  <td>Per-process accounting</td>
+                </tr>
+                <tr>
+                  <td class="num">09</td>
+                  <td><strong><code>beyond</code></strong></td>
+                  <td>Passes out-of-range slot index, unknown opcode, or bad payload len.</td>
+                  <td><code>ARGUMENT_INVALID_FIELD</code> / <code>UNKNOWN_OPCODE</code></td>
+                  <td><code>mutate-unchecked-index</code></td>
+                </tr>
+                <tr>
+                  <td class="num">10</td>
+                  <td><strong><code>state</code> / <code>ipc</code></strong></td>
+                  <td>Operates on exited thread/process or transfers non-<code>TRANSFER</code> handle.</td>
+                  <td><code>AUTHORITY_MISSING_RIGHT</code> / state refusal</td>
+                  <td><code>mutate-transfer-right</code></td>
+                </tr>
+                <tr>
+                  <td class="num">11</td>
+                  <td><strong><code>control</code></strong></td>
+                  <td>Performs the exact same operations with legitimately held authority.</td>
+                  <td><strong><code>Ok(())</code></strong> (proves checks aren't broken!)</td>
+                  <td>Sanity control</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <figure class="diagram">
+            <div class="diagram-frame">
+              <svg viewBox="0 0 680 164" role="img" aria-labelledby="adr28-t adr28-d">
+                <title id="adr28-t">ADR-028 three-assertion proof loop combining host tests, Ring-3 KVM boots, and mutate.py sabotage</title>
+                <desc id="adr28-d">Three linked verification stages: Stage 1 Host tests (46 tests across handle.rs, dispatch.rs, escapes.rs in &lt;1s), Stage 2 mutate.py sabotage (deletes each guard like rights check or generation skip and proves escapes.rs turns RED), Stage 3 QEMU/KVM Ring-3 Guest Wave (11 isolated processes crossing real syscall_entry and asserting all 10 refusals + 1 control to print M1 boots ok).</desc>
+
+                <text x="16" y="20" font-family="monospace" font-size="10.5" fill="#27536e" letter-spacing="0.06em">ADR-028 SECURITY PROOF LOOP &middot; HOST FIRST, MUTATION-PINNED, GUEST BOOTS SECOND</text>
+
+                <rect x="16" y="38" width="198" height="78" fill="#edf4ee" stroke="#25563b" stroke-width="1.2" />
+                <text x="26" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#25563b">1 &middot; HOST PURE CORE</text>
+                <text x="26" y="74" font-family="sans-serif" font-size="9.5" fill="#141413">46 unit &amp; escape tests</text>
+                <text x="26" y="90" font-family="sans-serif" font-size="9.5" fill="#3b3b38">Zero unsafe! (&lt; 1 s)</text>
+                <text x="26" y="106" font-family="monospace" font-size="8.5" fill="#25563b">3 assertions / refusal</text>
+
+                <line x1="214" y1="77" x2="236" y2="77" stroke="#141413" stroke-width="1.1" />
+                <polygon points="240,77 234,73 234,81" fill="#141413" />
+
+                <rect x="242" y="38" width="198" height="78" fill="#f7f4ec" stroke="#5e4b27" stroke-width="1.2" />
+                <text x="252" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#5e4b27">2 &middot; mutate.py SABOTAGE</text>
+                <text x="252" y="74" font-family="sans-serif" font-size="9.5" fill="#141413">Breaks each real guard</text>
+                <text x="252" y="90" font-family="sans-serif" font-size="9.5" fill="#5e4b27">Suite MUST go RED!</text>
+                <text x="252" y="106" font-family="monospace" font-size="8.5" fill="#5e4b27">Proves alarms work</text>
+
+                <line x1="440" y1="77" x2="462" y2="77" stroke="#141413" stroke-width="1.1" />
+                <polygon points="466,77 460,73 460,81" fill="#141413" />
+
+                <rect x="468" y="38" width="196" height="78" fill="#ebf2f6" stroke="#27536e" stroke-width="1.3" />
+                <text x="478" y="56" font-family="monospace" font-size="9.5" font-weight="600" fill="#27536e">3 &middot; 11 RING-3 KVM BOOTS</text>
+                <text x="478" y="74" font-family="sans-serif" font-size="9.5" fill="#141413">Real CR3 + syscall</text>
+                <text x="478" y="90" font-family="sans-serif" font-size="9.5" fill="#27536e">10 refused + 1 control</text>
+                <text x="478" y="106" font-family="monospace" font-size="8.5" fill="#27536e">COM1: "M1 boots ok"</text>
+
+                <text x="16" y="146" font-family="sans-serif" font-size="9.5" fill="#62625c">Two real bugs caught during M1.3 review (transferred-lineage revoke &amp; self-pin cycle) now have permanent regression tests.</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Figure 04</strong> The three-stage ADR-028 proof pipeline closing Milestone
+              M1.3.
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- 06 · Verification, limits & reversal -->
+        <section id="check-and-complete">
+          <h2><span class="sec-num">06</span>How We Check It, Honest Limits, and Reversal Conditions</h2>
+          <p id="p-6-1">
+            <a class="p-num" href="#p-6-1" aria-label="Link to paragraph 6.1">&para;6.1</a>
+            Run <code>cargo nextest run -p sol-core</code> (17 <code>handle.rs</code> + 15
+            <code>dispatch.rs</code> + 14 <code>escapes.rs</code> tests) and
+            <code>python3 -I tools/scripts/mutate.py</code> on your host, then run T3 KVM to watch
+            all eleven Ring-3 guest boots print <code>escape 0..9 ... refused ok</code>,
+            <code>escape 13 unmap: refused ok</code>, and <code>M1 boots ok</code>.
+          </p>
+
+          <p id="p-6-2">
+            <a class="p-num" href="#p-6-2" aria-label="Link to paragraph 6.2">&para;6.2</a>
+            <strong>Honest reversal conditions:</strong> Both <code>first_free()</code> and
+            <code>splice_remove()</code> currently perform linear scans over the small fixed-size
+            <code>HandleTable</code> (fast and deterministic for dozens of handles; if profiling
+            under real desktop workloads ever shows scan time exceeding budget,
+            <code>handle.rs:289</code> and <code>455</code> explicitly record the reversal path:
+            add a free-list hint and Zircon-style intrusive child pointers!). Next, in
+            <strong>Entry 16</strong>, we examine IPC ports, channels, and lockless SPSC rings
+            verified by <code>loom</code>, <code>herd7</code>, and <code>Kani</code> — and measured
+            at <strong>0.40&times;</strong> a Linux pipe!
+          </p>
+        </section>
+
+        <!-- 07 · Extended Concept Notes -->
+        <section id="glossary">
+          <h2><span class="sec-num">07</span>Extended Concept Notes</h2>
+          <ol class="ref-list glossary-list">
+            <li id="g-confused-deputy">
+              <span class="ref-id">G1</span>
+              <div>
+                <strong>The Confused Deputy Problem (Norm Hardy, 1988)</strong> — Imagine a
+                privileged compiler service that holds write access to its own billing log
+                <code>/var/bill</code> so it can record usage, and also takes an output filename
+                from an untrusted user. If the untrusted user passes <code>-o /var/bill</code>,
+                the compiler ("the deputy") obeys and overwrites its own billing log because the
+                OS checks only <em>who</em> called <code>open()</code> (the compiler!), not
+                <em>why</em> or on whose behalf. With object capabilities, the user must hand the
+                compiler a pre-opened writable output <em>handle</em> (which can never name
+                <code>/var/bill</code>), while the compiler writes its log through its own separate
+                billing handle — making the confusion structurally impossible!
+                <a class="ref-back" href="#t-g-confused-deputy" aria-label="Return to term Confused Deputy">&hookleftarrow;</a>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 08 · References -->
+        <section id="references">
+          <h2><span class="sec-num">08</span>References &amp; Further Study</h2>
+          <ol class="ref-list">
+            <li id="ref-1">
+              <span class="ref-id">[1]</span>
+              <span>Norm Hardy, "The Confused Deputy: (or why capabilities might have been invented)" (<em>ACM SIGOPS Operating Systems Review</em>, Oct 1988) &amp; Fuchsia Zircon Handles/Rights concepts. <a class="ref-back" href="#cite-1" aria-label="Return to citation 1">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-2">
+              <span class="ref-id">[2]</span>
+              <span>Soliton repository, <code>kernel/core/src/handle.rs</code> (1,039 LOC, 17 tests, <code>#![deny(unsafe_code)]</code>) and <code>kernel/core/src/dispatch.rs</code> (1,492 LOC, 15 tests). <a class="ref-back" href="#cite-2" aria-label="Return to citation 2">&hookleftarrow;</a></span>
+            </li>
+            <li id="ref-3">
+              <span class="ref-id">[3]</span>
+              <span>Soliton ADR-028 (<code>docs/plan/18-decisions.md</code>), <code>kernel/core/tests/escapes.rs</code> (14 tests), and <code>tools/scripts/mutate.py</code>. <a class="ref-back" href="#cite-3" aria-label="Return to citation 3">&hookleftarrow;</a></span>
+            </li>
+          </ol>
+        </section>
+
+        <nav class="post-pager" aria-label="Entry navigation">
+          <a class="pager-link" href="../14/index.html">
+            <span class="pager-dir">&larr; Previous Entry</span>
+            <span class="pager-title">14 — Crossing into Ring 3: syscall/sysretq, swapgs &amp; ABI Codegen</span>
+          </a>
+          <a class="pager-link is-next" href="../milestones/index.html">
+            <span class="pager-dir">See Progress &rarr;</span>
+            <span class="pager-title">Milestones &amp; Timeline</span>
+          </a>
+        </nav>
+      </article>
+
+      <aside class="toc-rail" aria-label="Table of contents">
+        <p class="toc-title">Contents</p>
+        <ol class="toc-list">
+          <li><a href="#what-to-do"><span class="toc-n">01</span>Capabilities vs ACLs</a></li>
+          <li><a href="#generation-handles"><span class="toc-n">02</span>Generation Handles &amp; ABA</a></li>
+          <li><a href="#derivation-trees"><span class="toc-n">03</span>Close Splice vs Revoke</a></li>
+          <li><a href="#dispatcher-boundary"><span class="toc-n">04</span>Zero-Unsafe Dispatcher</a></li>
+          <li><a href="#eleven-escapes"><span class="toc-n">05</span>11 ADR-028 Escapes</a></li>
+          <li><a href="#check-and-complete"><span class="toc-n">06</span>Checks &amp; Reversal</a></li>
+          <li><a href="#glossary"><span class="toc-n">07</span>Extended Concept Notes</a></li>
+          <li><a href="#references"><span class="toc-n">08</span>References</a></li>
+        </ol>
+        <div class="toc-foot">
+          <a href="../index.html">&larr; All entries</a>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span>Soliton OS · Entry 15 · M1.3 Capabilities</span>
+      <span><a href="../index.html">Index</a> · <a href="../workflow/index.html">Workflow</a> · <a href="../milestones/index.html">Milestones</a> · <a href="../phases/index.html">Phases</a></span>
+    </div>
+  </footer>
+</body>
+</html>
